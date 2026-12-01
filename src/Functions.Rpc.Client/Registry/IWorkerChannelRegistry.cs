@@ -73,10 +73,11 @@ public interface IWorkerChannelRegistry : IAsyncDisposable
     IReadOnlyList<WorkerChannel> GetInitializedChannels();
 
     /// <summary>
-    /// Gets a one-shot task invalidated by the next initialized membership, readiness, or setup-context change.
+    /// Gets a shared task that completes on the next change to initialized workers, worker readiness, or the active function setup context.
     /// </summary>
     /// <returns>A shared task that completes on a change or disposal. Obtain it before sampling registry inputs.</returns>
     /// <remarks>
+    /// Each task signals one change. Obtain a new task before sampling registry inputs again.
     /// Reading the task does not wait for function setup. Cancel only the caller's wait, not this shared task.
     /// Getting a task after disposal throws.
     /// </remarks>

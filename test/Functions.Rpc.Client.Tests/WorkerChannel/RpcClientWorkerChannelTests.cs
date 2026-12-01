@@ -19,6 +19,7 @@ using Microsoft.Azure.WebJobs.Script.ManagedDependencies;
 using Microsoft.Azure.WebJobs.Script.Workers;
 using Microsoft.Azure.WebJobs.Script.Workers.Rpc;
 using Microsoft.Azure.WebJobs.Script.Workers.SharedMemoryDataTransfer;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Moq;
@@ -42,7 +43,7 @@ public sealed class RpcClientWorkerChannelTests
         _factory = CreateFactory();
     }
 
-    private RpcClientWorkerChannelFactory CreateFactory()
+    private RpcClientWorkerChannelFactory CreateFactory(ILoggerFactory loggerFactory = null)
     {
         Mock<IScriptHostManager> hostManager = new();
         hostManager.As<IServiceProvider>()
@@ -60,7 +61,7 @@ public sealed class RpcClientWorkerChannelTests
             new ScriptEventManager(),
             hostManager.Object,
             _environment.Object,
-            NullLoggerFactory.Instance,
+            loggerFactory ?? NullLoggerFactory.Instance,
             applicationHostOptions.Object,
             Mock.Of<ISharedMemoryManager>(),
             Options.Create(new WorkerConcurrencyOptions()),
@@ -192,6 +193,47 @@ public sealed class RpcClientWorkerChannelTests
         Assert.Equal(group, harness.Channel.FunctionGroupName);
         Assert.Equal(isHttp, harness.Channel.IsHttpFunctionGroup);
         Assert.Equal(expected, harness.Channel.MaxHttpConcurrency);
+    }
+
+    [Fact]
+    public async Task StartAsync_LogsCapturedAssignmentAsStructuredDebugFields()
+    {
+        Mock<ILogger> logger = new();
+        logger.Setup(value => value.IsEnabled(LogLevel.Debug)).Returns(true);
+        EventId eventId = default;
+        List<KeyValuePair<string, object>> fields = [];
+        logger.Setup(value => value.Log(
+            It.IsAny<LogLevel>(), It.IsAny<EventId>(), It.IsAny<It.IsAnyType>(), It.IsAny<Exception>(),
+            It.IsAny<Func<It.IsAnyType, Exception, string>>()))
+            .Callback(new InvocationAction(invocation =>
+            {
+                eventId = (EventId)invocation.Arguments[1];
+                fields = ((IEnumerable<KeyValuePair<string, object>>)invocation.Arguments[2]).ToList();
+            }));
+
+        Mock<ILoggerFactory> loggerFactory = new();
+        loggerFactory.Setup(value => value.CreateLogger(It.IsAny<string>())).Returns(logger.Object);
+
+        TestDuplexChannel<StreamingMessage> transport = new();
+        await using RpcClientWorkerChannel channel = CreateFactory(loggerFactory.Object).Create(WorkerId, transport);
+        Task start = channel.StartAsync(CancellationToken.None);
+        await SendStartStreamAndReadInitRequestAsync(transport);
+        WorkerInitResponse response = CreateSuccessfulInitResponse();
+        response.Capabilities.Add(RpcClientWorkerChannel.FunctionGroupNameCapability, FunctionGroups.Http);
+        response.Capabilities.Add(RpcClientWorkerChannel.MaxHttpConcurrencyCapability, "10");
+        await transport.SendResponseAsync(new() { WorkerInitResponse = response });
+        await start.WaitAsync(TestTimeout);
+
+        Assert.Equal(906, eventId.Id);
+        KeyValuePair<string, object> workerIdField = fields.Single(field =>
+            string.Equals(field.Key, "WorkerId", StringComparison.Ordinal));
+        KeyValuePair<string, object> functionGroupField = fields.Single(field =>
+            string.Equals(field.Key, "FunctionGroupName", StringComparison.Ordinal));
+        KeyValuePair<string, object> maxConcurrencyField = fields.Single(field =>
+            string.Equals(field.Key, "MaxHttpConcurrency", StringComparison.Ordinal));
+        Assert.Equal(WorkerId, workerIdField.Value);
+        Assert.Equal(FunctionGroups.Http, functionGroupField.Value);
+        Assert.Equal(10, maxConcurrencyField.Value);
     }
 
     [Theory]

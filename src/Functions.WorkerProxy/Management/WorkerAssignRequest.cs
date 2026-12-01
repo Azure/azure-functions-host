@@ -35,7 +35,7 @@ internal sealed class WorkerAssignRequest
     /// Gets or sets the optional per-worker HTTP concurrency limit, from 1 through 1000 for HTTP groups.
     /// </summary>
     /// <remarks>
-    /// Non-HTTP groups also accept zero. An omitted value defaults to 16 for HTTP assignments only. An explicit null is invalid.
+    /// Non-HTTP groups also accept zero. An explicit null is invalid.
     /// </remarks>
     [JsonNumberHandling(JsonNumberHandling.Strict)]
     public int? MaxHttpConcurrency

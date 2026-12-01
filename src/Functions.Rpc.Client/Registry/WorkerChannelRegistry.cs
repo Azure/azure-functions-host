@@ -56,7 +56,7 @@ internal sealed partial class WorkerChannelRegistry : IWorkerChannelRegistry, IH
     private ChannelSetupContext _activeSetupContext;
     private Task _disposeTask;
     private bool _disposed;
-    private TaskCompletionSource _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private TaskCompletionSource _registryChanged = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private TaskCompletionSource _initializedChannelAvailable = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     // Setup writers hold _stateLock; ready-channel readers observe this published signal without taking that lock.
@@ -375,7 +375,7 @@ internal sealed partial class WorkerChannelRegistry : IWorkerChannelRegistry, IH
         lock (_observationLock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            return _changed.Task;
+            return _registryChanged.Task;
         }
     }
 
@@ -400,7 +400,7 @@ internal sealed partial class WorkerChannelRegistry : IWorkerChannelRegistry, IH
             // An incomplete signal is retained so callers already waiting are not orphaned by a ScriptHost restart.
             ResetReadyChannelsSignal();
             _activeSetupContext = setupContext;
-            SignalChangeLocked();
+            SignalRegistryChangeLocked();
 
             foreach (WorkerSlot slot in _slots.Values)
             {
@@ -514,7 +514,7 @@ internal sealed partial class WorkerChannelRegistry : IWorkerChannelRegistry, IH
             {
                 _disposed = true;
                 _initializedChannels = [];
-                _changed.TrySetResult();
+                _registryChanged.TrySetResult();
             }
 
             slots = [.. _slots];
@@ -781,7 +781,7 @@ internal sealed partial class WorkerChannelRegistry : IWorkerChannelRegistry, IH
         }
         finally
         {
-            SignalChangeLocked();
+            SignalRegistryChangeLocked();
         }
     }
 
@@ -842,11 +842,11 @@ internal sealed partial class WorkerChannelRegistry : IWorkerChannelRegistry, IH
     private static TaskCompletionSource<IReadOnlyList<WorkerChannel>> CreateReadyChannelsSignal()
         => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    private void SignalChangeLocked()
+    private void SignalRegistryChangeLocked()
     {
         lock (_observationLock)
         {
-            CompleteChangeLocked();
+            CompleteRegistryChangeSignalLocked();
         }
     }
 
@@ -857,16 +857,16 @@ internal sealed partial class WorkerChannelRegistry : IWorkerChannelRegistry, IH
         lock (_observationLock)
         {
             _initializedChannels = channels;
-            CompleteChangeLocked();
+            CompleteRegistryChangeSignalLocked();
         }
     }
 
     // Requires _observationLock so membership publication and invalidation are observed atomically.
-    private void CompleteChangeLocked()
+    private void CompleteRegistryChangeSignalLocked()
     {
-        TaskCompletionSource changed = _changed;
-        _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        changed.TrySetResult();
+        TaskCompletionSource registryChanged = _registryChanged;
+        _registryChanged = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        registryChanged.TrySetResult();
     }
 
     private async Task<Exception> ShutdownSlotAsync(string workerId, WorkerSlot slot)

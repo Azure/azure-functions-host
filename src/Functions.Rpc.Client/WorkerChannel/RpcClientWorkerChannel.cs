@@ -29,13 +29,14 @@ namespace Azure.Functions.Rpc.Client;
 /// begin initialization. Once initialization begins, cancellation only stops the individual caller's wait; shared initialization continues
 /// until it succeeds, fails, times out, or the channel is disposed.
 /// </remarks>
-internal sealed class RpcClientWorkerChannel : WorkerChannel
+internal sealed partial class RpcClientWorkerChannel : WorkerChannel
 {
     internal const string FunctionGroupNameCapability = "FunctionGroupName";
     internal const string MaxHttpConcurrencyCapability = "MaxHttpConcurrency";
 
     private readonly TaskCompletionSource<Exception> _functionLoadFailure = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Lock _lifecycleLock = new();
+    private readonly ILogger _logger;
     private readonly TaskCompletionSource _startCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private LifecycleState _lifecycleState;
 
@@ -72,6 +73,7 @@ internal sealed class RpcClientWorkerChannel : WorkerChannel
             appCapabilitiesStore,
             httpProxyService)
     {
+        _logger = logger;
         Completion = ownedChannel.Reader.Completion;
     }
 
@@ -205,6 +207,7 @@ internal sealed class RpcClientWorkerChannel : WorkerChannel
 
             FunctionGroupName = functionGroupName;
             MaxHttpConcurrency = maxHttpConcurrency;
+            Log.WorkerAssignmentCaptured(_logger, Id, FunctionGroupName, MaxHttpConcurrency);
             _startCompletion.TrySetResult();
         }
         catch (OperationCanceledException exception)
@@ -225,5 +228,13 @@ internal sealed class RpcClientWorkerChannel : WorkerChannel
         }
 
         return startStreamTimeout;
+    }
+
+    private static partial class Log
+    {
+        [LoggerMessage(906, LogLevel.Debug,
+            "Worker {WorkerId} initialized with function group {FunctionGroupName} and max HTTP concurrency {MaxHttpConcurrency}.")]
+        public static partial void WorkerAssignmentCaptured(
+            ILogger logger, string workerId, string functionGroupName, int? maxHttpConcurrency);
     }
 }
