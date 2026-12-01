@@ -144,56 +144,10 @@ internal sealed partial class RuntimeStateManager : BackgroundService, IRuntimeS
             bool invalidated = false;
             try
             {
-                IReadOnlyList<WorkerChannel> initializedChannels = _channelRegistry.GetInitializedChannels();
-                int httpWorkerCount = 0;
-                foreach (WorkerChannel channel in initializedChannels)
-                {
-                    if (channel is not RpcClientWorkerChannel clientChannel)
-                    {
-                        continue;
-                    }
+                (IReadOnlyList<WorkerChannel> initializedChannels, int httpWorkerCount) = CollectInitializedWorkers(wakeups);
+                long httpCapacity = ComputeReadyHttpCapacity();
 
-                    if (clientChannel.IsHttpFunctionGroup)
-                    {
-                        httpWorkerCount++;
-                    }
-
-                    if (!clientChannel.IsTerminated)
-                    {
-                        wakeups.Add(clientChannel.Completion);
-                        wakeups.Add(clientChannel.FunctionLoadFailure);
-                    }
-                }
-
-                // This API is a current snapshot, not a membership-change task. Never wait on an already-ready snapshot.
-                ValueTask<IReadOnlyList<WorkerChannel>> readiness = _channelRegistry.GetReadyChannelsAsync();
-                long httpCapacity = 0;
-                if (readiness.IsCompleted)
-                {
-                    IReadOnlyList<WorkerChannel> readyChannels = readiness.GetAwaiter().GetResult();
-                    foreach (WorkerChannel channel in readyChannels)
-                    {
-                        if (channel is RpcClientWorkerChannel { IsHttpFunctionGroup: true, IsReadyForInvocations: true, MaxHttpConcurrency: { } concurrency })
-                        {
-                            httpCapacity += concurrency;
-                        }
-                    }
-                }
-
-                RuntimeState? snapshot = null;
-                lock (_stateLock)
-                {
-                    foreach (Task wakeup in wakeups)
-                    {
-                        invalidated |= wakeup.IsCompleted;
-                    }
-
-                    if (!invalidated)
-                    {
-                        snapshot = ReplaceSnapshotLocked(_stopping ? 0 : httpCapacity, initializedChannels.Count);
-                    }
-                }
-
+                invalidated = !TryPublishSnapshot(wakeups, httpCapacity, initializedChannels.Count, out RuntimeState? snapshot);
                 if (!invalidated)
                 {
                     Log.WorkerCountsObserved(_logger, initializedChannels.Count, httpWorkerCount);
@@ -229,6 +183,73 @@ internal sealed partial class RuntimeStateManager : BackgroundService, IRuntimeS
                     _ = wakeup.Exception;
                 }
             }
+        }
+    }
+
+    // Adds termination and function-load wakeups for live client channels so their failures trigger another pass.
+    private (IReadOnlyList<WorkerChannel> Channels, int HttpWorkerCount) CollectInitializedWorkers(List<Task> wakeups)
+    {
+        IReadOnlyList<WorkerChannel> initializedChannels = _channelRegistry.GetInitializedChannels();
+        int httpWorkerCount = 0;
+        foreach (WorkerChannel channel in initializedChannels)
+        {
+            if (channel is not RpcClientWorkerChannel clientChannel)
+            {
+                continue;
+            }
+
+            if (clientChannel.IsHttpFunctionGroup)
+            {
+                httpWorkerCount++;
+            }
+
+            if (!clientChannel.IsTerminated)
+            {
+                wakeups.Add(clientChannel.Completion);
+                wakeups.Add(clientChannel.FunctionLoadFailure);
+            }
+        }
+
+        return (initializedChannels, httpWorkerCount);
+    }
+
+    private long ComputeReadyHttpCapacity()
+    {
+        // This API is a current snapshot, not a membership-change task. Never wait on an already-ready snapshot.
+        ValueTask<IReadOnlyList<WorkerChannel>> readiness = _channelRegistry.GetReadyChannelsAsync();
+        if (!readiness.IsCompleted)
+        {
+            return 0;
+        }
+
+        long httpCapacity = 0;
+        foreach (WorkerChannel channel in readiness.GetAwaiter().GetResult())
+        {
+            if (channel is RpcClientWorkerChannel { IsHttpFunctionGroup: true, IsReadyForInvocations: true, MaxHttpConcurrency: { } concurrency })
+            {
+                httpCapacity += concurrency;
+            }
+        }
+
+        return httpCapacity;
+    }
+
+    // Publishes only when no wakeup completed during sampling; otherwise the caller must sample again.
+    private bool TryPublishSnapshot(List<Task> wakeups, long httpCapacity, int workerCount, out RuntimeState? snapshot)
+    {
+        snapshot = null;
+        lock (_stateLock)
+        {
+            foreach (Task wakeup in wakeups)
+            {
+                if (wakeup.IsCompleted)
+                {
+                    return false;
+                }
+            }
+
+            snapshot = ReplaceSnapshotLocked(_stopping ? 0 : httpCapacity, workerCount);
+            return true;
         }
     }
 
