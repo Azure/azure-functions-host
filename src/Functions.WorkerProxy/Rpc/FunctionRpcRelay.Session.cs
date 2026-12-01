@@ -489,7 +489,7 @@ internal sealed partial class FunctionRpcRelay
                 return;
             }
 
-            LogLevel level = value.Result is { Status: not StatusResult.Types.Status.Success }
+            LogLevel level = value.Response && value.Result is not { Status: StatusResult.Types.Status.Success }
                 ? LogLevel.Warning : LogLevel.Information;
             if (!logger.IsEnabled(level))
             {

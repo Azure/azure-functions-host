@@ -158,7 +158,8 @@ public partial class FunctionRpcRelayTests
                 CapturedProxyLog record = Assert.Single(records, record =>
                     string.Equals(record.Message, $"FunctionRpc {operation} reached {stage} with RPC status {statusText ?? "(null)"}.",
                         StringComparison.Ordinal));
-                Assert.Equal(status is not null and not StatusResult.Types.Status.Success ? LogLevel.Warning : LogLevel.Information,
+                bool isResponse = stage.StartsWith("Response", StringComparison.Ordinal);
+                Assert.Equal(isResponse && status is not StatusResult.Types.Status.Success ? LogLevel.Warning : LogLevel.Information,
                     record.Level);
             }
         }

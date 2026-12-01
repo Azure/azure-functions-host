@@ -411,6 +411,7 @@ public sealed partial class WorkerChannelRegistryTests
             registry.LinkAsync("worker", CreateEndpoint("worker")).WaitAsync(TestTimeout));
         await disposal.WaitAsync(TestTimeout);
 
+        AssertLinkFailure(harness, "RegisteringChannel", "HostShutdown", typeof(ObjectDisposedException), "Canceled", LogLevel.Information);
         Assert.Empty(registry.GetInitializedChannels());
         Assert.Throws<InvalidOperationException>(() => registry.GetConfigurationSource());
         Assert.Equal(1, worker.DisposeCount);

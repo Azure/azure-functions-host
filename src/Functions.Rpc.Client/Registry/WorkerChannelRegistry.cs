@@ -199,6 +199,7 @@ internal sealed partial class WorkerChannelRegistry : IWorkerChannelRegistry, IH
                 DuplexChannel<StreamingMessage> ownedChannel = null;
                 RpcClientWorkerChannel candidate = null;
                 LinkStage stage = LinkStage.ConnectingToProxy;
+                bool registryDisposedDuringRegistration = false;
 
                 try
                 {
@@ -246,7 +247,15 @@ internal sealed partial class WorkerChannelRegistry : IWorkerChannelRegistry, IH
                     }
 
                     stage = LinkStage.RegisteringChannel;
-                    RegisterInitializedChannel(workerId, slot, candidate, configurationSource, operationSource.Token);
+                    try
+                    {
+                        RegisterInitializedChannel(workerId, slot, candidate, configurationSource, operationSource.Token);
+                    }
+                    catch (ObjectDisposedException) when (IsDisposed())
+                    {
+                        registryDisposedDuringRegistration = true;
+                        throw;
+                    }
 
                     WorkerChannel linkedChannel = candidate;
                     candidate = null;
@@ -265,6 +274,8 @@ internal sealed partial class WorkerChannelRegistry : IWorkerChannelRegistry, IH
                         OperationCanceledException when deadline.IsCancellationRequested
                             => (new TimeoutException("The worker link initialization deadline expired.", exception), "InitializationDeadlineExpired"),
                         OperationCanceledException => (exception, "OperationCanceled"),
+                        ObjectDisposedException when registryDisposedDuringRegistration
+                            => (exception, "HostShutdown"),
                         _ => (exception, stage switch
                         {
                             LinkStage.ConnectingToProxy => "ConnectionFailed",
@@ -778,6 +789,14 @@ internal sealed partial class WorkerChannelRegistry : IWorkerChannelRegistry, IH
             }
 
             ConfigureSlotLocked(slot);
+        }
+    }
+
+    private bool IsDisposed()
+    {
+        lock (_stateLock)
+        {
+            return _disposed;
         }
     }
 
