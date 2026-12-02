@@ -156,8 +156,9 @@ not periodically resent. After specialization, normal root Host shutdown withdra
 attempt bounded to two seconds. An unexpected publisher failure is logged without attempting another publication; fatal
 exceptions are not swallowed. This does not guarantee delivery or establish an AppServer admission policy.
 
-HTTP 401/403 responses are logged as authentication rejections, not transient failures. The rejected snapshot is not sent
-again on a retry timer or unchanged shutdown; publication resumes only when runtime state changes. The Host keeps running.
+HTTP 408, 429, and 5xx responses are retried as transient failures. Other non-success responses, including 401/403, are
+logged as rejections. The rejected snapshot is not sent again on a retry timer or unchanged shutdown; publication resumes
+only when runtime state changes. The Host keeps running.
 
 The receiver and wire shape are a local prototype, not verification of a deployed AppServer contract. Requests have no
 authentication or applied-version acknowledgement, and an AppServer restart is not repaired without a later Host state

@@ -17,7 +17,6 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Moq;
 using Polly.Registry;
-using Polly.Timeout;
 using Xunit;
 
 namespace Azure.Functions.Host.Tests.HostState;
@@ -316,13 +315,11 @@ public sealed class AppServerHostStatePublisherTests : IDisposable
     [Theory]
     [InlineData(0)]
     [InlineData(1)]
-    [InlineData(2)]
     public async Task ExecuteAsync_RequestFailure_RetriesWithoutCancelingSharedChangeTask(int failureKind)
     {
         Exception exception = failureKind switch
         {
             1 => new TaskCanceledException("request timed out", new TimeoutException()),
-            2 => new TimeoutRejectedException("resilience request timed out"),
             _ => new HttpRequestException("connection refused"),
         };
         _client.Enqueue(_ => Task.FromException<HttpStatusCode>(exception));
@@ -343,9 +340,12 @@ public sealed class AppServerHostStatePublisherTests : IDisposable
     }
 
     [Theory]
+    [InlineData(HttpStatusCode.BadRequest)]
     [InlineData(HttpStatusCode.Unauthorized)]
     [InlineData(HttpStatusCode.Forbidden)]
-    public async Task ExecuteAsync_AuthenticationRejection_DoesNotRetryUnchangedSnapshot(HttpStatusCode statusCode)
+    [InlineData(HttpStatusCode.NotFound)]
+    [InlineData(HttpStatusCode.Conflict)]
+    public async Task ExecuteAsync_ClientErrorRejection_DoesNotRetryUnchangedSnapshot(HttpStatusCode statusCode)
     {
         _client.Enqueue(_ => Task.FromResult(statusCode));
         Mock<ILogger> logger = new();
@@ -409,6 +409,8 @@ public sealed class AppServerHostStatePublisherTests : IDisposable
     [InlineData(HttpStatusCode.Unauthorized, LogLevel.Error, 1003)]
     [InlineData(HttpStatusCode.Forbidden, LogLevel.Error, 1003)]
     [InlineData(HttpStatusCode.Conflict, LogLevel.Error, 1003)]
+    [InlineData(HttpStatusCode.RequestTimeout, LogLevel.Warning, 1002)]
+    [InlineData(HttpStatusCode.TooManyRequests, LogLevel.Warning, 1002)]
     [InlineData(HttpStatusCode.InternalServerError, LogLevel.Warning, 1002)]
     public async Task ExecuteAsync_PublishResponse_LogsAssignedEventId(HttpStatusCode statusCode, LogLevel level, int expectedEventId)
     {
@@ -427,7 +429,7 @@ public sealed class AppServerHostStatePublisherTests : IDisposable
         _client.Enqueue(_ => Task.FromResult(statusCode));
         using AppServerHostStatePublisher publisher = await StartPublisherAsync(loggerFactory);
         await TakePublishedAsync();
-        if (statusCode is HttpStatusCode.OK or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        if (expectedEventId != 1002)
         {
             await WaitUntilIdleAsync(CurrentState);
         }
@@ -1167,7 +1169,7 @@ public sealed class AppServerHostStatePublisherTests : IDisposable
 
             Publications.Writer.TryWrite(state);
             HttpStatusCode status = response is null ? HttpStatusCode.OK : await response(cancellationToken);
-            if ((int)status is >= 200 and < 300 || status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+            if (status is not (HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests) && (int)status < 500)
             {
                 lock (_lock)
                 {

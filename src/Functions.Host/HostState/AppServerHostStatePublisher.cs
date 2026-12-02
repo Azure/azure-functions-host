@@ -14,7 +14,6 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Polly;
 using Polly.Registry;
-using Polly.Timeout;
 
 namespace Azure.Functions.Host.HostState;
 
@@ -24,7 +23,7 @@ namespace Azure.Functions.Host.HostState;
 /// <remarks>
 /// Failed requests use exponential backoff, interrupted by a newer snapshot. Successful snapshots are not periodically
 /// resent; a successful HTTP response does not establish restart recovery or an exact applied-state acknowledgement.
-/// Authentication rejections are not retried until a different runtime snapshot exists.
+/// Client-error rejections other than 408 and 429 are not retried until a different runtime snapshot exists.
 /// Snapshot identity, not timestamp ordering, drives local deduplication.
 /// After specialization, normal root Host shutdown permits one bounded final attempt using the current snapshot.
 /// Unexpected publisher failures stop publication without another attempt or changing the borrowed state.
@@ -162,7 +161,7 @@ internal sealed partial class AppServerHostStatePublisher(
             throw;
         }
         catch (Exception exception) when (!Utility.IsFatal(exception)
-            && exception is HttpRequestException or OperationCanceledException or TimeoutRejectedException)
+            && exception is HttpRequestException or OperationCanceledException)
         {
             Log.PublishFailed(_logger, exception, state.CreatedTime);
             return PublicationOutcome.Retry;
@@ -173,15 +172,12 @@ internal sealed partial class AppServerHostStatePublisher(
             case >= 200 and < 300:
                 Log.Published(_logger, state.CreatedTime, state.HttpCapacity, state.WorkerCount);
                 return PublicationOutcome.Published;
-            case (int)HttpStatusCode.Unauthorized or (int)HttpStatusCode.Forbidden:
-                Log.PublishRejected(_logger, state.CreatedTime, (int)statusCode);
-                return PublicationOutcome.Rejected;
-            case >= 500:
+            case (int)HttpStatusCode.RequestTimeout or (int)HttpStatusCode.TooManyRequests or >= 500:
                 Log.PublishRejectedTransient(_logger, state.CreatedTime, (int)statusCode);
                 return PublicationOutcome.Retry;
             default:
                 Log.PublishRejected(_logger, state.CreatedTime, (int)statusCode);
-                return PublicationOutcome.Retry;
+                return PublicationOutcome.Rejected;
         }
     }
 
