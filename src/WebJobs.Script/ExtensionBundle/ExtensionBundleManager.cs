@@ -275,7 +275,7 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
                 FileUtility.EnsureDirectoryExists(zipDirectoryPath);
                 if (await TryDownloadZipFileAsync(zipUri, zipFilePath, httpClient, cancellationToken))
                 {
-                    InstallExtensionBundle(zipFilePath, bundlePath, version);
+                    await InstallExtensionBundleAsync(zipFilePath, bundlePath, version, cancellationToken);
                 }
             }
             finally
@@ -304,7 +304,7 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
         /// incomplete files; existing files are never deleted because other instances may be loading assemblies from them.
         /// The install completion marker is always written last.
         /// </summary>
-        private void InstallExtensionBundle(string zipFilePath, string bundlePath, string version)
+        private async Task InstallExtensionBundleAsync(string zipFilePath, string bundlePath, string version, CancellationToken cancellationToken)
         {
             FileUtility.EnsureDirectoryExists(_options.DownloadPath);
             CleanupStaleStagingDirectories();
@@ -319,7 +319,7 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
 
                 WriteInstallCompleteMarker(stagingPath, version);
 
-                if (!Directory.Exists(bundlePath) && TryPublishStagingDirectory(stagingPath, bundlePath))
+                if (!Directory.Exists(bundlePath) && await TryPublishStagingDirectoryAsync(stagingPath, bundlePath, cancellationToken))
                 {
                     return;
                 }
@@ -338,7 +338,7 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
             }
         }
 
-        private bool TryPublishStagingDirectory(string stagingPath, string bundlePath)
+        private async Task<bool> TryPublishStagingDirectoryAsync(string stagingPath, string bundlePath, CancellationToken cancellationToken)
         {
             for (int attempt = 1; ; attempt++)
             {
@@ -362,8 +362,8 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
                         return false;
                     }
 
-                    // Antivirus scanners briefly lock newly extracted assemblies, which makes the directory rename fail transiently.
-                    Thread.Sleep(TimeSpan.FromMilliseconds(100 * attempt));
+                    // On Windows, a handle opened on a newly extracted file (for example by an antivirus scan) briefly fails the rename.
+                    await Task.Delay(TimeSpan.FromMilliseconds(100 * attempt), cancellationToken);
                 }
             }
         }
