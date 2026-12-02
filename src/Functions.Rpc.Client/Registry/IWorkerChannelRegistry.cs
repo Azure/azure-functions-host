@@ -67,10 +67,21 @@ public interface IWorkerChannelRegistry : IAsyncDisposable
     bool TryGetInitializedChannel(string workerId, out WorkerChannel channel);
 
     /// <summary>
-    /// Gets a snapshot of initialized channels.
+    /// Gets a read-only snapshot of initialized channels without waiting for function setup.
     /// </summary>
     /// <returns>The initialized channel snapshot.</returns>
     IReadOnlyList<WorkerChannel> GetInitializedChannels();
+
+    /// <summary>
+    /// Gets a shared task that completes on the next change to initialized workers, worker readiness, or the active function setup context.
+    /// </summary>
+    /// <returns>A shared task that completes on a change or disposal. Obtain it before sampling registry inputs.</returns>
+    /// <remarks>
+    /// Each task signals one change. Obtain a new task before sampling registry inputs again.
+    /// Reading the task does not wait for function setup. Cancel only the caller's wait, not this shared task.
+    /// Getting a task after disposal throws.
+    /// </remarks>
+    Task GetChangeTask();
 
     /// <summary>
     /// Activates a new ScriptHost setup context and configures every currently initialized channel for it.

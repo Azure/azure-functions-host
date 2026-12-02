@@ -2,11 +2,13 @@
 // Licensed under the MIT License. See License.txt in the project root for license information.
 
 using System;
+using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Azure.WebJobs.Script;
 using Microsoft.Azure.WebJobs.Script.AppCapabilities;
 using Microsoft.Azure.WebJobs.Script.Config;
+using Microsoft.Azure.WebJobs.Script.Description;
 using Microsoft.Azure.WebJobs.Script.Diagnostics;
 using Microsoft.Azure.WebJobs.Script.Eventing;
 using Microsoft.Azure.WebJobs.Script.Grpc;
@@ -27,10 +29,14 @@ namespace Azure.Functions.Rpc.Client;
 /// begin initialization. Once initialization begins, cancellation only stops the individual caller's wait; shared initialization continues
 /// until it succeeds, fails, times out, or the channel is disposed.
 /// </remarks>
-internal sealed class RpcClientWorkerChannel : WorkerChannel
+internal sealed partial class RpcClientWorkerChannel : WorkerChannel
 {
+    internal const string FunctionGroupNameCapability = "FunctionGroupName";
+    internal const string MaxHttpConcurrencyCapability = "MaxHttpConcurrency";
+
     private readonly TaskCompletionSource<Exception> _functionLoadFailure = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Lock _lifecycleLock = new();
+    private readonly ILogger _logger;
     private readonly TaskCompletionSource _startCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private LifecycleState _lifecycleState;
 
@@ -67,6 +73,7 @@ internal sealed class RpcClientWorkerChannel : WorkerChannel
             appCapabilitiesStore,
             httpProxyService)
     {
+        _logger = logger;
         Completion = ownedChannel.Reader.Completion;
     }
 
@@ -80,6 +87,21 @@ internal sealed class RpcClientWorkerChannel : WorkerChannel
     internal Task Completion { get; }
 
     internal HostConfiguration HostConfiguration { get; private set; }
+
+    /// <summary>
+    /// Gets the assigned group captured after successful initialization, or null when not advertised.
+    /// </summary>
+    internal string FunctionGroupName { get; private set; }
+
+    /// <summary>
+    /// Gets the validated startup HTTP concurrency, or null for a non-HTTP worker.
+    /// </summary>
+    internal int? MaxHttpConcurrency { get; private set; }
+
+    /// <summary>
+    /// Gets a value indicating whether the captured startup assignment belongs to the HTTP function group.
+    /// </summary>
+    internal bool IsHttpFunctionGroup => string.Equals(FunctionGroupName, FunctionGroups.Http, StringComparison.OrdinalIgnoreCase);
 
     internal Task<Exception> FunctionLoadFailure => _functionLoadFailure.Task;
 
@@ -169,6 +191,23 @@ internal sealed class RpcClientWorkerChannel : WorkerChannel
                 throw new InvalidOperationException("The worker reported unsuccessful initialization.");
             }
 
+            // Assignment properties are captured once; later capability updates do not change this channel's identity.
+            string functionGroupName = GetCapabilityState(FunctionGroupNameCapability);
+            int? maxHttpConcurrency = null;
+            if (string.Equals(functionGroupName, FunctionGroups.Http, StringComparison.OrdinalIgnoreCase))
+            {
+                if (!int.TryParse(GetCapabilityState(MaxHttpConcurrencyCapability), NumberStyles.None, CultureInfo.InvariantCulture, out int concurrency)
+                    || concurrency is < 1 or > 1000)
+                {
+                    throw new InvalidOperationException("An HTTP worker must advertise MaxHttpConcurrency as an integer between 1 and 1000.");
+                }
+
+                maxHttpConcurrency = concurrency;
+            }
+
+            FunctionGroupName = functionGroupName;
+            MaxHttpConcurrency = maxHttpConcurrency;
+            Log.WorkerAssignmentCaptured(_logger, Id, FunctionGroupName, MaxHttpConcurrency);
             _startCompletion.TrySetResult();
         }
         catch (OperationCanceledException exception)
@@ -189,5 +228,13 @@ internal sealed class RpcClientWorkerChannel : WorkerChannel
         }
 
         return startStreamTimeout;
+    }
+
+    private static partial class Log
+    {
+        [LoggerMessage(906, LogLevel.Debug,
+            "Worker {WorkerId} initialized with function group {FunctionGroupName} and max HTTP concurrency {MaxHttpConcurrency}.")]
+        public static partial void WorkerAssignmentCaptured(
+            ILogger logger, string workerId, string functionGroupName, int? maxHttpConcurrency);
     }
 }

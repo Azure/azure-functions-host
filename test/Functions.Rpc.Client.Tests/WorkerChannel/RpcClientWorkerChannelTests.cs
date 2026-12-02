@@ -19,6 +19,7 @@ using Microsoft.Azure.WebJobs.Script.ManagedDependencies;
 using Microsoft.Azure.WebJobs.Script.Workers;
 using Microsoft.Azure.WebJobs.Script.Workers.Rpc;
 using Microsoft.Azure.WebJobs.Script.Workers.SharedMemoryDataTransfer;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Moq;
@@ -42,7 +43,7 @@ public sealed class RpcClientWorkerChannelTests
         _factory = CreateFactory();
     }
 
-    private RpcClientWorkerChannelFactory CreateFactory()
+    private RpcClientWorkerChannelFactory CreateFactory(ILoggerFactory loggerFactory = null)
     {
         Mock<IScriptHostManager> hostManager = new();
         hostManager.As<IServiceProvider>()
@@ -60,7 +61,7 @@ public sealed class RpcClientWorkerChannelTests
             new ScriptEventManager(),
             hostManager.Object,
             _environment.Object,
-            NullLoggerFactory.Instance,
+            loggerFactory ?? NullLoggerFactory.Instance,
             applicationHostOptions.Object,
             Mock.Of<ISharedMemoryManager>(),
             Options.Create(new WorkerConcurrencyOptions()),
@@ -172,6 +173,123 @@ public sealed class RpcClientWorkerChannelTests
         {
             Assert.Null(channel.HostConfiguration);
         }
+    }
+
+    [Theory]
+    [InlineData("http", "10", true, 10)]
+    [InlineData("HTTP", "16", true, 16)]
+    [InlineData("http", "1", true, 1)]
+    [InlineData("http", "1000", true, 1000)]
+    [InlineData("background", "invalid", false, null)]
+    [InlineData("background", null, false, null)]
+    [InlineData("background", "0", false, null)]
+    [InlineData(null, "10", false, null)]
+    [InlineData("", null, false, null)]
+    public async Task StartAsync_CapturesOnlyApplicableAssignmentCapabilities(string group, string supplied, bool isHttp, int? expected)
+    {
+        await using ClientWorkerChannelTestHarness harness = await ClientWorkerChannelTestHarness.CreateAsync(
+            WorkerId, functionGroupName: group, maxHttpConcurrency: supplied);
+
+        Assert.Equal(group, harness.Channel.FunctionGroupName);
+        Assert.Equal(isHttp, harness.Channel.IsHttpFunctionGroup);
+        Assert.Equal(expected, harness.Channel.MaxHttpConcurrency);
+    }
+
+    [Fact]
+    public async Task StartAsync_LogsCapturedAssignmentAsStructuredDebugFields()
+    {
+        Mock<ILogger> logger = new();
+        logger.Setup(value => value.IsEnabled(LogLevel.Debug)).Returns(true);
+        EventId eventId = default;
+        List<KeyValuePair<string, object>> fields = [];
+        logger.Setup(value => value.Log(
+            It.IsAny<LogLevel>(), It.IsAny<EventId>(), It.IsAny<It.IsAnyType>(), It.IsAny<Exception>(),
+            It.IsAny<Func<It.IsAnyType, Exception, string>>()))
+            .Callback(new InvocationAction(invocation =>
+            {
+                eventId = (EventId)invocation.Arguments[1];
+                fields = ((IEnumerable<KeyValuePair<string, object>>)invocation.Arguments[2]).ToList();
+            }));
+
+        Mock<ILoggerFactory> loggerFactory = new();
+        loggerFactory.Setup(value => value.CreateLogger(It.IsAny<string>())).Returns(logger.Object);
+
+        TestDuplexChannel<StreamingMessage> transport = new();
+        await using RpcClientWorkerChannel channel = CreateFactory(loggerFactory.Object).Create(WorkerId, transport);
+        Task start = channel.StartAsync(CancellationToken.None);
+        await SendStartStreamAndReadInitRequestAsync(transport);
+        WorkerInitResponse response = CreateSuccessfulInitResponse();
+        response.Capabilities.Add(RpcClientWorkerChannel.FunctionGroupNameCapability, FunctionGroups.Http);
+        response.Capabilities.Add(RpcClientWorkerChannel.MaxHttpConcurrencyCapability, "10");
+        await transport.SendResponseAsync(new() { WorkerInitResponse = response });
+        await start.WaitAsync(TestTimeout);
+
+        Assert.Equal(906, eventId.Id);
+        KeyValuePair<string, object> workerIdField = fields.Single(field =>
+            string.Equals(field.Key, "WorkerId", StringComparison.Ordinal));
+        KeyValuePair<string, object> functionGroupField = fields.Single(field =>
+            string.Equals(field.Key, "FunctionGroupName", StringComparison.Ordinal));
+        KeyValuePair<string, object> maxConcurrencyField = fields.Single(field =>
+            string.Equals(field.Key, "MaxHttpConcurrency", StringComparison.Ordinal));
+        Assert.Equal(WorkerId, workerIdField.Value);
+        Assert.Equal(FunctionGroups.Http, functionGroupField.Value);
+        Assert.Equal(10, maxConcurrencyField.Value);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData(" ")]
+    [InlineData("10 ")]
+    [InlineData("+10")]
+    [InlineData("invalid")]
+    [InlineData("1.5")]
+    [InlineData("-1")]
+    [InlineData("0")]
+    [InlineData("1001")]
+    [InlineData("2147483648")]
+    public async Task StartAsync_HttpWithoutValidExplicitConcurrencyFails(string supplied)
+    {
+        TestDuplexChannel<StreamingMessage> transport = new();
+        await using RpcClientWorkerChannel channel = CreateChannel(transport);
+        Assert.Null(channel.FunctionGroupName);
+        Assert.Null(channel.MaxHttpConcurrency);
+        Task start = channel.StartAsync(CancellationToken.None);
+        await SendStartStreamAndReadInitRequestAsync(transport);
+        WorkerInitResponse response = CreateSuccessfulInitResponse();
+        response.Capabilities.Add(RpcClientWorkerChannel.FunctionGroupNameCapability, "hTtP");
+        if (supplied is not null)
+        {
+            response.Capabilities.Add(RpcClientWorkerChannel.MaxHttpConcurrencyCapability, supplied);
+        }
+
+        await transport.SendResponseAsync(new() { WorkerInitResponse = response });
+
+        InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(() => start.WaitAsync(TestTimeout));
+        Assert.Contains("MaxHttpConcurrency", exception.Message, StringComparison.Ordinal);
+        Assert.Null(channel.FunctionGroupName);
+        Assert.Null(channel.MaxHttpConcurrency);
+    }
+
+    [Fact]
+    public async Task StartAsync_LaterCapabilitiesDoNotChangeCapturedAssignment()
+    {
+        await using ClientWorkerChannelTestHarness harness = await ClientWorkerChannelTestHarness.CreateAsync(
+            WorkerId, functionGroupName: "http", maxHttpConcurrency: "10");
+        Task reload = harness.Channel.SendFunctionEnvironmentReloadRequest();
+        await harness.ReadRequestAsync(StreamingMessage.ContentOneofCase.FunctionEnvironmentReloadRequest);
+        FunctionEnvironmentReloadResponse response = new()
+        {
+            Result = new() { Status = StatusResult.Types.Status.Success },
+        };
+        response.Capabilities.Add(RpcClientWorkerChannel.FunctionGroupNameCapability, "background");
+        response.Capabilities.Add(RpcClientWorkerChannel.MaxHttpConcurrencyCapability, "50");
+        await harness.Transport.SendResponseAsync(new() { FunctionEnvironmentReloadResponse = response });
+        await reload.WaitAsync(TestTimeout);
+
+        Assert.Equal("http", harness.Channel.FunctionGroupName);
+        Assert.True(harness.Channel.IsHttpFunctionGroup);
+        Assert.Equal(10, harness.Channel.MaxHttpConcurrency);
     }
 
     [Fact]
