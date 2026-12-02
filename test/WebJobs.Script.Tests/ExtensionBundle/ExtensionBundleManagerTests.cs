@@ -743,7 +743,8 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
             Directory.CreateDirectory(bundlePath);
             File.WriteAllText(Path.Combine(bundlePath, "bundle.json"), BundleZipEntries["bundle.json"]);
 
-            var manager = GetExtensionBundleManager(options, GetTestAppServiceEnvironment());
+            var capturingLogger = new CapturingLogger();
+            var manager = new ExtensionBundleManager(options, GetTestAppServiceEnvironment(), new CapturingLoggerFactory(capturingLogger), new FunctionsHostingConfigOptions(), new Mock<IHttpClientFactory>().Object);
             manager.UnverifiedBundleVerificationTimeout = TimeSpan.FromMilliseconds(200);
 
             var path = await manager.GetExtensionBundlePath(new HttpClient(new StalledBodyHandler())).WaitAsync(TimeSpan.FromSeconds(30));
@@ -751,6 +752,54 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
             Assert.Equal(bundlePath, path);
             Assert.True(File.Exists(Path.Combine(bundlePath, ScriptConstants.ExtensionBundleVerificationAttemptedMarkerFile)));
             Assert.False(File.Exists(Path.Combine(bundlePath, ScriptConstants.ExtensionBundleInstallCompleteMarkerFile)));
+            Assert.DoesNotContain(capturingLogger.Entries, e => e.Level >= LogLevel.Error);
+            Assert.Contains(capturingLogger.Entries, e => e.Level == LogLevel.Warning && e.Exception is OperationCanceledException);
+        }
+
+        [Fact]
+        public async Task GetExtensionBundle_VerificationAttemptExpired_RetriesVerification()
+        {
+            var options = GetTestExtensionBundleOptions(BundleId, "[2.*, 3.0.0)");
+            string bundlePath = Path.Combine(_downloadPath, "2.0.0");
+            Directory.CreateDirectory(bundlePath);
+            File.WriteAllText(Path.Combine(bundlePath, "bundle.json"), BundleZipEntries["bundle.json"]);
+            string attemptedMarker = Path.Combine(bundlePath, ScriptConstants.ExtensionBundleVerificationAttemptedMarkerFile);
+            File.WriteAllText(attemptedMarker, string.Empty);
+            File.SetLastWriteTimeUtc(attemptedMarker, DateTime.UtcNow.AddDays(-2));
+
+            var manager = GetExtensionBundleManager(options, GetTestAppServiceEnvironment());
+            var handler = new BundleZipHandler("2.0.0", BundleZipEntries);
+
+            var path = await manager.GetExtensionBundlePath(new HttpClient(handler));
+
+            Assert.Equal(bundlePath, path);
+            Assert.Equal(1, handler.ZipRequests);
+            Assert.True(File.Exists(Path.Combine(bundlePath, ScriptConstants.ExtensionBundleInstallCompleteMarkerFile)));
+            Assert.Equal(BundleZipEntries["bin/Dependency.dll"], File.ReadAllText(Path.Combine(bundlePath, "bin", "Dependency.dll")));
+        }
+
+        [Fact]
+        public async Task GetExtensionBundle_RepairDisabled_PartialBundleWithoutMetadata_RestoresAllFiles()
+        {
+            var options = GetTestExtensionBundleOptions(BundleId, "[2.*, 3.0.0)");
+            string bundlePath = Path.Combine(_downloadPath, "2.0.1");
+            Directory.CreateDirectory(Path.Combine(bundlePath, "bin"));
+            File.WriteAllText(Path.Combine(bundlePath, "bin", "Extension.dll"), "trunc");
+
+            var hostingConfiguration = new FunctionsHostingConfigOptions();
+            hostingConfiguration.Features.Add(ScriptConstants.HostingConfigExtensionBundleRepairDisabled, "1");
+            var manager = new ExtensionBundleManager(options, GetTestAppServiceEnvironment(), MockNullLoggerFactory.CreateLoggerFactory(), hostingConfiguration, new Mock<IHttpClientFactory>().Object);
+            var handler = new BundleZipHandler("2.0.1", BundleZipEntries);
+
+            var path = await manager.GetExtensionBundlePath(new HttpClient(handler));
+
+            Assert.Equal(bundlePath, path);
+            foreach (var entry in BundleZipEntries)
+            {
+                Assert.Equal(entry.Value, File.ReadAllText(Path.Combine(bundlePath, entry.Key)));
+            }
+
+            Assert.True(File.Exists(Path.Combine(bundlePath, ScriptConstants.ExtensionBundleInstallCompleteMarkerFile)));
         }
 
         [Fact]

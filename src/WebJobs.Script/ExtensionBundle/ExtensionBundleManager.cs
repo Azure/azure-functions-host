@@ -24,6 +24,7 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
     public class ExtensionBundleManager : IExtensionBundleManager
     {
         private const string ExtensionBundleClientName = nameof(ExtensionBundleManager);
+        private const int StagingPublishAttempts = 5;
         private static readonly TimeSpan StaleStagingDirectoryAge = TimeSpan.FromHours(1);
         private readonly IEnvironment _environment;
         private readonly ExtensionBundleOptions _options;
@@ -50,6 +51,12 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
         /// When it expires, the existing bundle is used as-is so that startup is never blocked by a slow or stalled download.
         /// </summary>
         internal TimeSpan UnverifiedBundleVerificationTimeout { get; set; } = TimeSpan.FromMinutes(1);
+
+        /// <summary>
+        /// Gets or sets how long a failed verification of an unmarked bundle suppresses further attempts.
+        /// Transient CDN or file system failures are retried after this interval instead of on every start or never again.
+        /// </summary>
+        internal TimeSpan VerificationRetryInterval { get; set; } = TimeSpan.FromHours(24);
 
         public async Task<ExtensionBundleDetails> GetExtensionBundleDetails()
         {
@@ -106,7 +113,7 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
 
         private async Task<string> GetBundle(HttpClient httpClient)
         {
-            bool bundleFound = TryLocateExtensionBundle(out string bundlePath, out bool requiresVerification);
+            bool bundleFound = TryLocateExtensionBundle(out string bundlePath, out bool shouldAttemptVerification);
 
             if (_environment.IsAppService()
                 || _environment.IsCoreTools()
@@ -124,10 +131,10 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
                     _extensionBundleVersion = latestBundleVersion;
                     bundlePath = await DownloadExtensionBundleAsync(latestBundleVersion, httpClient);
                 }
-                else if (requiresVerification)
+                else if (shouldAttemptVerification)
                 {
                     // Verify the same version that was found locally, so repairing never changes the bundle version in use.
-                    bundlePath = await DownloadExtensionBundleAsync(Path.GetFileName(bundlePath), httpClient);
+                    bundlePath = await VerifyExtensionBundleAsync(bundlePath, Path.GetFileName(bundlePath), httpClient);
                 }
             }
 
@@ -139,10 +146,10 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
             return TryLocateExtensionBundle(out bundlePath, out _);
         }
 
-        private bool TryLocateExtensionBundle(out string bundlePath, out bool requiresVerification)
+        private bool TryLocateExtensionBundle(out string bundlePath, out bool shouldAttemptVerification)
         {
             bundlePath = null;
-            requiresVerification = false;
+            shouldAttemptVerification = false;
             string bundleMetatdataFile = null;
             var paths = new List<string>(_options.ProbingPaths)
                 {
@@ -166,7 +173,7 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
                         {
                             // Only the download path is written by the host, so only bundles there carry an install completion marker.
                             bool isDownloadPath = i == paths.Count - 1;
-                            requiresVerification = isDownloadPath && !IsBundleUsable(bundlePath);
+                            shouldAttemptVerification = isDownloadPath && !IsBundleUsable(bundlePath);
                             _logger.ExtensionBundleFound(bundlePath);
                             break;
                         }
@@ -180,28 +187,35 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
             return bundlePath != null;
         }
 
-        private bool IsBundleInstallationComplete(string bundlePath)
+        private static bool IsBundleInstallationComplete(string bundlePath)
         {
             return FileUtility.FileExists(Path.Combine(bundlePath, ScriptConstants.ExtensionBundleMetadataFile))
-                && (_configOption.ExtensionBundleRepairDisabled
-                    || FileUtility.FileExists(Path.Combine(bundlePath, ScriptConstants.ExtensionBundleInstallCompleteMarkerFile)));
+                && FileUtility.FileExists(Path.Combine(bundlePath, ScriptConstants.ExtensionBundleInstallCompleteMarkerFile));
         }
 
         /// <summary>
         /// Gets a value indicating whether a downloaded bundle can be used without verifying it against a fresh download.
-        /// A bundle whose verification was already attempted and failed (for example, because the CDN is unreachable)
-        /// is used as-is, matching the behavior of earlier hosts, so that verification is not retried on every start.
+        /// A bundle whose verification recently failed (for example, because the CDN is unreachable) is used as-is,
+        /// matching the behavior of earlier hosts, and verification is retried only after <see cref="VerificationRetryInterval"/>.
         /// </summary>
         private bool IsBundleUsable(string bundlePath)
         {
-            return IsBundleInstallationComplete(bundlePath)
-                || (FileUtility.FileExists(Path.Combine(bundlePath, ScriptConstants.ExtensionBundleMetadataFile))
-                    && FileUtility.FileExists(Path.Combine(bundlePath, ScriptConstants.ExtensionBundleVerificationAttemptedMarkerFile)));
+            if (!FileUtility.FileExists(Path.Combine(bundlePath, ScriptConstants.ExtensionBundleMetadataFile)))
+            {
+                return false;
+            }
+
+            if (_configOption.ExtensionBundleRepairDisabled || IsBundleInstallationComplete(bundlePath))
+            {
+                return true;
+            }
+
+            var attemptedMarker = new FileInfo(Path.Combine(bundlePath, ScriptConstants.ExtensionBundleVerificationAttemptedMarkerFile));
+            return attemptedMarker.Exists && DateTime.UtcNow - attemptedMarker.LastWriteTimeUtc < VerificationRetryInterval;
         }
 
         private async Task<string> DownloadExtensionBundleAsync(string version, HttpClient httpClient)
         {
-            string bundleMetatdataFile = Path.Combine(_options.DownloadPath, version, ScriptConstants.ExtensionBundleMetadataFile);
             string bundlePath = Path.Combine(_options.DownloadPath, version);
             if (IsBundleUsable(bundlePath))
             {
@@ -209,18 +223,48 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
                 return bundlePath;
             }
 
-            // A bundle without a completion marker was either installed by an earlier host version or only partially extracted.
-            // Previous hosts used such bundles as-is, so any failure to verify it falls back to the existing bundle.
-            bool unverifiedBundleExists = FileUtility.FileExists(bundleMetatdataFile);
-            if (unverifiedBundleExists)
+            if (FileUtility.FileExists(Path.Combine(bundlePath, ScriptConstants.ExtensionBundleMetadataFile)))
             {
-                _logger.ExtensionBundleInstallIncomplete(bundlePath);
+                return await VerifyExtensionBundleAsync(bundlePath, version, httpClient);
             }
 
+            await DownloadAndInstallExtensionBundleAsync(bundlePath, version, httpClient, CancellationToken.None);
+            return IsBundleInstallationComplete(bundlePath) ? bundlePath : null;
+        }
+
+        /// <summary>
+        /// Verifies an existing bundle that has no install completion marker against a fresh download, restoring missing or incomplete files.
+        /// Such a bundle was either installed by an earlier host version or only partially extracted. Earlier hosts used it as-is,
+        /// so any failure, including exceeding <see cref="UnverifiedBundleVerificationTimeout"/>, falls back to the existing bundle.
+        /// </summary>
+        private async Task<string> VerifyExtensionBundleAsync(string bundlePath, string version, HttpClient httpClient)
+        {
+            _logger.ExtensionBundleInstallIncomplete(bundlePath);
+
+            using var verificationTimeout = new CancellationTokenSource(UnverifiedBundleVerificationTimeout);
+            try
+            {
+                await DownloadAndInstallExtensionBundleAsync(bundlePath, version, httpClient, verificationTimeout.Token);
+                if (IsBundleInstallationComplete(bundlePath))
+                {
+                    return bundlePath;
+                }
+
+                _logger.ExtensionBundleRepairFailed(bundlePath);
+            }
+            catch (Exception ex)
+            {
+                _logger.ExtensionBundleRepairFailed(bundlePath, ex);
+            }
+
+            WriteVerificationAttemptedMarker(bundlePath);
+            return bundlePath;
+        }
+
+        private async Task DownloadAndInstallExtensionBundleAsync(string bundlePath, string version, HttpClient httpClient, CancellationToken cancellationToken)
+        {
             string zipDirectoryPath = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
             string zipFilePath = Path.Combine(zipDirectoryPath, $"{_options.Id}.{version}.zip");
-
-            using var verificationTimeout = unverifiedBundleExists ? new CancellationTokenSource(UnverifiedBundleVerificationTimeout) : null;
 
             try
             {
@@ -229,35 +273,15 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
                 var zipUri = new Uri($"{_cdnUri}/{ScriptConstants.ExtensionBundleDirectory}/{_options.Id}/{version}/{_options.Id}.{version}_{bundleFlavor}.zip");
 
                 FileUtility.EnsureDirectoryExists(zipDirectoryPath);
-                if (await TryDownloadZipFileAsync(zipUri, zipFilePath, httpClient, verificationTimeout?.Token ?? CancellationToken.None))
+                if (await TryDownloadZipFileAsync(zipUri, zipFilePath, httpClient, cancellationToken))
                 {
                     InstallExtensionBundle(zipFilePath, bundlePath, version);
                 }
-            }
-            catch (Exception ex) when (unverifiedBundleExists)
-            {
-                _logger.ExtensionBundleRepairFailed(bundlePath, ex);
-                WriteVerificationAttemptedMarker(bundlePath);
-                return bundlePath;
             }
             finally
             {
                 TryDeleteDirectory(zipDirectoryPath);
             }
-
-            if (IsBundleInstallationComplete(bundlePath))
-            {
-                return bundlePath;
-            }
-
-            if (unverifiedBundleExists)
-            {
-                _logger.ExtensionBundleRepairFailed(bundlePath);
-                WriteVerificationAttemptedMarker(bundlePath);
-                return bundlePath;
-            }
-
-            return null;
         }
 
         private void WriteVerificationAttemptedMarker(string bundlePath)
@@ -275,7 +299,8 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
         /// <summary>
         /// Extracts the bundle into a staging directory next to the final bundle directory and then publishes it.
         /// A new bundle is published with a single directory rename, so other instances sharing the file system never
-        /// observe a partially extracted bundle. An existing incomplete bundle is repaired in place by restoring missing or
+        /// observe a partially extracted bundle. If the rename keeps failing, the staged files are copied as in a repair.
+        /// An existing incomplete bundle is repaired in place by restoring missing or
         /// incomplete files; existing files are never deleted because other instances may be loading assemblies from them.
         /// The install completion marker is always written last.
         /// </summary>
@@ -313,17 +338,33 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
             }
         }
 
-        private static bool TryPublishStagingDirectory(string stagingPath, string bundlePath)
+        private bool TryPublishStagingDirectory(string stagingPath, string bundlePath)
         {
-            try
+            for (int attempt = 1; ; attempt++)
             {
-                Directory.Move(stagingPath, bundlePath);
-                return true;
-            }
-            catch (IOException) when (Directory.Exists(bundlePath))
-            {
-                // Another instance published the bundle directory first.
-                return false;
+                try
+                {
+                    Directory.Move(stagingPath, bundlePath);
+                    return true;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    if (Directory.Exists(bundlePath))
+                    {
+                        // Another instance published the bundle directory first.
+                        return false;
+                    }
+
+                    if (attempt == StagingPublishAttempts)
+                    {
+                        // The caller falls back to copying the staged files into the bundle directory.
+                        _logger.ExtensionBundleFileOperationFailed(stagingPath, ex);
+                        return false;
+                    }
+
+                    // Antivirus scanners briefly lock newly extracted assemblies, which makes the directory rename fail transiently.
+                    Thread.Sleep(TimeSpan.FromMilliseconds(100 * attempt));
+                }
             }
         }
 
@@ -369,7 +410,7 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
         /// Copies the file next to its destination and then renames it over the destination, so a concurrent repair or an
         /// interrupted copy never leaves a partially written file at a path that readers trust once the bundle is marked complete.
         /// </summary>
-        private static void ReplaceFileAtomically(string sourceFile, string destinationFile)
+        private void ReplaceFileAtomically(string sourceFile, string destinationFile)
         {
             // The temporary name does not end with the original extension, so it is never picked up as an assembly or metadata file.
             string temporaryFile = Path.Combine(Path.GetDirectoryName(destinationFile), $".{Path.GetFileName(destinationFile)}.{Guid.NewGuid():N}.repair");
@@ -384,11 +425,9 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
                 {
                     File.Delete(temporaryFile);
                 }
-                catch (IOException)
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
-                }
-                catch (UnauthorizedAccessException)
-                {
+                    _logger.ExtensionBundleFileOperationFailed(temporaryFile, ex);
                 }
             }
         }
@@ -503,6 +542,11 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
                     GetDiskUsageSafe(filePath),
                     azureRef);
                 return false;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // The caller's verification time limit expired; it reports the failure and falls back to the existing bundle.
+                throw;
             }
             catch (Exception ex)
             {

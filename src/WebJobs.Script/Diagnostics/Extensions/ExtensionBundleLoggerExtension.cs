@@ -130,7 +130,7 @@ namespace Microsoft.Azure.WebJobs.Script.Diagnostics.Extensions
 
         private static readonly Action<ILogger, string, Exception> _extensionBundleFileOperationFailed =
             LoggerMessage.Define<string>(
-            LogLevel.Debug,
+            LogLevel.Warning,
             new EventId(119, nameof(ExtensionBundleFileOperationFailed)),
             "Extension bundle file operation failed for path {path}.");
 
