@@ -289,6 +289,11 @@ internal sealed class WorkerPodStateManager
     /// <remarks>
     /// The caller must hold <see cref="_stateLock"/>. Waiting callers resume asynchronously,
     /// rather than running inline when their tasks are completed.
+    /// <para>
+    /// Every published change must advance <see cref="WorkerPodState.Revision"/>. Polls that start after this update,
+    /// or that time out concurrently with it, detect changes only by revision, and the platform checkpoint publishes the
+    /// revision as its version. A change published without a new revision can therefore be missed until the next one.
+    /// </para>
     /// </remarks>
     private void UpdateStateAndNotifyWaitersLocked(WorkerPodState state)
     {

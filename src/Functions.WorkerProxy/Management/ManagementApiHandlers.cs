@@ -19,6 +19,15 @@ internal static class ManagementApiHandlers
     public static IResult GetWorkerReady(WorkerPodStateManager manager) =>
         manager.State.IsWorkerReady ? TypedResults.Ok() : TypedResults.StatusCode(StatusCodes.Status503ServiceUnavailable);
 
+    /// <summary>
+    /// Validates an assignment request and applies it to the pod, mapping the outcome to an HTTP result.
+    /// </summary>
+    /// <param name="request">The assignment request received from the platform.</param>
+    /// <param name="manager">The owner of the current pod state.</param>
+    /// <returns>
+    /// HTTP 201 for a new assignment, HTTP 204 when the same assignment is replayed, HTTP 400 for an invalid request,
+    /// HTTP 409 for a conflicting assignment or terminated worker, or HTTP 503 when the worker is not ready.
+    /// </returns>
     public static IResult AssignWorker(WorkerAssignRequest request, WorkerPodStateManager manager)
     {
         if (!WorkerAssignRequestValidator.TryCreateAssignment(
