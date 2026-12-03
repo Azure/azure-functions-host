@@ -31,6 +31,12 @@ internal sealed class WorkerPodStateManager
     private long _lastSessionId;
     private int _assignmentClaimed;
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="WorkerPodStateManager"/> class.
+    /// Creates the pod's initial state and captures its startup time.
+    /// </summary>
+    /// <param name="options">The worker proxy configuration containing the pod identity.</param>
+    /// <param name="timeProvider">The clock used for startup time and state-poll deadlines.</param>
     public WorkerPodStateManager(
         IOptions<WorkerProxyOptions> options,
         TimeProvider timeProvider)
@@ -42,7 +48,7 @@ internal sealed class WorkerPodStateManager
         ArgumentException.ThrowIfNullOrWhiteSpace(podName);
 
         _timeProvider = timeProvider;
-        _state = WorkerPodState.CreateUnassigned(podName);
+        _state = WorkerPodState.CreateUnassigned(podName, _timeProvider.GetUtcNow());
     }
 
     /// <summary>
@@ -283,6 +289,11 @@ internal sealed class WorkerPodStateManager
     /// <remarks>
     /// The caller must hold <see cref="_stateLock"/>. Waiting callers resume asynchronously,
     /// rather than running inline when their tasks are completed.
+    /// <para>
+    /// Every published change must advance <see cref="WorkerPodState.Revision"/>. Polls that start after this update,
+    /// or that time out concurrently with it, detect changes only by revision, and the platform checkpoint publishes the
+    /// revision as its version. A change published without a new revision can therefore be missed until the next one.
+    /// </para>
     /// </remarks>
     private void UpdateStateAndNotifyWaitersLocked(WorkerPodState state)
     {
