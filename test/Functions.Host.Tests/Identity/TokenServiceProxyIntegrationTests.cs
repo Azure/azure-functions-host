@@ -581,11 +581,32 @@ public sealed class TokenServiceProxyIntegrationTests
                 "--WorkerProxy:HttpPort", "0",
                 "--WorkerProxy:TokenServiceProxy:Enabled", "true",
                 "--WorkerProxy:TokenServiceProxy:Port", "0",
-                "--IDENTITY_HEADER", LocalSecret,
                 "--Logging:LogLevel:Default", "Warning",
                 .. overrides
             ]);
-            await proxy.StartAsync();
+            try
+            {
+                await proxy.StartAsync();
+                using HttpClient management = new()
+                {
+                    BaseAddress = new UriBuilder(proxy.Services.GetRequiredService<ProxyEndpoints>().GetManagementAddress())
+                    {
+                        Host = IPAddress.Loopback.ToString()
+                    }.Uri
+                };
+                using StringContent assignment = new($$"""
+                    {"startupMode":"Preconfigured","functionAppName":"token-proxy-app","functionGroupName":"http","isAlwaysReady":false,
+                     "environment":{"IDENTITY_HEADER":"{{LocalSecret}}"},"functionAppDirectory":"","maxHttpConcurrency":16}
+                    """, Encoding.UTF8, "application/json");
+                using HttpResponseMessage accepted = await management.PutAsync("/admin/worker/assignment", assignment);
+                Assert.Equal(HttpStatusCode.Created, accepted.StatusCode);
+            }
+            catch
+            {
+                await proxy.DisposeAsync();
+                throw;
+            }
+
             return new Harness(proxy, new HttpClient(new RespondingHandler(respond)));
         }
 
