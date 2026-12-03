@@ -76,7 +76,14 @@ simulate.MapPost("/worker/{workerProxyName}/assign", async (string workerProxyNa
         return Results.NotFound($"Unknown worker proxy '{workerProxyName}'.");
     }
 
-    WorkerAssignment assignment = new("Preconfigured", AppName, "http", false, [], string.Empty, MaxHttpConcurrency: 16,
+    Dictionary<string, string> environment = [];
+    if (workerProxy.IdentityHeader is not null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(workerProxy.IdentityHeader);
+        environment["IDENTITY_HEADER"] = workerProxy.IdentityHeader;
+    }
+
+    WorkerAssignment assignment = new("Preconfigured", AppName, "http", false, environment, string.Empty, MaxHttpConcurrency: 16,
         HttpProxyEndpoint: $"{workerProxy.HttpProxyEndpoint.Host}:{workerProxy.HttpProxyEndpoint.Port}");
     using HttpResponseMessage response = await clients.CreateClient(workerProxy.Name)
         .PutAsJsonAsync("/admin/worker/assignment", assignment, cancellationToken);
@@ -190,6 +197,8 @@ internal partial class Program
         public required Uri WorkerGrpcEndpoint { get; init; }
 
         public required string WorkerId { get; init; }
+
+        public string? IdentityHeader { get; init; }
     }
 
     private sealed record HostAssignmentContext(int SiteId, string SiteName, Dictionary<string, string> Environment);
