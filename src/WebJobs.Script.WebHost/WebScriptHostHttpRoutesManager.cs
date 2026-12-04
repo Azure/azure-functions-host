@@ -1,4 +1,4 @@
-﻿// Copyright (c) .NET Foundation. All rights reserved.
+// Copyright (c) .NET Foundation. All rights reserved.
 // Licensed under the MIT License. See License.txt in the project root for license information.
 
 using System;
@@ -49,7 +49,7 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost
             }
 
             // RouteCollection picks the first matching route, so map specific templates before catch-alls instead of relying on name order.
-            var functions = host.Functions.OrderBy(f => f.HttpTriggerAttribute is null ? decimal.MaxValue : RoutePrecedence.ComputeInbound(TemplateParser.Parse(GetRoute(f))));
+            var functions = host.Functions.OrderBy(GetRoutePrecedence);
 
             foreach (var function in functions)
             {
@@ -111,6 +111,24 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost
 
             ILogger logger = _loggerFactory.CreateLogger<WebScriptHostHttpRoutesManager>();
             logger.LogInformation(routesLogBuilder.ToString());
+        }
+
+        private static decimal GetRoutePrecedence(FunctionDescriptor function)
+        {
+            if (function.HttpTriggerAttribute is null)
+            {
+                return decimal.MaxValue;
+            }
+
+            try
+            {
+                return RoutePrecedence.ComputeInbound(TemplateParser.Parse(GetRoute(function) ?? string.Empty));
+            }
+            catch (Exception)
+            {
+                // TemplateParser rejects some routes that are valid after the prefix is added, such as "~foo" under "api". Map them last instead of failing every route.
+                return decimal.MaxValue;
+            }
         }
 
         private static string GetRoute(FunctionDescriptor function)

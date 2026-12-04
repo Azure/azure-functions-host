@@ -37,6 +37,27 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
 
             manager.InitializeHttpFunctionRoutes(host.Object);
 
+            var routeContext = await RouteAsync(router, method, path);
+
+            Assert.Equal(expectedFunction, routeContext.RouteData.DataTokens[HttpExtensionConstants.FunctionNameRouteTokenKey]);
+        }
+
+        [Fact]
+        public async Task InitializeHttpFunctionRoutes_MapsRouteThatCannotBeRanked()
+        {
+            var router = new WebJobsRouter(Mock.Of<IInlineConstraintResolver>());
+            var host = new Mock<IScriptJobHost>();
+            host.Setup(h => h.Functions).Returns(new Collection<FunctionDescriptor> { CreateHttpFunction("tilde", "~foo") });
+            var manager = new WebScriptHostHttpRoutesManager(Options.Create(new HttpOptions { RoutePrefix = "api" }), router, NullLoggerFactory.Instance, new TestEnvironment());
+
+            manager.InitializeHttpFunctionRoutes(host.Object);
+
+            var routeContext = await RouteAsync(router, "GET", "/api/~foo");
+            Assert.Equal("tilde", routeContext.RouteData.DataTokens[HttpExtensionConstants.FunctionNameRouteTokenKey]);
+        }
+
+        private static async Task<RouteContext> RouteAsync(WebJobsRouter router, string method, string path)
+        {
             var httpContext = new DefaultHttpContext
             {
                 RequestServices = new ServiceCollection().AddLogging().BuildServiceProvider()
@@ -45,8 +66,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
             httpContext.Request.Path = path;
             var routeContext = new RouteContext(httpContext);
             await router.RouteAsync(routeContext);
-
-            Assert.Equal(expectedFunction, routeContext.RouteData.DataTokens[HttpExtensionConstants.FunctionNameRouteTokenKey]);
+            return routeContext;
         }
 
         private static FunctionDescriptor CreateHttpFunction(string name, string route, params string[] methods)
