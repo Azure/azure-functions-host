@@ -19,5 +19,15 @@ namespace Microsoft.Azure.WebJobs.Script.Workers.Http
         /// Gets or sets the authorization level.
         /// </summary>
         public AuthorizationLevel? AuthorizationLevel { get; set; }
+
+        /// <summary>
+        /// Gets or sets the function name. When not set, the name is derived from the route position (http-handler{n}).
+        /// </summary>
+        public string Name { get; set; }
+
+        /// <summary>
+        /// Gets or sets the HTTP methods the route accepts. When not set or empty, all methods are accepted.
+        /// </summary>
+        public string[] Methods { get; set; }
     }
 }

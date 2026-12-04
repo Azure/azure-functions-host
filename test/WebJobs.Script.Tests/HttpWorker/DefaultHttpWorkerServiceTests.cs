@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Dynamic;
 using System.Linq;
 using System.Net;
@@ -32,6 +33,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.HttpWorker
     public class DefaultHttpWorkerServiceTests
     {
         private const string TestFunctionName = "testFunctionName";
+        private const string ClientTraceParent = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01";
         private HttpClient _httpClient;
         private TestEnvironment _testEnvironment;
         private DefaultHttpWorkerService _defaultHttpWorkerService;
@@ -571,6 +573,65 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.HttpWorker
         }
 
         [Fact]
+        public async Task ProxyInvocationRequest_SetsFunctionNameHeader()
+        {
+            var request = SetUpMockHttpRequestForProxying().Object;
+            request.Headers["x-ms-function-name"] = "client-function-name";
+
+            await InvokeWithProxyHeadersAsync(request, headers =>
+                Assert.Equal(TestFunctionName, headers["x-ms-function-name"].ToString()));
+        }
+
+        [Fact]
+        public async Task ProxyInvocationRequest_ForwardsHostTraceContext()
+        {
+            var request = SetUpMockHttpRequestForProxying().Object;
+            request.Headers["traceparent"] = ClientTraceParent;
+            request.Headers["tracestate"] = "client=value";
+            request.Headers["Request-Id"] = "client-id";
+
+            using var activity = new Activity("HostRequest").SetIdFormat(ActivityIdFormat.W3C).SetParentId(ClientTraceParent);
+            activity.TraceStateString = "host=value";
+            activity.Start();
+
+            await InvokeWithProxyHeadersAsync(request, headers =>
+            {
+                Assert.Equal(activity.Id, headers["traceparent"].ToString());
+                Assert.Equal(activity.TraceStateString, headers["tracestate"].ToString());
+                Assert.False(headers.ContainsKey("Request-Id"));
+            });
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ProxyInvocationRequest_KeepsClientTraceContext_WithoutW3CActivity(bool hierarchicalActivity)
+        {
+            var request = SetUpMockHttpRequestForProxying().Object;
+            request.Headers["traceparent"] = ClientTraceParent;
+            request.Headers["tracestate"] = "client=value";
+            request.Headers["Request-Id"] = "client-id";
+
+            var previousActivity = Activity.Current;
+            Activity.Current = null;
+            using var activity = hierarchicalActivity ? new Activity("HostRequest").SetIdFormat(ActivityIdFormat.Hierarchical).Start() : null;
+            try
+            {
+                await InvokeWithProxyHeadersAsync(request, headers =>
+                {
+                    Assert.Equal(ClientTraceParent, headers["traceparent"].ToString());
+                    Assert.Equal("client=value", headers["tracestate"].ToString());
+                    Assert.Equal("client-id", headers["Request-Id"].ToString());
+                });
+            }
+            finally
+            {
+                activity?.Stop();
+                Activity.Current = previousActivity;
+            }
+        }
+
+        [Fact]
         public async Task ProxyInvocationRequest_ThrowsException_WhenHttpRequestIsMissing()
         {
             var mockHttpClient = new Mock<HttpClient>();
@@ -635,6 +696,47 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.HttpWorker
             _mockHttpProxyService.Verify(m => m.EnsureSuccessfulForwardingAsync(testScriptInvocationContext), Times.Once);
             Assert.True(testScriptInvocationContext.ResultSource.Task.IsFaulted);
             Assert.IsType<HttpForwardingException>(testScriptInvocationContext.ResultSource.Task.Exception.InnerException);
+        }
+
+        [Theory]
+        [InlineData(false, 500, false)]
+        [InlineData(true, 499, false)]
+        [InlineData(true, 500, true)]
+        [InlineData(true, 503, true)]
+        public async Task ProxyInvocationRequest_FailInvocationOnServerError(bool failOnServerError, int statusCode, bool expectFaulted)
+        {
+            var testScriptInvocationContext = HttpWorkerTestUtilities.GetSimpleHttpTriggerScriptInvocationContext("TestFunction", Guid.NewGuid(), _functionLogger);
+            var mockHttpRequest = SetUpMockHttpRequestForProxying();
+            var mockResponse = new Mock<HttpResponse>();
+            mockResponse.SetupGet(r => r.StatusCode).Returns(statusCode);
+            Mock.Get(mockHttpRequest.Object.HttpContext).SetupGet(c => c.Response).Returns(mockResponse.Object);
+            testScriptInvocationContext.Inputs = new List<(string Name, DataType Type, object Val)> { ("req", DataType.Undefined, mockHttpRequest.Object) };
+
+            _mockHttpProxyService.Setup(m => m.StartForwarding(testScriptInvocationContext, It.IsAny<Uri>()));
+            _mockHttpProxyService.Setup(m => m.EnsureSuccessfulForwardingAsync(testScriptInvocationContext)).Returns(Task.CompletedTask);
+
+            var testOptions = new HttpWorkerOptions
+            {
+                EnableProxyingHttpRequest = true,
+                Http = new CustomHandlerHttpOptions { FailInvocationOnServerError = failOnServerError }
+            };
+
+            _defaultHttpWorkerService = new DefaultHttpWorkerService(
+                new Mock<HttpClient>().Object,
+                new OptionsWrapper<HttpWorkerOptions>(testOptions),
+                _testLogger,
+                _testEnvironment,
+                new OptionsWrapper<ScriptJobHostOptions>(_scriptJobHostOptions),
+                _mockHttpProxyService.Object);
+
+            await _defaultHttpWorkerService.InvokeAsync(testScriptInvocationContext);
+
+            Assert.Equal(expectFaulted, testScriptInvocationContext.ResultSource.Task.IsFaulted);
+            if (expectFaulted)
+            {
+                var exception = Assert.IsType<HttpWorkerServerErrorException>(testScriptInvocationContext.ResultSource.Task.Exception.InnerException);
+                Assert.Equal(statusCode, exception.StatusCode);
+            }
         }
 
         private async void ValidateDefaultInvocationRequest(HttpRequestMessage httpRequestMessage)
@@ -714,6 +816,25 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.HttpWorker
         private void RequestHandler(HttpRequestMessage httpRequestMessage)
         {
             //used for tests that do not need request validation
+        }
+
+        private async Task InvokeWithProxyHeadersAsync(HttpRequest request, Action<IHeaderDictionary> assertHeaders)
+        {
+            var invocation = HttpWorkerTestUtilities.GetSimpleHttpTriggerScriptInvocationContext(TestFunctionName, _testInvocationId, _functionLogger);
+            invocation.Inputs = new List<(string Name, DataType Type, object Val)> { ("req", DataType.Undefined, request) };
+            _mockHttpProxyService.Setup(m => m.StartForwarding(invocation, It.IsAny<Uri>()))
+                .Callback(() => assertHeaders(request.Headers));
+            _mockHttpProxyService.Setup(m => m.EnsureSuccessfulForwardingAsync(invocation)).Returns(Task.CompletedTask);
+
+            _httpWorkerOptions.EnableProxyingHttpRequest = true;
+            using var httpClient = new HttpClient();
+            var service = new DefaultHttpWorkerService(
+                httpClient, new OptionsWrapper<HttpWorkerOptions>(_httpWorkerOptions), _testLogger,
+                _testEnvironment, new OptionsWrapper<ScriptJobHostOptions>(_scriptJobHostOptions), _mockHttpProxyService.Object);
+
+            await service.InvokeAsync(invocation);
+            await invocation.ResultSource.Task;
+            _mockHttpProxyService.Verify(m => m.StartForwarding(invocation, It.IsAny<Uri>()), Times.Once);
         }
 
         private Mock<HttpRequest> SetUpMockHttpRequestForProxying()

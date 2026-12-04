@@ -17,5 +17,10 @@ namespace Microsoft.Azure.WebJobs.Script.Workers.Http
         /// Gets or sets route mapping for a HTTP worker.
         /// </summary>
         public IEnumerable<HttpWorkerRoute> Routes { get; set; }
+
+        /// <summary>
+        /// Gets or sets a value indicating whether a proxied response with a 5xx status code fails the invocation.
+        /// </summary>
+        public bool FailInvocationOnServerError { get; set; }
     }
 }
