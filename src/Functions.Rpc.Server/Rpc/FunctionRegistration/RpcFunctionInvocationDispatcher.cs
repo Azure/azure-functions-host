@@ -13,6 +13,7 @@ using Microsoft.Azure.WebJobs.Logging;
 using Microsoft.Azure.WebJobs.Script.Config;
 using Microsoft.Azure.WebJobs.Script.Description;
 using Microsoft.Azure.WebJobs.Script.Diagnostics;
+using Microsoft.Azure.WebJobs.Script.Diagnostics.Extensions;
 using Microsoft.Azure.WebJobs.Script.Eventing;
 using Microsoft.Azure.WebJobs.Script.ManagedDependencies;
 using Microsoft.Azure.WebJobs.Script.Metrics;
@@ -627,7 +628,8 @@ namespace Microsoft.Azure.WebJobs.Script.Workers.Rpc
             else if (!_jobHostLanguageWorkerChannelManager.GetChannels().Any())
             {
                 _hostMetrics.AppFailure();
-                _logger.LogError("Exceeded language worker restart retry count for runtime:{runtime}. Shutting down and proactively recycling the Functions Host to recover", runtime);
+                _languageWorkerErrors.TryPeek(out WorkerErrorEvent lastWorkerError);
+                _logger.WorkerRestartRetriesExceeded(runtime, lastWorkerError?.Exception);
                 _applicationLifetime.StopApplication();
             }
         }
