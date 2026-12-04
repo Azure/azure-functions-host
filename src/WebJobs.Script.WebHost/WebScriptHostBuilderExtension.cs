@@ -142,14 +142,6 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost
                 })
                 .ConfigureServices(services =>
                 {
-                    var webHostEnvironment = rootServiceProvider.GetService<IScriptWebHostEnvironment>();
-
-                    if (composition.SupportsBackgroundTriggerSync &&
-                        FunctionsSyncManager.IsSyncTriggersEnvironment(webHostEnvironment, environment))
-                    {
-                        services.AddSingleton<IHostedService, FunctionsSyncService>();
-                    }
-
                     if (!environment.IsV2CompatibilityMode())
                     {
                         new FunctionsMvcBuilder(services).AddNewtonsoftJson();
