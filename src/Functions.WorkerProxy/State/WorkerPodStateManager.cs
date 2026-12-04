@@ -163,9 +163,10 @@ internal sealed class WorkerPodStateManager
 
         lock (_stateLock)
         {
-            // Pre-assignment transport sessions may be replaced; an assigned pod's termination is terminal.
+            // A pre-assignment session may be replaced after Worker-first termination; Runtime loss and an assigned pod's termination are terminal.
             if (sessionId <= _lastSessionId ||
-                _state.AssignmentState is WorkerAssignmentState.Failed or WorkerAssignmentState.Terminated)
+                _state.AssignmentState is WorkerAssignmentState.Failed or WorkerAssignmentState.Terminated ||
+                _state.RemovalRequested)
             {
                 return false;
             }
@@ -201,7 +202,7 @@ internal sealed class WorkerPodStateManager
 
         lock (_stateLock)
         {
-            if (_state.SessionId != sessionId || !_state.IsWorkerAttached)
+            if (_state.SessionId != sessionId || !_state.IsWorkerAttached || _state.RemovalRequested)
             {
                 return false;
             }
@@ -241,7 +242,8 @@ internal sealed class WorkerPodStateManager
         lock (_stateLock)
         {
             if (sessionId < _lastSessionId ||
-                _state.AssignmentState is WorkerAssignmentState.Failed or WorkerAssignmentState.Terminated)
+                _state.AssignmentState is WorkerAssignmentState.Failed or WorkerAssignmentState.Terminated ||
+                _state.RemovalRequested)
             {
                 return false;
             }
@@ -304,6 +306,11 @@ internal sealed class WorkerPodStateManager
 
         lock (_stateLock)
         {
+            if (_state.RemovalRequested)
+            {
+                return false;
+            }
+
             if (sessionId < _lastSessionId)
             {
                 return false;
@@ -350,7 +357,41 @@ internal sealed class WorkerPodStateManager
     }
 
     /// <summary>
-    /// Records or replays assignment atomically with worker lifecycle and terminal state.
+    /// Publishes sticky removal and clears live worker and assignment identity.
+    /// </summary>
+    public bool RequestRemoval()
+    {
+        lock (_stateLock)
+        {
+            if (_state.RemovalRequested)
+            {
+                return false;
+            }
+
+            _assignment = null;
+            _assignmentClaimed = 0;
+            UpdateStateAndNotifyWaitersLocked(_state with
+            {
+                Revision = checked(_state.Revision + 1),
+                SessionId = null,
+                IsWorkerAttached = false,
+                WorkerId = null,
+                AssignmentState = WorkerAssignmentState.Unassigned,
+                StartupMode = null,
+                FunctionAppName = null,
+                FunctionGroupName = null,
+                MaxHttpConcurrency = null,
+                IsAlwaysReady = null,
+                RuntimeIdentity = null,
+                RuntimeInitialized = false,
+                RemovalRequested = true
+            });
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Records or replays assignment atomically with worker readiness and terminal state.
     /// </summary>
     public WorkerAssignmentResult Assign(WorkerAssignment assignment)
     {
@@ -358,6 +399,11 @@ internal sealed class WorkerPodStateManager
 
         lock (_stateLock)
         {
+            if (_state.RemovalRequested)
+            {
+                return WorkerAssignmentResult.WorkerNotReady;
+            }
+
             // Replay/conflict takes precedence over current readiness, including after the assigned stream terminates.
             if (_assignment is not null)
             {
