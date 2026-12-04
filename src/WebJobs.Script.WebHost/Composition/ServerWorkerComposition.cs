@@ -4,6 +4,7 @@
 using System;
 using Microsoft.Azure.WebJobs.Script.Composition;
 using Microsoft.Azure.WebJobs.Script.Grpc;
+using Microsoft.Azure.WebJobs.Script.WebHost.Management;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
@@ -33,5 +34,13 @@ internal sealed class ServerWorkerComposition : IWorkerComposition
         ArgumentNullException.ThrowIfNull(rootServiceProvider);
 
         services.AddRpcScriptHostServices();
+
+        IScriptWebHostEnvironment webHostEnvironment = rootServiceProvider.GetRequiredService<IScriptWebHostEnvironment>();
+        IEnvironment environment = rootServiceProvider.GetRequiredService<IEnvironment>();
+
+        if (FunctionsSyncManager.IsSyncTriggersEnvironment(webHostEnvironment, environment))
+        {
+            services.AddSingleton<IHostedService, FunctionsSyncService>();
+        }
     }
 }

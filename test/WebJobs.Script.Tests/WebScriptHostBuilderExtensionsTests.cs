@@ -182,12 +182,9 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
         }
 
         [Theory]
-        [InlineData(null, true, true)]
-        [InlineData(true, true, true)]
-        [InlineData(false, true, false)]
-        [InlineData(true, false, false)]
-        public void AddWebScriptHost_RegistersBackgroundSyncOnlyWhenSupported(
-            bool? supportsBackgroundTriggerSync, bool validSyncEnvironment, bool expected)
+        [InlineData(true)]
+        [InlineData(false)]
+        public void AddWebScriptHost_ServerCompositionRegistersBackgroundSyncInSyncEnvironment(bool validSyncEnvironment)
         {
             var environment = new TestEnvironment();
             if (validSyncEnvironment)
@@ -195,19 +192,15 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
                 environment.SetEnvironmentVariable(EnvironmentSettingNames.WebSiteAuthEncryptionKey, "test-key");
             }
 
-            var composition = new RecordingWorkerComposition(addCommonRpcServices: false);
-            composition.SupportsBackgroundTriggerSync = supportsBackgroundTriggerSync ?? true;
-
             using IHost host = new HostBuilder()
                 .ConfigureDefaultTestWebScriptHost(
                     configureWebJobs: null,
                     configure: ConfigureScriptPath,
                     runStartupHostedServices: true,
-                    configureRootServices: services => services.AddSingleton<IEnvironment>(environment),
-                    composition: supportsBackgroundTriggerSync.HasValue ? composition : null)
+                    configureRootServices: services => services.AddSingleton<IEnvironment>(environment))
                 .ConfigureServices(services =>
                 {
-                    Assert.Equal(expected, services.Any(descriptor =>
+                    Assert.Equal(validSyncEnvironment, services.Any(descriptor =>
                         descriptor.ServiceType == typeof(IHostedService) &&
                         descriptor.ImplementationType == typeof(FunctionsSyncService)));
                 })
@@ -349,8 +342,6 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
             }
 
             public int ScriptHostConfigurationCount { get; private set; }
-
-            public bool SupportsBackgroundTriggerSync { get; set; } = true;
 
             public void ConfigureWebHostServices(IServiceCollection services, IMvcBuilder mvcBuilder)
             {
