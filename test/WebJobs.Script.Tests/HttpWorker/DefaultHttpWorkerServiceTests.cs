@@ -602,8 +602,10 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.HttpWorker
             });
         }
 
-        [Fact]
-        public async Task ProxyInvocationRequest_RemovesClientTraceContext_WithoutActivity()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ProxyInvocationRequest_KeepsClientTraceContext_WithoutW3CActivity(bool hierarchicalActivity)
         {
             var request = SetUpMockHttpRequestForProxying().Object;
             request.Headers["traceparent"] = ClientTraceParent;
@@ -612,17 +614,19 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.HttpWorker
 
             var previousActivity = Activity.Current;
             Activity.Current = null;
+            using var activity = hierarchicalActivity ? new Activity("HostRequest").SetIdFormat(ActivityIdFormat.Hierarchical).Start() : null;
             try
             {
                 await InvokeWithProxyHeadersAsync(request, headers =>
                 {
-                    Assert.False(headers.ContainsKey("traceparent"));
-                    Assert.False(headers.ContainsKey("tracestate"));
-                    Assert.False(headers.ContainsKey("Request-Id"));
+                    Assert.Equal(ClientTraceParent, headers["traceparent"].ToString());
+                    Assert.Equal("client=value", headers["tracestate"].ToString());
+                    Assert.Equal("client-id", headers["Request-Id"].ToString());
                 });
             }
             finally
             {
+                activity?.Stop();
                 Activity.Current = previousActivity;
             }
         }

@@ -224,12 +224,10 @@ namespace Microsoft.Azure.WebJobs.Script.Workers.Http
             headers[HttpWorkerConstants.InvocationIdHeaderName] = scriptInvocationContext.ExecutionContext.InvocationId.ToString();
             headers[HttpWorkerConstants.FunctionNameHeaderName] = scriptInvocationContext.FunctionMetadata.Name;
 
-            headers.Remove("traceparent");
-            headers.Remove("tracestate");
-            headers.Remove("Request-Id");
-
             if (Activity.Current is { IdFormat: ActivityIdFormat.W3C } activity)
             {
+                headers.Remove("tracestate");
+                headers.Remove("Request-Id");
                 headers["traceparent"] = activity.Id;
                 if (!string.IsNullOrEmpty(activity.TraceStateString))
                 {
