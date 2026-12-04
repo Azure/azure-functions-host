@@ -181,9 +181,15 @@ public partial class FunctionRpcRelayTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Relay_HttpInitializationBeforeAssignment_WaitsForAcceptedOrigin(bool identifiedRuntime)
+    [InlineData(true, "http://localhost:1234/", "http")]
+    [InlineData(false, "http://localhost:1234/", "http")]
+    [InlineData(true, null, "durable")]
+    [InlineData(false, null, "durable")]
+    [InlineData(true, "", "function:TimerProcessor")]
+    [InlineData(false, "", "function:TimerProcessor")]
+    [InlineData(true, " ", "deployment:validation")]
+    [InlineData(false, " ", "deployment:validation")]
+    public async Task Relay_InitializationBeforeAssignment_WaitsForAssignedCapabilities(bool identifiedRuntime, string? httpUri, string group)
     {
         await using WorkerProxyWebApplicationFactory factory = new();
         FunctionRpcRelay relay = factory.Services.GetRequiredService<FunctionRpcRelay>();
@@ -199,7 +205,9 @@ public partial class FunctionRpcRelayTests
         StreamingMessage init = new() { RequestId = "init", WorkerInitRequest = new() };
         await runtime.WriteAsync(init, timeout.Token);
         Assert.Equal(init, await worker.ReadAsync(timeout.Token));
-        await worker.WriteAsync(CreateInitResponse("init", "http://localhost:1234/"), timeout.Token);
+        StreamingMessage initial = CreateInitResponse("init", httpUri);
+        initial.WorkerInitResponse.Capabilities["FunctionGroupName"] = "untrusted-worker-group";
+        await worker.WriteAsync(initial, timeout.Token);
         while (manager.PendingWaiterCount == 0)
         {
             await Task.Delay(TimeSpan.FromMilliseconds(10), timeout.Token);
@@ -215,15 +223,22 @@ public partial class FunctionRpcRelayTests
         StreamingMessage nextQueued = CreateMessage("worker-next-queued");
         await worker.WriteAllAsync([queued, nextQueued], timeout.Token);
         Assert.Equal(WorkerAssignmentResult.Created,
-            manager.Assign(CreateWorkerAssignment("http", 10, "assigned.example:80")));
+            manager.Assign(CreateWorkerAssignment(group, 10, "assigned.example:80")));
 
         StreamingMessage response = await forwarded;
-        Assert.Equal("http://assigned.example/", response.WorkerInitResponse.Capabilities["HttpUri"]);
-        Assert.Equal("http", response.WorkerInitResponse.Capabilities["FunctionGroupName"]);
-        Assert.Equal("10", response.WorkerInitResponse.Capabilities["MaxHttpConcurrency"]);
+        Assert.Equal(group, response.WorkerInitResponse.Capabilities["FunctionGroupName"]);
+        if (string.Equals(group, "http", StringComparison.OrdinalIgnoreCase))
+        {
+            Assert.Equal("http://assigned.example/", response.WorkerInitResponse.Capabilities["HttpUri"]);
+            Assert.Equal("10", response.WorkerInitResponse.Capabilities["MaxHttpConcurrency"]);
+        }
+        else
+        {
+            Assert.False(response.WorkerInitResponse.Capabilities.ContainsKey("MaxHttpConcurrency"));
+        }
         Assert.Equal(queued, await runtime.ReadAsync(timeout.Token));
         Assert.Equal(nextQueued, await runtime.ReadAsync(timeout.Token));
-        Assert.Equal(new Uri("http://localhost:1234/"), relay.WorkerHttpDestination);
+        Assert.Equal(string.IsNullOrWhiteSpace(httpUri) ? null : new Uri(httpUri), relay.WorkerHttpDestination);
         Assert.Equal(0, manager.PendingWaiterCount);
         while (identifiedRuntime && !manager.State.IsRuntimeInitialized)
         {
@@ -235,9 +250,11 @@ public partial class FunctionRpcRelayTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Relay_WorkerCompletionWhileWaitingForAssignment_TerminatesSession(bool queuedMessage)
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    public async Task Relay_WorkerCompletionWhileWaitingForAssignment_TerminatesSession(bool queuedMessage, bool advertiseHttp)
     {
         await using WorkerProxyWebApplicationFactory factory = new();
         FunctionRpcRelay relay = factory.Services.GetRequiredService<FunctionRpcRelay>();
@@ -246,7 +263,7 @@ public partial class FunctionRpcRelayTests
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
         await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
         await ExchangeAsync(runtime, worker, "attach", timeout.Token);
-        await worker.WriteAsync(CreateInitResponse("init", "http://localhost:1234/"), timeout.Token);
+        await worker.WriteAsync(CreateInitResponse("init", advertiseHttp ? "http://localhost:1234/" : null), timeout.Token);
         while (manager.PendingWaiterCount == 0)
         {
             await Task.Delay(TimeSpan.FromMilliseconds(10), timeout.Token);
@@ -284,9 +301,11 @@ public partial class FunctionRpcRelayTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Relay_TerminationWhileWaitingForAssignment_ReleasesWaiter(bool shutdown)
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    public async Task Relay_TerminationWhileWaitingForAssignment_ReleasesWaiter(bool shutdown, bool advertiseHttp)
     {
         await using WorkerProxyWebApplicationFactory factory = new();
         FunctionRpcRelay relay = factory.Services.GetRequiredService<FunctionRpcRelay>();
@@ -295,7 +314,7 @@ public partial class FunctionRpcRelayTests
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
         await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
         await ExchangeAsync(runtime, worker, "attach", timeout.Token);
-        await worker.WriteAsync(CreateInitResponse("init", "http://localhost:1234/"), timeout.Token);
+        await worker.WriteAsync(CreateInitResponse("init", advertiseHttp ? "http://localhost:1234/" : null), timeout.Token);
         while (manager.PendingWaiterCount == 0)
         {
             await Task.Delay(TimeSpan.FromMilliseconds(10), timeout.Token);
