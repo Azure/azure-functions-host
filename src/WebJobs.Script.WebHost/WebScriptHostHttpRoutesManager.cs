@@ -2,10 +2,13 @@
 // Licensed under the MIT License. See License.txt in the project root for license information.
 
 using System;
+using System.Linq;
 using System.Text;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.Routing.Constraints;
+using Microsoft.AspNetCore.Routing.Template;
 using Microsoft.Azure.WebJobs.Extensions.Http;
+using Microsoft.Azure.WebJobs.Script.Description;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -45,7 +48,10 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost
                 warmupRouteBuilder = _router.CreateBuilder(new ScriptRouteHandler(_loggerFactory, host, _environment, isProxy: false, isWarmup: true), routePrefix: "admin");
             }
 
-            foreach (var function in host.Functions)
+            // RouteCollection picks the first matching route, so map specific templates before catch-alls instead of relying on name order.
+            var functions = host.Functions.OrderBy(f => f.HttpTriggerAttribute is null ? decimal.MaxValue : RoutePrecedence.ComputeInbound(TemplateParser.Parse(GetRoute(f))));
+
+            foreach (var function in functions)
             {
                 var httpTrigger = function.HttpTriggerAttribute;
                 if (httpTrigger != null)
@@ -56,13 +62,8 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost
                         constraints.Add("httpMethod", new HttpMethodRouteConstraint(httpTrigger.Methods));
                     }
 
-                    string route = httpTrigger.Route;
+                    string route = GetRoute(function);
                     bool isProxy = function.Metadata.IsProxy();
-
-                    if (string.IsNullOrEmpty(route) && !isProxy)
-                    {
-                        route = function.Name;
-                    }
 
                     WebJobsRouteBuilder builder = isProxy ? proxiesRoutesBuilder : routesBuilder;
                     builder.MapFunctionRoute(function.Metadata.Name, route, constraints, function.Metadata.Name);
@@ -110,6 +111,12 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost
 
             ILogger logger = _loggerFactory.CreateLogger<WebScriptHostHttpRoutesManager>();
             logger.LogInformation(routesLogBuilder.ToString());
+        }
+
+        private static string GetRoute(FunctionDescriptor function)
+        {
+            string route = function.HttpTriggerAttribute.Route;
+            return string.IsNullOrEmpty(route) && !function.Metadata.IsProxy() ? function.Name : route;
         }
 
         private void LogRouteMap(StringBuilder builder, string functionName, string route, string[] methods, bool isProxy, string prefix)
