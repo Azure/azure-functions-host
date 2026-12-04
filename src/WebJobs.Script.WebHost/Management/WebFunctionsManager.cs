@@ -8,10 +8,12 @@ using System.Linq;
 using System.Net.Http;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Azure.WebJobs.Script.Configuration;
 using Microsoft.Azure.WebJobs.Script.Description;
 using Microsoft.Azure.WebJobs.Script.Management.Models;
 using Microsoft.Azure.WebJobs.Script.WebHost.Extensions;
 using Microsoft.Azure.WebJobs.Script.Workers.Rpc;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Newtonsoft.Json;
@@ -246,6 +248,18 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Management
                     if (token != null)
                     {
                         routePrefix = (string)token;
+                    }
+                    else if ((SystemEnvironment.Instance.GetEnvironmentVariable(HostJsonFileConfigurationOptions.ConfigProfileEnvKey)
+                        ?? (string)jo["configurationProfile"]) is string profileName)
+                    {
+                        string routePrefixKey = ConfigurationPath.Combine(ConfigurationSectionNames.Http, "routePrefix");
+                        foreach (var setting in HostConfigurationProfile.Get(profileName).Configuration)
+                        {
+                            if (setting.Key == routePrefixKey)
+                            {
+                                routePrefix = setting.Value;
+                            }
+                        }
                     }
                 }
                 catch

@@ -102,6 +102,12 @@ namespace Microsoft.Azure.WebJobs.Script.Workers.Http
 
                 await _httpProxyService.EnsureSuccessfulForwardingAsync(scriptInvocationContext); // this will throw if forwarding is unsuccessful
 
+                if (_httpWorkerOptions.Http?.FailInvocationOnServerError == true
+                    && httpRequest.HttpContext.Response.StatusCode is int statusCode and >= StatusCodes.Status500InternalServerError)
+                {
+                    throw new HttpWorkerServerErrorException(statusCode);
+                }
+
                 // this needs to be removed to avoid downstream errors since the HttpResponse is already returned by proxying
                 if (scriptInvocationContext.BindingData.Any(p => string.Equals(ScriptConstants.SystemReturnParameterBindingName, p.Key, StringComparison.OrdinalIgnoreCase)))
                 {

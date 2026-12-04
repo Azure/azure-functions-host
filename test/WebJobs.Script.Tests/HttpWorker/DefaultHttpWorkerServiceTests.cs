@@ -637,6 +637,47 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.HttpWorker
             Assert.IsType<HttpForwardingException>(testScriptInvocationContext.ResultSource.Task.Exception.InnerException);
         }
 
+        [Theory]
+        [InlineData(false, 500, false)]
+        [InlineData(true, 499, false)]
+        [InlineData(true, 500, true)]
+        [InlineData(true, 503, true)]
+        public async Task ProxyInvocationRequest_FailInvocationOnServerError(bool failOnServerError, int statusCode, bool expectFaulted)
+        {
+            var testScriptInvocationContext = HttpWorkerTestUtilities.GetSimpleHttpTriggerScriptInvocationContext("TestFunction", Guid.NewGuid(), _functionLogger);
+            var mockHttpRequest = SetUpMockHttpRequestForProxying();
+            var mockResponse = new Mock<HttpResponse>();
+            mockResponse.SetupGet(r => r.StatusCode).Returns(statusCode);
+            Mock.Get(mockHttpRequest.Object.HttpContext).SetupGet(c => c.Response).Returns(mockResponse.Object);
+            testScriptInvocationContext.Inputs = new List<(string Name, DataType Type, object Val)> { ("req", DataType.Undefined, mockHttpRequest.Object) };
+
+            _mockHttpProxyService.Setup(m => m.StartForwarding(testScriptInvocationContext, It.IsAny<Uri>()));
+            _mockHttpProxyService.Setup(m => m.EnsureSuccessfulForwardingAsync(testScriptInvocationContext)).Returns(Task.CompletedTask);
+
+            var testOptions = new HttpWorkerOptions
+            {
+                EnableProxyingHttpRequest = true,
+                Http = new CustomHandlerHttpOptions { FailInvocationOnServerError = failOnServerError }
+            };
+
+            _defaultHttpWorkerService = new DefaultHttpWorkerService(
+                new Mock<HttpClient>().Object,
+                new OptionsWrapper<HttpWorkerOptions>(testOptions),
+                _testLogger,
+                _testEnvironment,
+                new OptionsWrapper<ScriptJobHostOptions>(_scriptJobHostOptions),
+                _mockHttpProxyService.Object);
+
+            await _defaultHttpWorkerService.InvokeAsync(testScriptInvocationContext);
+
+            Assert.Equal(expectFaulted, testScriptInvocationContext.ResultSource.Task.IsFaulted);
+            if (expectFaulted)
+            {
+                var exception = Assert.IsType<HttpWorkerServerErrorException>(testScriptInvocationContext.ResultSource.Task.Exception.InnerException);
+                Assert.Equal(statusCode, exception.StatusCode);
+            }
+        }
+
         private async void ValidateDefaultInvocationRequest(HttpRequestMessage httpRequestMessage)
         {
             Assert.Contains($"{HttpWorkerConstants.UserAgentHeaderValue}/{ScriptHost.Version}", httpRequestMessage.Headers.UserAgent.ToString());
