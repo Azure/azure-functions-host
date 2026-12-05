@@ -445,6 +445,47 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
         }
 
         [Theory]
+        [InlineData("~7.2", true)]
+        [InlineData("7.0", true)]
+        [InlineData("~7.0", true)]
+        [InlineData("7.4", false)]
+        public async Task Initialize_LogsPowerShellRedirectOnlyForRetiredVersion(string version, bool redirected)
+        {
+            using TempDirectory app = new();
+            TestEnvironment environment = new();
+            environment.SetEnvironmentVariable(RpcWorkerConstants.FunctionWorkerRuntimeVersionSettingName, version);
+            using ConfigurationManager settings = new();
+            settings[EnvironmentSettingNames.FunctionWorkerRuntime] = "powershell";
+            using IHost host = new HostBuilder()
+                .ConfigureDefaultTestWebScriptHost(null, options => options.ScriptPath = app.Path, false,
+                    services =>
+                    {
+                        services.AddSingleton<IConfiguration>(settings);
+                        services.AddSingleton<IEnvironment>(environment);
+                    })
+                .ConfigureAppConfiguration(config => config.AddConfiguration(settings))
+                .ConfigureServices(services => services.AddSingleton<IEnvironment>(environment))
+                .ConfigureLogging(logging => logging.AddProvider(_loggerProvider))
+                .Build();
+
+            await host.GetScriptHost().InitializeAsync();
+
+            IEnumerable<LogMessage> warnings = _loggerProvider.GetAllLogMessages().Where(message =>
+                string.Equals(message.EventId.Name, "PowerShellWorkerVersionRedirected", StringComparison.Ordinal));
+            if (redirected)
+            {
+                LogMessage warning = Assert.Single(warnings);
+                Assert.Equal(LogLevel.Warning, warning.Level);
+                Assert.Equal(423, warning.EventId.Id);
+                Assert.Contains($"requested PowerShell version {version} reached end of support", warning.FormattedMessage);
+            }
+            else
+            {
+                Assert.Empty(warnings);
+            }
+        }
+
+        [Theory]
         [InlineData("dotnet", "", "", "dotnet")]
         [InlineData("dotnet", "", "~2", "dotnet-~2")]
         [InlineData("python", "~2", "", "python")]

@@ -130,6 +130,17 @@ namespace Microsoft.Azure.WebJobs.Script.Diagnostics.Extensions
                 new EventId(422, nameof(WorkerRestartRetriesExceeded)),
                 "Exceeded language worker restart retry count for runtime:{runtime}. Shutting down and proactively recycling the Functions Host to recover");
 
+        private static readonly Action<ILogger, string, string, Exception> _powerShellWorkerVersionRedirected =
+            LoggerMessage.Define<string, string>(
+                LogLevel.Warning,
+                new EventId(423, nameof(PowerShellWorkerVersionRedirected)),
+                "The requested PowerShell version {requestedVersion} reached end of support and is not included in this host. This app now runs on PowerShell {effectiveVersion}. See https://aka.ms/FunctionsStackUpgrade.");
+
+        public static void PowerShellWorkerVersionRedirected(this ILogger logger, string requestedVersion, string effectiveVersion)
+        {
+            _powerShellWorkerVersionRedirected(logger, requestedVersion, effectiveVersion, null);
+        }
+
         public static void HostIdIsSet(this ILogger logger)
         {
             _hostIdIsSet(logger, null);

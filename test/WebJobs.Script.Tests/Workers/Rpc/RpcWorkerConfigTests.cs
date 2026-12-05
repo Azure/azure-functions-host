@@ -354,6 +354,23 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Workers.Rpc
         }
 
         [Theory]
+        [InlineData("6")]
+        [InlineData("7.1")]
+        [InlineData("8")]
+        public void PowerShellRejectsUnsupportedRuntimeVersion(string version)
+        {
+            RpcWorkerDescription description = new()
+            {
+                Language = "powershell",
+                DefaultWorkerPath = RpcWorkerConstants.RuntimeVersionPlaceholder,
+                SupportedRuntimeVersions = ["7.4", "7.6"]
+            };
+
+            Assert.Throws<NotSupportedException>(() => description.FormatWorkerPathIfNeeded(_testSysRuntimeInfo, "powershell", version, new TestLogger("test")));
+        }
+
+        [Theory]
+        [InlineData("%FUNCTIONS_WORKER_RUNTIME_VERSION%", "~7.2", "[\\d\\.]+", "7.2")]
         [InlineData("%FUNCTIONS_WORKER_RUNTIME_VERSION%/{os}/{architecture}", "3.7", null, "3.7/LINUX/X64")]
         [InlineData("%FUNCTIONS_WORKER_RUNTIME_VERSION%/{architecture}", "3.7", null, "3.7/X64")]
         [InlineData("%FUNCTIONS_WORKER_RUNTIME_VERSION%/{os}", "3.7", null, "3.7/LINUX")]
@@ -375,7 +392,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Workers.Rpc
                 DefaultRuntimeVersion = "3.6",
                 SanitizeRuntimeVersionRegex = sanitizeRuntimeVersionRegex,
                 SupportedArchitectures = new List<string>() { Architecture.X64.ToString(), Architecture.X86.ToString() },
-                SupportedRuntimeVersions = new List<string>() { "3.6", "3.7" },
+                SupportedRuntimeVersions = new List<string>() { "3.6", "3.7", "7.2" },
                 SupportedOperatingSystems = new List<string>()
                     {
                         OSPlatform.Windows.ToString(),

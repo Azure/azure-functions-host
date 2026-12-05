@@ -248,6 +248,32 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Workers.Rpc
             Assert.Equal(javaWorkerChannel, initializedChannel);
         }
 
+        [Theory]
+        [InlineData("7.0", "7.4", true)]
+        [InlineData("~7.2", "7.4", true)]
+        [InlineData("7.2", "7.6", false)]
+        public async Task SpecializeAsync_RedirectedPowerShellAppReusesOnlyMatchingWorker(string request, string warmVersion, bool reuse)
+        {
+            const string language = RpcWorkerConstants.PowerShellLanguageWorkerName;
+            _optionsMonitor.CurrentValue.IsFileSystemReadOnly = true;
+            _rpcWorkerChannelManager = CreateChannelManager(language);
+            RpcWorkerDescription description = new()
+            {
+                Language = language,
+                DefaultWorkerPath = RpcWorkerConstants.RuntimeVersionPlaceholder,
+                SanitizeRuntimeVersionRegex = @"\d+\.?\d*",
+                SupportedRuntimeVersions = ["7.4", "7.6"]
+            };
+            description.FormatWorkerPathIfNeeded(_testSysRuntimeInfo, language, request, _testLogger);
+            _languageWorkerOptions.WorkerConfigs.Add(new RpcWorkerConfig { Description = description });
+            RpcWorkerConfig warmConfig = new() { Description = new() { Language = language, DefaultRuntimeVersion = warmVersion } };
+            IRpcWorkerChannel warmChannel = CreateTestChannel(language, [warmConfig]);
+
+            await _rpcWorkerChannelManager.SpecializeAsync();
+
+            Assert.Same(reuse ? warmChannel : null, await _rpcWorkerChannelManager.GetChannelAsync(language));
+        }
+
         [Fact]
         public async Task SpecializeAsync_Java_ReadOnly_KeepsProcessAlive()
         {
@@ -813,7 +839,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Workers.Rpc
             mockWorkerRuntimeResolver.Setup(m => m.GetWorkerRuntime(It.IsAny<string>())).Returns(workerRuntime);
 
             return new WebHostRpcWorkerChannelManager(_eventManager, _testEnvironment, _loggerFactory, channelFactory,
-                _optionsMonitor, metrics, config, _workerProfileManager, new TestOptionsMonitor<LanguageWorkerOptions>(TestHelpers.GetTestLanguageWorkerOptions()), new OptionsWrapper<FunctionsHostingConfigOptions>(new FunctionsHostingConfigOptions()), mockWorkerRuntimeResolver.Object);
+                _optionsMonitor, metrics, config, _workerProfileManager, _workerOptionsMonitor, new OptionsWrapper<FunctionsHostingConfigOptions>(new FunctionsHostingConfigOptions()), mockWorkerRuntimeResolver.Object);
         }
 
         private bool AreRequiredMetricsEmitted(TestMetricsLogger metricsLogger)

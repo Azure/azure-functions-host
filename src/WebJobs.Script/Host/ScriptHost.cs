@@ -309,6 +309,12 @@ namespace Microsoft.Azure.WebJobs.Script
 
                 if (!_environment.IsPlaceholderModeEnabled())
                 {
+                    if (string.Equals(workerRuntime, RpcWorkerConstants.PowerShellLanguageWorkerName, StringComparison.OrdinalIgnoreCase)
+                        && _languageWorkerOptions.CurrentValue.RedirectedPowerShellWorker is { } redirectedWorker)
+                    {
+                        _logger.PowerShellWorkerVersionRedirected(redirectedWorker.RetiredPowerShellVersion, redirectedWorker.DefaultRuntimeVersion);
+                    }
+
                     string runtimeStack = workerRuntime;
 
                     if (!string.IsNullOrEmpty(runtimeStack))

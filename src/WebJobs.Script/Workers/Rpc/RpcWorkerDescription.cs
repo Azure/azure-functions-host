@@ -15,7 +15,10 @@ namespace Microsoft.Azure.WebJobs.Script.Workers.Rpc
 {
     public class RpcWorkerDescription : WorkerDescription
     {
+        private const string ReplacementPowerShellVersion = "7.4";
         private List<string> _extensions = new List<string>();
+
+        internal string RetiredPowerShellVersion { get; private set; }
 
         /// <summary>
         /// Gets or sets the name of the supported language. This is the same name as the IConfiguration section for the worker.
@@ -198,6 +201,7 @@ namespace Microsoft.Azure.WebJobs.Script.Workers.Rpc
             if (!string.IsNullOrEmpty(workerRuntime) && workerRuntime.Equals(Language, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(version))
             {
                 DefaultRuntimeVersion = GetSanitizedRuntimeVersion(version);
+                RedirectRetiredPowerShellVersion(version);
             }
 
             ValidateDefaultWorkerPathFormatters(systemRuntimeInformation);
@@ -232,6 +236,22 @@ namespace Microsoft.Azure.WebJobs.Script.Workers.Rpc
             return workerPath.Contains(RpcWorkerConstants.OSPlaceholder) ||
                     workerPath.Contains(RpcWorkerConstants.ArchitecturePlaceholder) ||
                     workerPath.Contains(RpcWorkerConstants.RuntimeVersionPlaceholder);
+        }
+
+        private void RedirectRetiredPowerShellVersion(string requestedVersion)
+        {
+            if (!string.Equals(Language, RpcWorkerConstants.PowerShellLanguageWorkerName, StringComparison.OrdinalIgnoreCase)
+                || !DefaultWorkerPath.Contains(RpcWorkerConstants.RuntimeVersionPlaceholder))
+            {
+                return;
+            }
+
+            string workerVersion = DefaultRuntimeVersion is "7.0" ? "7" : DefaultRuntimeVersion;
+            if (workerVersion is "7" or "7.2")
+            {
+                RetiredPowerShellVersion = requestedVersion;
+                DefaultRuntimeVersion = ReplacementPowerShellVersion;
+            }
         }
 
         private string GetSanitizedRuntimeVersion(string version)

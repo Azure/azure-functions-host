@@ -26,6 +26,7 @@ namespace Microsoft.Azure.WebJobs.Script.Workers.Rpc
         private readonly IRpcWorkerChannelFactory _rpcWorkerChannelFactory;
         private readonly IMetricsLogger _metricsLogger;
         private readonly IWorkerProfileManager _profileManager;
+        private readonly IOptionsMonitor<LanguageWorkerOptions> _languageWorkerOptions;
         private readonly IWorkerRuntimeResolver _workerRuntimeResolver;
         private string _workerRuntime;
         private Action _shutdownStandbyWorkerChannels;
@@ -52,6 +53,7 @@ namespace Microsoft.Azure.WebJobs.Script.Workers.Rpc
             _rpcWorkerChannelFactory = rpcWorkerChannelFactory;
             _logger = loggerFactory.CreateLogger<WebHostRpcWorkerChannelManager>();
             _applicationHostOptions = applicationHostOptions;
+            _languageWorkerOptions = languageWorkerOptions;
             _hostingConfigOptions = hostingConfigOptions;
 
             _shutdownStandbyWorkerChannels = ScheduleShutdownStandbyChannels;
@@ -207,6 +209,13 @@ namespace Microsoft.Azure.WebJobs.Script.Workers.Rpc
                     placeholderWorkerRuntimeVersion, currentWorkerRuntimeVersion, versionMatches);
 
                 return versionMatches;
+            }
+
+            if (string.Equals(workerRuntime, RpcWorkerConstants.PowerShellLanguageWorkerName, StringComparison.OrdinalIgnoreCase)
+                && _languageWorkerOptions.CurrentValue.RedirectedPowerShellWorker is { } redirectedWorker
+                && !string.Equals(redirectedWorker.DefaultRuntimeVersion, channel.WorkerConfig.Description.DefaultRuntimeVersion, StringComparison.Ordinal))
+            {
+                return false;
             }
 
             // Special case: node, python and PowerShell apps must be read-only to use the placeholder mode channel

@@ -259,7 +259,12 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Workers.Rpc
         [Theory]
         [InlineData("7.6", "7.6")]
         [InlineData("7.4", "7.4")]
-        [InlineData("7.2", "7.2")]
+        [InlineData("~7", "7.4")]
+        [InlineData("7", "7.4")]
+        [InlineData("7.0", "7.4")]
+        [InlineData("~7.0", "7.4")]
+        [InlineData("7.2", "7.4")]
+        [InlineData("~7.2", "7.4")]
         [InlineData(null, "7.4")]
         public void DefaultWorkerConfigs_Overrides_VersionAppSetting(string setting, string output)
         {
@@ -285,6 +290,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Workers.Rpc
             Assert.Equal(1, workerConfigs.Count);
             Assert.NotNull(powershellWorkerConfig);
             Assert.Equal(output, powershellWorkerConfig.Description.DefaultRuntimeVersion);
+            Assert.Equal(output, Path.GetFileName(Path.GetDirectoryName(powershellWorkerConfig.Description.DefaultWorkerPath)));
         }
 
         [Theory]
