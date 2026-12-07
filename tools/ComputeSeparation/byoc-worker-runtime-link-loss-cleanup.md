@@ -1,4 +1,4 @@
-# BYOC W2: Runtime EventStream loss
+# BYOC Runtime EventStream loss
 
 > **Scope:** An admitted Runtime-facing FunctionRpc EventStream ends unexpectedly.
 >
@@ -8,7 +8,7 @@
 ## Context
 
 WorkerProxy already awaits the read and write operations for each admitted FunctionRpc EventStream.
-W2 uses that existing handler completion path directly.
+Runtime-loss cleanup uses that existing handler completion path directly.
 
 This matches the standard non-BYOC shape:
 
@@ -18,7 +18,7 @@ This matches the standard non-BYOC shape:
 - WorkerProxy has no customer process to own, so it reacts only to its admitted Runtime EventStream
   ending unexpectedly and leaves pod deletion to Legion.
 
-## W2 flow
+## Removal flow
 
 ```mermaid
 sequenceDiagram
@@ -36,8 +36,8 @@ sequenceDiagram
 ```
 
 The admitted handler is the boundary. A duplicate or rejected Runtime stream never owns a relay
-session and therefore cannot select W2. If the relay cancels the Runtime handler because the Worker
-side ended first, or because WorkerProxy is shutting down, that completion is not W2.
+session and therefore cannot request removal. If the relay cancels the Runtime handler because the Worker
+side ended first, or because WorkerProxy is shutting down, that completion does not request removal.
 Admission alone establishes this boundary: loss before any Runtime protocol input, including
 Token Service bootstrap-only traffic, still requests removal. Pre-protocol Runtime retries are
 not supported.
@@ -46,7 +46,7 @@ not supported.
 
 `WorkerPodStateManager.RequestRemoval` is the single sticky transition. It clears live Worker and
 assignment identity, including the assigned HTTP origin and HTTP concurrency, because
-`RemovalRequested` is the public contract. The pod's startup timestamp is retained. Non-W2 assigned-session termination preserves the existing
+`RemovalRequested` is the public contract. The pod's startup timestamp is retained. Worker-first assigned-session termination preserves the existing
 `Terminated` versus `Failed` distinction and assignment-retry contract.
 
 ```mermaid
@@ -78,10 +78,10 @@ replacement streams still emit the existing admission diagnostic.
 | Scenario | Before | After |
 | --- | --- | --- |
 | Admitted Runtime EventStream ends | Relay session terminates and may be replaced | Sticky `RemovalRequested` is published |
-| Runtime ends before any protocol input or Worker initialization | A pre-protocol connection may retain the Worker for retry | W2 applies because the Runtime handler was admitted; replacement is rejected |
+| Runtime ends before any protocol input or Worker initialization | A pre-protocol connection may retain the Worker for retry | Removal is requested because the Runtime handler was admitted; replacement is rejected |
 | Duplicate Runtime EventStream is rejected | Rejected as duplicate | Rejection does not request removal |
-| Worker side ends first | Session terminates | Unassigned-session replacement and terminal assigned-session behavior remain; no W2 |
-| WorkerProxy shuts down | Session terminates | Shutdown remains shutdown; no W2 |
+| Worker side ends first | Session terminates | Unassigned-session replacement and terminal assigned-session behavior remain; no Runtime-loss removal |
+| WorkerProxy shuts down | Session terminates | Shutdown remains shutdown; no Runtime-loss removal |
 | New gRPC, assignment, readiness, or HTTP work | Existing admission rules apply | Admission remains closed while state polling stays alive |
 
 ## Implementation map
@@ -103,7 +103,7 @@ verifying that Runtime write failure is recorded before shared queue cleanup.
 
 | Test | Proves |
 | --- | --- |
-| `RuntimeEventStream_EofBeforeWorkerInitializationRequestsRemoval` | An admitted Runtime EOF is W2 with or without a Worker attachment and before or after the first Runtime protocol input |
+| `RuntimeEventStream_EofBeforeWorkerInitializationRequestsRemoval` | An admitted Runtime EOF requests removal with or without a Worker attachment and before or after the first Runtime protocol input |
 | `RuntimeEventStream_CancellationRequestsRemoval` | Runtime call cancellation uses the same handler completion transition |
 | `ApplicationShutdown_DoesNotRequestRemoval` | Application-owned shutdown is excluded |
 | `RemovalRequested_IsStickyPollableAndClosesNewAdmission` | Mapped HTTP origin and default/explicit capacity are advertised before removal and cleared afterward in both startup modes, and an identified Runtime transitions from linked/running to unlinked/removal-requested and wakes a pending infrastructure-state poll while new work remains closed |
@@ -113,7 +113,7 @@ verifying that Runtime write failure is recorded before shared queue cleanup.
 | `Relay_ProxyBootstrapPrecedesCustomerAndRuntimeLossRequestsRemoval` | Infrastructure bootstrap still precedes Worker startup, but Runtime loss fails pending identity requests, rejects new Runtime attachments and HTTP work, and leaves management polling available |
 | `AttachmentRejected_DistinguishesRemovalFromShutdown` | Removal-driven rejection retains a distinct diagnostic reason from application shutdown |
 | `Relay_TerminationWhileWaitingForAssignment_ReleasesWaiter` | Runtime EOF/cancellation clears pending assignment initialization for HTTP and non-HTTP workers and requests removal with correlated diagnostics; application shutdown releases the same wait without removal |
-| `Relay_RuntimeStreamFailureRequestsRemovalAndPreservesFault` | Runtime read and write faults preserve the terminal error and select W2 |
+| `Relay_RuntimeStreamFailureRequestsRemovalAndPreservesFault` | Runtime read and write faults preserve the terminal error and request removal |
 | `Relay_RuntimeWriteFailureWithContinuingWorkerMessagesRequestsRemoval` | Concurrent Worker queue failures cannot override the originating Runtime write failure or suppress removal, before or after assignment |
 | `Relay_LateRuntimeWriteFailurePreservesFirstTermination` | Runtime write failures after shutdown or Worker termination cannot override the first terminal outcome or request removal |
 | `InstanceState_InitializationBeforeAssignment_BecomesLinkedAfterAssignment` | Successful initialization waits for authoritative assignment capabilities, then publishes the correlated linked state |
@@ -124,9 +124,8 @@ verifying that Runtime write failure is recorded before shared queue cleanup.
 - Runtime-facing transport authentication is not yet present on this branch. Any peer that can
   reach the Runtime FunctionRpc port can be admitted, and losing that stream requests removal.
   Deployments must restrict that port to the Runtime until Runtime authentication is ported.
-- W1 owns any never-linked deadline and its Link-acceptance outcome; W2 does not duplicate that
-  state.
+- Never-linked deadlines and Link-acceptance outcomes remain governed by their existing policy.
 - A terminal outcome on an admitted Runtime handler is final for this pod.
-- Worker-side health policy remains W3 and intentional removal remains W4.
+- Worker-side health policy and intentional removal remain unchanged.
 - WorkerProxy does not kill a process or container, replay invocations, or drain admitted work.
 - Local loopback tests do not prove deployed transport security or Legion deletion.
