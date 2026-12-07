@@ -210,8 +210,9 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
                 return true;
             }
 
-            var attemptedMarker = new FileInfo(Path.Combine(bundlePath, ScriptConstants.ExtensionBundleVerificationAttemptedMarkerFile));
-            return attemptedMarker.Exists && DateTime.UtcNow - attemptedMarker.LastWriteTimeUtc < VerificationRetryInterval;
+            string attemptedMarker = Path.Combine(bundlePath, ScriptConstants.ExtensionBundleVerificationAttemptedMarkerFile);
+            return FileUtility.FileExists(attemptedMarker)
+                && DateTime.UtcNow - FileUtility.Instance.File.GetLastWriteTimeUtc(attemptedMarker) < VerificationRetryInterval;
         }
 
         private async Task<string> DownloadExtensionBundleAsync(string version, HttpClient httpClient)
@@ -288,7 +289,7 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
         {
             try
             {
-                File.WriteAllText(Path.Combine(bundlePath, ScriptConstants.ExtensionBundleVerificationAttemptedMarkerFile), DateTime.UtcNow.ToString("O"));
+                FileUtility.Instance.File.WriteAllText(Path.Combine(bundlePath, ScriptConstants.ExtensionBundleVerificationAttemptedMarkerFile), DateTime.UtcNow.ToString("O"));
             }
             catch (Exception ex)
             {
@@ -319,7 +320,7 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
 
                 WriteInstallCompleteMarker(stagingPath, version);
 
-                if (!Directory.Exists(bundlePath) && await TryPublishStagingDirectoryAsync(stagingPath, bundlePath, cancellationToken))
+                if (!FileUtility.DirectoryExists(bundlePath) && await TryPublishStagingDirectoryAsync(stagingPath, bundlePath, cancellationToken))
                 {
                     return;
                 }
@@ -344,12 +345,12 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
             {
                 try
                 {
-                    Directory.Move(stagingPath, bundlePath);
+                    FileUtility.Instance.Directory.Move(stagingPath, bundlePath);
                     return true;
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
-                    if (Directory.Exists(bundlePath))
+                    if (FileUtility.DirectoryExists(bundlePath))
                     {
                         // Another instance published the bundle directory first.
                         return false;
@@ -368,42 +369,54 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
             }
         }
 
+        /// <summary>
+        /// Restores missing or incomplete files from the staging directory. Earlier hosts use a bundle as soon as bundle.json
+        /// exists, so bundle.json is restored after every other file and the install completion marker is written last.
+        /// </summary>
         private void RepairExtensionBundle(string stagingPath, string bundlePath)
         {
             int restoredFileCount = 0;
-            foreach (string sourceFile in Directory.EnumerateFiles(stagingPath, "*", SearchOption.AllDirectories))
+            foreach (string sourceFile in FileUtility.Instance.Directory.EnumerateFiles(stagingPath, "*", SearchOption.AllDirectories))
             {
-                // Another instance sharing the file system finished the repair; its files are already in place.
-                if (IsBundleInstallationComplete(bundlePath))
-                {
-                    _logger.ExtensionBundleInstalledByAnotherInstance(bundlePath);
-                    return;
-                }
-
                 string relativePath = Path.GetRelativePath(stagingPath, sourceFile);
-                if (string.Equals(relativePath, ScriptConstants.ExtensionBundleInstallCompleteMarkerFile, StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(relativePath, ScriptConstants.ExtensionBundleInstallCompleteMarkerFile, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(relativePath, ScriptConstants.ExtensionBundleMetadataFile, StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
 
-                // An interrupted extraction leaves files missing or truncated, so a matching length means the file is intact.
-                var destinationFile = new FileInfo(Path.Combine(bundlePath, relativePath));
-                if (destinationFile.Exists && destinationFile.Length == new FileInfo(sourceFile).Length)
+                if (TryRestoreFile(stagingPath, bundlePath, relativePath))
                 {
-                    continue;
+                    restoredFileCount++;
                 }
+            }
 
-                Directory.CreateDirectory(destinationFile.DirectoryName);
-                ReplaceFileAtomically(sourceFile, destinationFile.FullName);
+            if (TryRestoreFile(stagingPath, bundlePath, ScriptConstants.ExtensionBundleMetadataFile))
+            {
                 restoredFileCount++;
             }
 
-            File.Copy(
+            FileUtility.Instance.File.Copy(
                 Path.Combine(stagingPath, ScriptConstants.ExtensionBundleInstallCompleteMarkerFile),
                 Path.Combine(bundlePath, ScriptConstants.ExtensionBundleInstallCompleteMarkerFile),
                 overwrite: true);
 
             _logger.ExtensionBundleRepaired(bundlePath, restoredFileCount);
+        }
+
+        private bool TryRestoreFile(string stagingPath, string bundlePath, string relativePath)
+        {
+            // An interrupted extraction leaves files missing or truncated, so a matching length means the file is intact.
+            var sourceFile = FileUtility.FileInfoFromFileName(Path.Combine(stagingPath, relativePath));
+            var destinationFile = FileUtility.FileInfoFromFileName(Path.Combine(bundlePath, relativePath));
+            if (destinationFile.Exists && destinationFile.Length == sourceFile.Length)
+            {
+                return false;
+            }
+
+            FileUtility.EnsureDirectoryExists(destinationFile.DirectoryName);
+            ReplaceFileAtomically(sourceFile.FullName, destinationFile.FullName);
+            return true;
         }
 
         /// <summary>
@@ -416,14 +429,16 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
             string temporaryFile = Path.Combine(Path.GetDirectoryName(destinationFile), $".{Path.GetFileName(destinationFile)}.{Guid.NewGuid():N}.repair");
             try
             {
-                File.Copy(sourceFile, temporaryFile);
+                FileUtility.Instance.File.Copy(sourceFile, temporaryFile);
+
+                // System.IO.Abstractions 2.x has no overwriting move.
                 File.Move(temporaryFile, destinationFile, overwrite: true);
             }
             finally
             {
                 try
                 {
-                    File.Delete(temporaryFile);
+                    FileUtility.Instance.File.Delete(temporaryFile);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
@@ -442,7 +457,7 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
                 installedAtUtc = DateTime.UtcNow
             };
 
-            File.WriteAllText(
+            FileUtility.Instance.File.WriteAllText(
                 Path.Combine(directoryPath, ScriptConstants.ExtensionBundleInstallCompleteMarkerFile),
                 System.Text.Json.JsonSerializer.Serialize(marker));
         }
@@ -454,9 +469,9 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
             try
             {
                 DateTime threshold = DateTime.UtcNow - StaleStagingDirectoryAge;
-                foreach (string directory in Directory.EnumerateDirectories(_options.DownloadPath, ScriptConstants.ExtensionBundleStagingDirectoryPrefix + "*"))
+                foreach (string directory in FileUtility.Instance.Directory.EnumerateDirectories(_options.DownloadPath, ScriptConstants.ExtensionBundleStagingDirectoryPrefix + "*"))
                 {
-                    if (Directory.GetLastWriteTimeUtc(directory) < threshold)
+                    if (FileUtility.Instance.Directory.GetLastWriteTimeUtc(directory) < threshold)
                     {
                         TryDeleteDirectory(directory);
                     }
@@ -472,9 +487,9 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
         {
             try
             {
-                if (Directory.Exists(path))
+                if (FileUtility.DirectoryExists(path))
                 {
-                    Directory.Delete(path, recursive: true);
+                    FileUtility.Instance.Directory.Delete(path, recursive: true);
                 }
             }
             catch (Exception ex)
