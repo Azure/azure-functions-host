@@ -812,5 +812,15 @@ namespace Microsoft.Azure.WebJobs.Script
             return environment.TryGetFunctionsTargetGroup(out string group)
                 && string.Equals(group, FunctionGroups.ValidationWorker, StringComparison.InvariantCultureIgnoreCase);
         }
+
+        /// <summary>
+        /// Returns true if automatic cleanup of unused downloaded extension bundles is disabled.
+        /// </summary>
+        public static bool IsExtensionBundleCleanupDisabled(this IEnvironment environment)
+        {
+            string value = environment.GetEnvironmentVariable(ExtensionBundleCleanupDisabled);
+            return string.Equals(value, "1", StringComparison.OrdinalIgnoreCase)
+                || (bool.TryParse(value, out bool disabled) && disabled);
+        }
     }
 }

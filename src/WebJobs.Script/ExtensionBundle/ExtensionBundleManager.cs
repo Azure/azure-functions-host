@@ -144,6 +144,11 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
                         if (!string.IsNullOrEmpty(bundleMetatdataFile) && FileUtility.FileExists(bundleMetatdataFile))
                         {
                             _logger.ExtensionBundleFound(bundlePath);
+                            if (!string.IsNullOrEmpty(_options.DownloadPath) &&
+                                string.Equals(path, _options.DownloadPath, StringComparison.OrdinalIgnoreCase))
+                            {
+                                TouchLastUsedMarker(bundlePath);
+                            }
                             break;
                         }
                         else
@@ -163,6 +168,7 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
             if (FileUtility.FileExists(bundleMetatdataFile))
             {
                 _logger.LogInformation($"Skipping bundle download since it already exists at path {bundlePath}");
+                TouchLastUsedMarker(bundlePath);
                 return bundlePath;
             }
 
@@ -183,7 +189,46 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
                 ZipFile.ExtractToDirectory(zipFilePath, bundlePath);
                 _logger.ZipExtractionComplete();
             }
-            return FileUtility.FileExists(bundleMetatdataFile) ? bundlePath : null;
+
+            if (FileUtility.FileExists(bundleMetatdataFile))
+            {
+                TouchLastUsedMarker(bundlePath);
+                return bundlePath;
+            }
+
+            return null;
+        }
+
+        internal void TouchLastUsedMarker(string bundlePath)
+        {
+            try
+            {
+                string markerPath = Path.Combine(bundlePath, ScriptConstants.ExtensionBundleLastUsedFileName);
+                DateTime utcNow = DateTime.UtcNow;
+
+                if (FileUtility.Instance.File.Exists(markerPath))
+                {
+                    DateTime lastWriteUtc = FileUtility.Instance.File.GetLastWriteTimeUtc(markerPath);
+                    if (utcNow - lastWriteUtc < TimeSpan.FromHours(1))
+                    {
+                        return;
+                    }
+
+                    FileUtility.Instance.File.SetLastWriteTimeUtc(markerPath, utcNow);
+                }
+                else
+                {
+                    using (FileUtility.Instance.File.Open(markerPath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+                    {
+                    }
+
+                    FileUtility.Instance.File.SetLastWriteTimeUtc(markerPath, utcNow);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.ErrorUpdatingLastUsedMarker(ex, bundlePath);
+            }
         }
 
         private string GetBundleFlavorForCurrentEnvironment()
