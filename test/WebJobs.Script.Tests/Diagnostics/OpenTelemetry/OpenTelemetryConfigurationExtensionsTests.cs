@@ -19,6 +19,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.WebJobs.Script.Tests;
+using OpenTelemetry;
 using OpenTelemetry.Exporter;
 using OpenTelemetry.Logs;
 using OpenTelemetry.Metrics;
@@ -180,6 +181,52 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Diagnostics.OpenTelemetry
 
             var logProviders = host.Services.GetServices<ILoggerProvider>();
             logProviders.Should().NotBeNullOrEmpty().And.Contain(p => p is OpenTelemetryLoggerProvider);
+        }
+
+        [Fact]
+        public void LiveLogsSessionActivityProcessor_OnStart_TagsChildFromParentBaggage()
+        {
+            using var parent = new Activity("parent").Start();
+            parent.AddBaggage(ScriptConstants.LiveLogsSessionAIKey, "session1");
+            using var child = new Activity("child").Start();
+
+            LiveLogsSessionActivityProcessor.Instance.OnStart(child);
+
+            Assert.Equal("session1", child.GetTagItem(ScriptConstants.LiveLogsSessionAIKey));
+        }
+
+        [Fact]
+        public void LiveLogsSessionActivityProcessor_OnStart_NoBaggage_DoesNotTag()
+        {
+            using var activity = new Activity("test").Start();
+
+            LiveLogsSessionActivityProcessor.Instance.OnStart(activity);
+
+            Assert.Null(activity.GetTagItem(ScriptConstants.LiveLogsSessionAIKey));
+        }
+
+        [Fact]
+        public void LiveLogsSessionLogProcessor_AddsSessionIdToLogsWithinSession()
+        {
+            var records = new List<IReadOnlyList<KeyValuePair<string, object>>>();
+            using var loggerFactory = LoggerFactory.Create(b => b.AddOpenTelemetry(o =>
+            {
+                o.AddProcessor(LiveLogsSessionLogProcessor.Instance);
+                o.AddProcessor(new CaptureLogProcessor(records));
+            }));
+            ILogger logger = loggerFactory.CreateLogger("Test");
+
+            logger.LogInformation("outside {Value}", 1);
+            using (var activity = new Activity("test").Start())
+            {
+                activity.AddBaggage(ScriptConstants.LiveLogsSessionAIKey, "session1");
+                logger.LogInformation("inside {Value}", 2);
+            }
+
+            Assert.Equal(2, records.Count);
+            Assert.DoesNotContain(records[0], a => a.Key == ScriptConstants.LiveLogsSessionAIKey);
+            Assert.Contains(records[1], a => a.Key == ScriptConstants.LiveLogsSessionAIKey && (string)a.Value == "session1");
+            Assert.Contains(records[1], a => a.Key == "Value" && (int)a.Value == 2);
         }
 
         [Fact]
@@ -493,6 +540,11 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Diagnostics.OpenTelemetry
                 // Returning a no-op or throwing is fine as long as your code never calls this.
                 throw new NotImplementedException("Constraints are not used in tests.");
             }
+        }
+
+        private sealed class CaptureLogProcessor(List<IReadOnlyList<KeyValuePair<string, object>>> records) : BaseProcessor<LogRecord>
+        {
+            public override void OnEnd(LogRecord data) => records.Add(data.Attributes?.ToList() ?? []);
         }
     }
 }

@@ -49,7 +49,8 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Middleware
                 string sessionId = context.Request?.Headers[ScriptConstants.LiveLogsSessionAIKey];
                 if (!string.IsNullOrWhiteSpace(sessionId))
                 {
-                    Activity.Current?.AddBaggage(ScriptConstants.LiveLogsSessionAIKey, sessionId);
+                    Activity.Current?.AddBaggage(ScriptConstants.LiveLogsSessionAIKey, sessionId)
+                        .SetTag(ScriptConstants.LiveLogsSessionAIKey, sessionId);
                 }
 
                 int nestedProxiesCount = GetNestedProxiesCount(context, functionExecution);

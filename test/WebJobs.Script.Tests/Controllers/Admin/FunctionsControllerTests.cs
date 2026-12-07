@@ -200,6 +200,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
             Assert.Equal(ActivityKind.Server, invocationActivity.Kind);
             Assert.True(invocationActivity.Recorded);
             Assert.Equal(sessionId, invocationActivity.GetBaggageItem(ScriptConstants.LiveLogsSessionAIKey));
+            Assert.Equal(sessionId, invocationActivity.GetTagItem(ScriptConstants.LiveLogsSessionAIKey));
         }
 
         private static FunctionsController SetUpFunctionsController(string testFunctionName, bool isFileSystemReadOnly, bool functionCreatedSuccess = true)

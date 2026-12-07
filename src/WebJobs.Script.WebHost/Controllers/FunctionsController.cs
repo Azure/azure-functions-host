@@ -139,6 +139,7 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Controllers
                             Activity activity = ActivityExtensions.StartFunctionInvocationActivity(function.Name)
                                 ?? new Activity($"{nameof(FunctionsController)}.Invoke").Start();
                             activity.AddBaggage(ScriptConstants.LiveLogsSessionAIKey, sessionId);
+                            activity.SetTag(ScriptConstants.LiveLogsSessionAIKey, sessionId);
                             try
                             {
                                 await scriptHost.CallAsync(function.Name, arguments);

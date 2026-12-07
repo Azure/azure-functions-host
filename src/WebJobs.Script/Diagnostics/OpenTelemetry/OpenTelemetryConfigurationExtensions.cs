@@ -197,6 +197,7 @@ namespace Microsoft.Azure.WebJobs.Script.Diagnostics.OpenTelemetry
                         o.EnrichWithHttpResponse = EnrichHttpResponse;
                         o.Filter = HttpFilter;
                     })
+                    .AddProcessor(LiveLogsSessionActivityProcessor.Instance)
                     .AddProcessor(ActivitySanitizingProcessor.Instance);
             });
         }
@@ -208,6 +209,7 @@ namespace Microsoft.Azure.WebJobs.Script.Diagnostics.OpenTelemetry
                 o.SetResourceBuilder(ConfigureResource(ResourceBuilder.CreateDefault()));
                 o.IncludeFormattedMessage = true;
                 o.IncludeScopes = false;
+                o.AddProcessor(LiveLogsSessionLogProcessor.Instance);
             });
             builder.AddDefaultOpenTelemetryFilters();
 
