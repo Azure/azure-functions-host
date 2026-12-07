@@ -1,4 +1,4 @@
-﻿// Copyright (c) .NET Foundation. All rights reserved.
+// Copyright (c) .NET Foundation. All rights reserved.
 // Licensed under the MIT License. See License.txt in the project root for license information.
 
 using System;
@@ -15,7 +15,7 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost
     /// This hosted service is responsible for performing a background SyncTriggers
     /// operation after a successful host startup.
     /// </summary>
-    public class FunctionsSyncService : IHostedService, IDisposable
+    public class FunctionsSyncService : IHostedLifecycleService, IDisposable
     {
         private readonly ILogger _logger;
         private readonly IScriptHostManager _scriptHostManager;
@@ -50,13 +50,19 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost
             }
         }
 
-        public Task StartAsync(CancellationToken cancellationToken)
+        Task IHostedLifecycleService.StartingAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        Task IHostedLifecycleService.StartedAsync(CancellationToken cancellationToken)
         {
-            // create a onetime invocation timer
+            // Wait for JobHostService.StartAsync before arming the one-shot timer.
             _syncTimer = new Timer(OnSyncTimerTick, cancellationToken, DueTime, Timeout.Infinite);
 
             return Task.CompletedTask;
         }
+
+        Task IHostedLifecycleService.StoppingAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 
         public Task StopAsync(CancellationToken cancellationToken)
         {
@@ -65,6 +71,8 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost
 
             return Task.CompletedTask;
         }
+
+        Task IHostedLifecycleService.StoppedAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 
         private async void OnSyncTimerTick(object state)
         {
