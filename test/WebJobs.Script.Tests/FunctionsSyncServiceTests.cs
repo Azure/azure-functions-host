@@ -1,4 +1,4 @@
-﻿// Copyright (c) .NET Foundation. All rights reserved.
+// Copyright (c) .NET Foundation. All rights reserved.
 // Licensed under the MIT License. See License.txt in the project root for license information.
 
 using System;
@@ -10,6 +10,8 @@ using Microsoft.Azure.WebJobs.Hosting;
 using Microsoft.Azure.WebJobs.Script.Description;
 using Microsoft.Azure.WebJobs.Script.WebHost;
 using Microsoft.Azure.WebJobs.Script.WebHost.Management;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.WebJobs.Script.Tests;
 using Moq;
@@ -96,12 +98,26 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
         }
 
         [Fact]
-        public async Task StartAsync_PrimaryHost_Running_SyncsTriggers_AfterTimeout()
+        public async Task StartedAsync_PrimaryHost_Running_SyncsTriggersAfterJobHostStarts()
         {
-            TaskCompletionSource syncTriggers = new TaskCompletionSource();
+            TaskCompletionSource syncTriggers = new(TaskCreationOptions.RunContinuationsAsynchronously);
             _mockSyncManager.Setup(p => p.TrySyncTriggersAsync(true)).ReturnsAsync(new TriggersOperationResult { Success = true }).Callback(() => syncTriggers.TrySetResult());
 
-            await _syncService.StartAsync(CancellationToken.None);
+            Mock<IJobHost> jobHost = new(MockBehavior.Strict);
+            jobHost.Setup(p => p.StartAsync(It.IsAny<CancellationToken>())).Returns(async (CancellationToken cancellationToken) =>
+            {
+                await Task.Delay(2 * _testDueTime, cancellationToken);
+                _mockSyncManager.Verify(p => p.TrySyncTriggersAsync(true), Times.Never);
+            });
+
+            using IHost host = new HostBuilder()
+                .ConfigureServices(services => services
+                    .AddSingleton<IHostedService>(_ => _syncService)
+                    .AddSingleton(jobHost.Object)
+                    .AddHostedService<JobHostService>())
+                .Build();
+
+            await host.StartAsync();
 
             await syncTriggers.Task.WaitAsync(TimeSpan.FromMilliseconds(2 * _testDueTime));
             _mockSyncManager.Verify(p => p.TrySyncTriggersAsync(true), Times.Once);
@@ -111,18 +127,18 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
         }
 
         [Fact]
-        public async Task StartAsync_TokenCancelledBeforeCall_DoesNotSyncTriggers()
+        public async Task StartedAsync_TokenCancelledBeforeCall_DoesNotSyncTriggers()
         {
             using CancellationTokenSource cts = new();
             cts.Cancel();
-            await _syncService.StartAsync(cts.Token);
+            await ((IHostedLifecycleService)_syncService).StartedAsync(cts.Token);
             await Task.Delay(2 * _testDueTime);
 
             _mockSyncManager.Verify(p => p.TrySyncTriggersAsync(true), Times.Never);
         }
 
         [Fact]
-        public async Task StartAsync_TokenCancelledBeforeTimeout_DoesNotSyncTriggers()
+        public async Task StartedAsync_TokenCancelledBeforeTimeout_DoesNotSyncTriggers()
         {
             using CancellationTokenSource cts = new();
             TaskCompletionSource firstCall = new();
@@ -134,7 +150,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
                     firstCall.SetResult();
                 });
 
-            await _syncService.StartAsync(cts.Token);
+            await ((IHostedLifecycleService)_syncService).StartedAsync(cts.Token);
             await firstCall.Task;
             await Task.Delay(2 * _testDueTime);
 
@@ -144,7 +160,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
         [Fact]
         public async Task StopCalledBeforeTimeout_DoesNotSyncTriggers()
         {
-            await _syncService.StartAsync(CancellationToken.None);
+            await ((IHostedLifecycleService)_syncService).StartedAsync(CancellationToken.None);
             await _syncService.StopAsync(CancellationToken.None);
             await Task.Delay(2 * _testDueTime);
 
@@ -157,7 +173,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
             TaskCompletionSource syncTriggers = new TaskCompletionSource();
             _mockSyncManager.Setup(p => p.TrySyncTriggersAsync(true)).ThrowsAsync(new Exception("Kaboom!")).Callback(() => syncTriggers.TrySetResult());
 
-            await _syncService.StartAsync(CancellationToken.None);
+            await ((IHostedLifecycleService)_syncService).StartedAsync(CancellationToken.None);
 
             await syncTriggers.Task.WaitAsync(TimeSpan.FromMilliseconds(2 * _testDueTime));
             _mockSyncManager.Verify(p => p.TrySyncTriggersAsync(true), Times.Once);
