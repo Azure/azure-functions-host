@@ -29,14 +29,16 @@ public interface IWorkerChannelRegistry : IAsyncDisposable
     /// processes a successful <c>WorkerInitResponse</c>, and the channel is registered. Function setup is independent
     /// and is not awaited; it may already have started or completed when the caller observes the result.
     /// Use <see cref="GetReadyChannelsAsync"/> when an invocation-ready channel is required.
-    /// Matching worker IDs and gRPC endpoint URIs share initialization. Endpoints are compared using ordinal
-    /// <see cref="Uri.AbsoluteUri"/> equality. HTTP proxying is negotiated through worker capabilities.
+    /// Matching worker IDs, gRPC endpoint URIs, and Runtime identity values share initialization.
+    /// Endpoints are compared using ordinal <see cref="Uri.AbsoluteUri"/> equality; Runtime identity fields use
+    /// ordinal value equality. HTTP proxying is negotiated through worker capabilities.
     /// Different workers can link concurrently.
     /// Conflicting or terminal links are rejected. Failed attempts can retry after cleanup.
     /// A new attempt's deadline is shared with its waiters; a retry's deadline only ends its own wait.
     /// </remarks>
     /// <param name="workerId">The worker identifier.</param>
     /// <param name="grpcEndpoint">The absolute FunctionRpc endpoint.</param>
+    /// <param name="runtimeIdentity">Optional Runtime identity, included in exact retry matching.</param>
     /// <param name="cancellationToken">Cancels a new link attempt, or only the caller's wait for an existing attempt.</param>
     /// <returns>
     /// The initialized and registered channel, and whether this caller started the successful attempt.
@@ -47,6 +49,7 @@ public interface IWorkerChannelRegistry : IAsyncDisposable
     Task<WorkerLinkResult> LinkAsync(
         string workerId,
         Uri grpcEndpoint,
+        WorkerLinkRuntimeIdentity runtimeIdentity = null,
         CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -59,6 +62,15 @@ public interface IWorkerChannelRegistry : IAsyncDisposable
     Task<bool> UnlinkAsync(string workerId, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Retires ready, on-demand HTTP workers whose continuous zero-request time exceeds the threshold.
+    /// </summary>
+    /// <param name="threshold">The minimum continuous idle duration. Equality does not permit retirement.</param>
+    /// <param name="cancellationToken">Cancels pending slot acquisition and waits for disposal, not disposal itself.</param>
+    /// <returns>A task that completes after eligible workers are detached and a bounded wait for disposal.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">The threshold is negative.</exception>
+    Task RetireIdleHttpWorkersAsync(TimeSpan threshold, CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Attempts to get an initialized channel.
     /// </summary>
     /// <param name="workerId">The worker identifier.</param>
@@ -67,10 +79,21 @@ public interface IWorkerChannelRegistry : IAsyncDisposable
     bool TryGetInitializedChannel(string workerId, out WorkerChannel channel);
 
     /// <summary>
-    /// Gets a snapshot of initialized channels.
+    /// Gets a read-only snapshot of initialized channels without waiting for function setup.
     /// </summary>
     /// <returns>The initialized channel snapshot.</returns>
     IReadOnlyList<WorkerChannel> GetInitializedChannels();
+
+    /// <summary>
+    /// Gets a shared task that completes on the next change to initialized workers, worker readiness, or the active function setup context.
+    /// </summary>
+    /// <returns>A shared task that completes on a change or disposal. Obtain it before sampling registry inputs.</returns>
+    /// <remarks>
+    /// Each task signals one change. Obtain a new task before sampling registry inputs again.
+    /// Reading the task does not wait for function setup. Cancel only the caller's wait, not this shared task.
+    /// Getting a task after disposal throws.
+    /// </remarks>
+    Task GetChangeTask();
 
     /// <summary>
     /// Activates a new ScriptHost setup context and configures every currently initialized channel for it.

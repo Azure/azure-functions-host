@@ -9,6 +9,7 @@ using Microsoft.Azure.WebJobs.Script.Configuration;
 using Microsoft.Azure.WebJobs.Script.Grpc.Messages;
 using Microsoft.Azure.WebJobs.Script.Grpc.TokenServiceProxy;
 using Microsoft.Azure.WebJobs.Script.Host;
+using Microsoft.Azure.WebJobs.Script.Metrics;
 using Microsoft.Azure.WebJobs.Script.Workers;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
@@ -55,7 +56,7 @@ public static class RpcClientServiceCollectionExtensions
     }
 
     /// <summary>
-    /// Adds the Client worker graph, worker-backed Host metadata, and first-link ScriptHost activation.
+    /// Adds the Client worker graph, worker-backed Host metadata, registry-based runtime capacity, and first-link ScriptHost activation.
     /// </summary>
     /// <param name="services">The root service collection to update.</param>
     /// <param name="scriptHostFactory">Resolves the root-owned ScriptHost service whose activation is deferred.</param>
@@ -72,12 +73,17 @@ public static class RpcClientServiceCollectionExtensions
 
         services.AddRpcClientServices();
         services.Replace(ServiceDescriptor.Singleton<IFunctionMetadataProvider, RpcClientFunctionMetadataProvider>());
+        services.TryAddSingleton(TimeProvider.System);
+        services.AddSingleton<RuntimeStateManager>();
+        services.AddSingleton<IRuntimeStateManager>(provider => provider.GetRequiredService<RuntimeStateManager>());
+        services.AddSingleton<IHostedService>(provider => provider.GetRequiredService<RuntimeStateManager>());
         services.AddSingleton(provider => new RpcClientScriptHostStartupCoordinator(
             provider.GetRequiredService<IWorkerChannelRegistry>(),
             scriptHostFactory(provider),
             provider.GetRequiredService<IHostApplicationLifetime>(),
             provider.GetRequiredService<ILogger<RpcClientScriptHostStartupCoordinator>>()));
         services.AddSingleton<IHostedService>(provider => provider.GetRequiredService<RpcClientScriptHostStartupCoordinator>());
+        services.AddHostedService<HttpWorkerIdleMonitor>();
 
         return services;
     }
@@ -107,12 +113,14 @@ public static class RpcClientServiceCollectionExtensions
         // fork the metadata cache used by the root metadata manager.
         services.AddSingleton(channelRegistry);
         services.AddSingleton(metadataProvider);
+
         services.AddSingleton<IRpcClientFunctionInvocationDispatcher, RpcClientFunctionInvocationDispatcher>();
         services.AddSingleton<IFunctionInvocationDispatcherFactory, RpcClientFunctionInvocationDispatcherFactory>();
         services.AddSingleton<IScriptHostLifecycleService, RpcClientScriptHostLifecycleService>();
         services.AddSingleton<IScriptHostWorkerManager, RpcClientScriptHostWorkerManager>();
         services.AddRpcScriptHostCoreServices();
         services.Configure<FunctionMetadataOptions>(options => options.UseWorkerRuntimeFromMetadata = true);
+        services.UseGroupNeutralFunctionListeners();
 
         return services;
     }

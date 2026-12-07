@@ -24,6 +24,7 @@ internal sealed class WorkerPodStateManager
     private static readonly TimeSpan PollTimeout = TimeSpan.FromSeconds(60);
     private readonly Lock _stateLock = new();
     private readonly HashSet<TaskCompletionSource<WorkerPodState>> _waiters = [];
+    private readonly TaskCompletionSource<WorkerAssignment> _assigned = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TimeProvider _timeProvider;
     private WorkerPodState _state;
     private WorkerAssignment? _assignment;
@@ -31,6 +32,12 @@ internal sealed class WorkerPodStateManager
     private long _lastSessionId;
     private int _assignmentClaimed;
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="WorkerPodStateManager"/> class.
+    /// Creates the pod's initial state and captures its startup time.
+    /// </summary>
+    /// <param name="options">The worker proxy configuration containing the pod identity.</param>
+    /// <param name="timeProvider">The clock used for startup time and state-poll deadlines.</param>
     public WorkerPodStateManager(
         IOptions<WorkerProxyOptions> options,
         TimeProvider timeProvider)
@@ -42,7 +49,7 @@ internal sealed class WorkerPodStateManager
         ArgumentException.ThrowIfNullOrWhiteSpace(podName);
 
         _timeProvider = timeProvider;
-        _state = WorkerPodState.CreateUnassigned(podName);
+        _state = WorkerPodState.CreateUnassigned(podName, _timeProvider.GetUtcNow());
     }
 
     /// <summary>
@@ -69,6 +76,30 @@ internal sealed class WorkerPodStateManager
             }
         }
     }
+
+    /// <summary>
+    /// Captures the pod state and effective HTTP origin for one worker session under the assignment lock.
+    /// </summary>
+    public (WorkerPodState State, string? HttpProxyEndpoint) GetWorkerCapabilitySnapshot(long sessionId)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sessionId);
+
+        lock (_stateLock)
+        {
+            string? httpProxyEndpoint = _state.SessionId == sessionId
+                && _state.AssignmentState is WorkerAssignmentState.Unassigned or WorkerAssignmentState.Ready
+                    ? _assignment?.ResolvedHttpProxyEndpoint?.AbsoluteUri
+                    : null;
+
+            return (_state, httpProxyEndpoint);
+        }
+    }
+
+    /// <summary>
+    /// Waits for the pod's worker assignment to be accepted.
+    /// </summary>
+    public Task<WorkerAssignment> WaitForAssignmentAsync(CancellationToken cancellationToken = default)
+        => _assigned.Task.WaitAsync(cancellationToken);
 
     /// <summary>
     /// Returns a newer snapshot immediately, or waits up to 60 seconds for a state change.
@@ -132,8 +163,10 @@ internal sealed class WorkerPodStateManager
 
         lock (_stateLock)
         {
-            // Pre-assignment transport sessions may be replaced; an assigned pod's failure is terminal.
-            if (sessionId <= _lastSessionId || _state.AssignmentState == WorkerAssignmentState.Failed)
+            // A pre-assignment session may be replaced after Worker-first termination; Runtime loss and an assigned pod's termination are terminal.
+            if (sessionId <= _lastSessionId ||
+                _state.AssignmentState is WorkerAssignmentState.Failed or WorkerAssignmentState.Terminated ||
+                _state.RemovalRequested)
             {
                 return false;
             }
@@ -169,7 +202,7 @@ internal sealed class WorkerPodStateManager
 
         lock (_stateLock)
         {
-            if (_state.SessionId != sessionId || !_state.IsWorkerAttached)
+            if (_state.SessionId != sessionId || !_state.IsWorkerAttached || _state.RemovalRequested)
             {
                 return false;
             }
@@ -184,7 +217,79 @@ internal sealed class WorkerPodStateManager
                 return false;
             }
 
-            UpdateStateAndNotifyWaitersLocked(_state with { Revision = checked(_state.Revision + 1), WorkerId = workerId });
+            UpdateStateAndNotifyWaitersLocked(_state with
+            {
+                Revision = checked(_state.Revision + 1),
+                WorkerId = workerId,
+                AssignmentState = _assignment is null
+                    ? WorkerAssignmentState.Unassigned
+                    : WorkerAssignmentState.Ready
+            });
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Records identity supplied by an admitted Runtime stream, not by worker messages.
+    /// </summary>
+    /// <param name="sessionId">The attaching relay session identifier.</param>
+    /// <param name="identity">The optional Runtime identity supplied in stream metadata.</param>
+    /// <returns>Whether the Runtime attachment is accepted for the current pod state.</returns>
+    public bool OnRuntimeAttached(long sessionId, PodIdentity? identity)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sessionId);
+
+        lock (_stateLock)
+        {
+            if (sessionId < _lastSessionId ||
+                _state.AssignmentState is WorkerAssignmentState.Failed or WorkerAssignmentState.Terminated ||
+                _state.RemovalRequested)
+            {
+                return false;
+            }
+
+            if (identity is null)
+            {
+                return true;
+            }
+
+            if (_state.FunctionAppName is { } app &&
+                !string.Equals(app, identity.App.AppName, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            UpdateStateAndNotifyWaitersLocked(_state with
+            {
+                Revision = checked(_state.Revision + 1),
+                RuntimeIdentity = identity
+            });
+
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Publishes a correlated successful WorkerInit handshake for the current identified Runtime.
+    /// </summary>
+    /// <param name="sessionId">The relay session that wrote the response to the Runtime.</param>
+    /// <returns>Whether Runtime initialization was published.</returns>
+    public bool OnRuntimeInitialized(long sessionId)
+    {
+        lock (_stateLock)
+        {
+            if (_state.SessionId != sessionId ||
+                _assignment is null || !_state.IsWorkerReady ||
+                _state.RuntimeIdentity is null || _state.RuntimeInitialized)
+            {
+                return false;
+            }
+
+            UpdateStateAndNotifyWaitersLocked(_state with
+            {
+                Revision = checked(_state.Revision + 1),
+                RuntimeInitialized = true
+            });
             return true;
         }
     }
@@ -192,12 +297,20 @@ internal sealed class WorkerPodStateManager
     /// <summary>
     /// Withdraws readiness on relay termination or worker detachment. Old notifications have no effect.
     /// </summary>
-    public bool OnSessionTerminated(long sessionId)
+    /// <param name="sessionId">The terminating relay session identifier.</param>
+    /// <param name="assignmentFailed">Whether a worker protocol violation establishes an assignment health failure.</param>
+    /// <returns>Whether the current pod snapshot changed.</returns>
+    public bool OnSessionTerminated(long sessionId, bool assignmentFailed = false)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sessionId);
 
         lock (_stateLock)
         {
+            if (_state.RemovalRequested)
+            {
+                return false;
+            }
+
             if (sessionId < _lastSessionId)
             {
                 return false;
@@ -212,15 +325,66 @@ internal sealed class WorkerPodStateManager
             _lastSessionId = sessionId;
             if (!_state.IsWorkerAttached)
             {
+                if (_state.RuntimeIdentity is not null)
+                {
+                    UpdateStateAndNotifyWaitersLocked(_state with
+                    {
+                        Revision = checked(_state.Revision + 1),
+                        RuntimeIdentity = null,
+                        RuntimeInitialized = false
+                    });
+                    return true;
+                }
+
                 return false;
             }
+
+            WorkerAssignmentState assignmentState = _assignment is null
+                ? WorkerAssignmentState.Unassigned
+                : assignmentFailed ? WorkerAssignmentState.Failed : WorkerAssignmentState.Terminated;
 
             UpdateStateAndNotifyWaitersLocked(_state with
             {
                 Revision = checked(_state.Revision + 1),
                 IsWorkerAttached = false,
-                // Preserve assignment identity so equivalent retries report failure and different assignments still conflict.
-                AssignmentState = _assignment is null ? WorkerAssignmentState.Unassigned : WorkerAssignmentState.Failed
+                RuntimeIdentity = null,
+                RuntimeInitialized = false,
+                // Preserve assignment identity so equivalent retries report termination and different assignments still conflict.
+                AssignmentState = assignmentState
+            });
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Publishes sticky removal and clears live worker and assignment identity.
+    /// </summary>
+    public bool RequestRemoval()
+    {
+        lock (_stateLock)
+        {
+            if (_state.RemovalRequested)
+            {
+                return false;
+            }
+
+            _assignment = null;
+            _assignmentClaimed = 0;
+            UpdateStateAndNotifyWaitersLocked(_state with
+            {
+                Revision = checked(_state.Revision + 1),
+                SessionId = null,
+                IsWorkerAttached = false,
+                WorkerId = null,
+                AssignmentState = WorkerAssignmentState.Unassigned,
+                StartupMode = null,
+                FunctionAppName = null,
+                FunctionGroupName = null,
+                MaxHttpConcurrency = null,
+                IsAlwaysReady = null,
+                RuntimeIdentity = null,
+                RuntimeInitialized = false,
+                RemovalRequested = true
             });
             return true;
         }
@@ -235,6 +399,11 @@ internal sealed class WorkerPodStateManager
 
         lock (_stateLock)
         {
+            if (_state.RemovalRequested)
+            {
+                return WorkerAssignmentResult.WorkerNotReady;
+            }
+
             // Replay/conflict takes precedence over current readiness, including after the assigned stream terminates.
             if (_assignment is not null)
             {
@@ -243,34 +412,39 @@ internal sealed class WorkerPodStateManager
                     return WorkerAssignmentResult.AssignmentConflict;
                 }
 
-                return _state.AssignmentState == WorkerAssignmentState.Failed
+                return _state.AssignmentState is WorkerAssignmentState.Failed or WorkerAssignmentState.Terminated
                     ? WorkerAssignmentResult.WorkerTerminated
                     : WorkerAssignmentResult.AlreadyAssigned;
             }
 
-            if (!_state.IsWorkerReady)
+            if (_state.RuntimeIdentity is { } runtime &&
+                !string.Equals(runtime.App.AppName, assignment.FunctionAppName, StringComparison.Ordinal))
             {
-                return WorkerAssignmentResult.WorkerNotReady;
+                return WorkerAssignmentResult.AssignmentConflict;
             }
 
-            // No asynchronous specialization occurs: publish Ready directly, with a single revision increment.
+            // Accept either startup order; assignment acceptance alone does not make the Worker ready.
             WorkerPodState assigned = _state with
             {
                 Revision = checked(_state.Revision + 1),
-                AssignmentState = WorkerAssignmentState.Ready,
+                AssignmentState = _state.IsWorkerReady
+                    ? WorkerAssignmentState.Ready
+                    : WorkerAssignmentState.Assigned,
                 StartupMode = assignment.StartupMode,
                 FunctionAppName = assignment.FunctionAppName,
                 FunctionGroupName = assignment.FunctionGroupName,
+                MaxHttpConcurrency = assignment.MaxHttpConcurrency,
                 IsAlwaysReady = assignment.IsAlwaysReady
             };
 
-            // The gate and publication share the lifecycle lock, so a not-ready call never reserves identity.
+            // The gate and publication share the lifecycle lock so only one identity is reserved.
             if (Interlocked.CompareExchange(ref _assignmentClaimed, 1, 0) != 0)
             {
                 throw new InvalidOperationException("Assignment identity was claimed without a recorded assignment.");
             }
 
             _assignment = assignment;
+            _assigned.TrySetResult(assignment);
             UpdateStateAndNotifyWaitersLocked(assigned);
             return WorkerAssignmentResult.Created;
         }
@@ -282,6 +456,11 @@ internal sealed class WorkerPodStateManager
     /// <remarks>
     /// The caller must hold <see cref="_stateLock"/>. Waiting callers resume asynchronously,
     /// rather than running inline when their tasks are completed.
+    /// <para>
+    /// Every published change must advance <see cref="WorkerPodState.Revision"/>. Polls that start after this update,
+    /// or that time out concurrently with it, detect changes only by revision, and the platform checkpoint publishes the
+    /// revision as its version. A change published without a new revision can therefore be missed until the next one.
+    /// </para>
     /// </remarks>
     private void UpdateStateAndNotifyWaitersLocked(WorkerPodState state)
     {

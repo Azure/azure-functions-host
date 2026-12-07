@@ -49,6 +49,7 @@ public sealed partial class WorkerChannelRegistryTests
 
         Assert.Equal(WorkerLinkFailureReason.Unavailable, exception.Reason);
         Assert.Equal(expectedReason, exception.Message);
+        AssertLinkFailure(harness, "ValidatingHostConfiguration", "HostConfigurationValidationFailed", typeof(WorkerLinkException));
         Assert.Null(exception.InnerException);
         Assert.False(waiter.IsCompleted);
         Assert.Empty(registry.GetInitializedChannels());
@@ -157,6 +158,7 @@ public sealed partial class WorkerChannelRegistryTests
 
         Assert.Equal(WorkerLinkFailureReason.Unavailable, exception.Reason);
         Assert.Equal("The supplied Host configuration was rejected.", exception.Message);
+        AssertLinkFailure(harness, "ValidatingHostConfiguration", "HostConfigurationValidationFailed", typeof(WorkerLinkException));
         Assert.Null(exception.InnerException);
         Assert.False(waiter.IsCompleted);
         Assert.Empty(registry.GetInitializedChannels());
@@ -181,6 +183,7 @@ public sealed partial class WorkerChannelRegistryTests
             registry.LinkAsync("worker", CreateEndpoint("worker")).WaitAsync(TestTimeout));
 
         Assert.Same(failure, exception);
+        AssertLinkFailure(harness, "ValidatingHostConfiguration", "HostConfigurationValidationFailed", typeof(InvalidOperationException));
         Assert.Empty(registry.GetInitializedChannels());
         Assert.Throws<InvalidOperationException>(() => registry.GetConfigurationSource());
         Assert.Equal(1, worker.DisposeCount);
@@ -343,7 +346,7 @@ public sealed partial class WorkerChannelRegistryTests
         harness.Enqueue(replacement);
         await using WorkerChannelRegistry registry = harness.Registry;
         Task<Microsoft.Azure.WebJobs.Script.Grpc.WorkerChannel> waiter = registry.WaitForFirstInitializedAsync();
-        Task<WorkerLinkResult> link = registry.LinkAsync("worker", CreateEndpoint("worker"), cancellation.Token);
+        Task<WorkerLinkResult> link = registry.LinkAsync("worker", CreateEndpoint("worker"), null, cancellation.Token);
         await canceled.StartEntered.WaitAsync(TestTimeout);
 
         cancellation.Cancel();
@@ -382,7 +385,7 @@ public sealed partial class WorkerChannelRegistryTests
         await using WorkerChannelRegistry registry = harness.Registry;
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            registry.LinkAsync("worker", CreateEndpoint("worker"), cancellation.Token).WaitAsync(TestTimeout));
+            registry.LinkAsync("worker", CreateEndpoint("worker"), null, cancellation.Token).WaitAsync(TestTimeout));
 
         Assert.Empty(registry.GetInitializedChannels());
         Assert.Throws<InvalidOperationException>(() => registry.GetConfigurationSource());
@@ -408,6 +411,7 @@ public sealed partial class WorkerChannelRegistryTests
             registry.LinkAsync("worker", CreateEndpoint("worker")).WaitAsync(TestTimeout));
         await disposal.WaitAsync(TestTimeout);
 
+        AssertLinkFailure(harness, "RegisteringChannel", "HostShutdown", typeof(ObjectDisposedException), "Canceled", LogLevel.Information);
         Assert.Empty(registry.GetInitializedChannels());
         Assert.Throws<InvalidOperationException>(() => registry.GetConfigurationSource());
         Assert.Equal(1, worker.DisposeCount);

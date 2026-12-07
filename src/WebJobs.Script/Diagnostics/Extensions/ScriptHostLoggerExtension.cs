@@ -124,6 +124,12 @@ namespace Microsoft.Azure.WebJobs.Script.Diagnostics.Extensions
                 new EventId(420, nameof(ResolvedWorkerRuntimeFromMetadata)),
                 $"{EnvironmentSettingNames.FunctionWorkerRuntime} is null. Resolved worker runtime from function metadata: '{{workerRuntime}}'");
 
+        private static readonly Action<ILogger, string, Exception> _workerRestartRetriesExceeded =
+            LoggerMessage.Define<string>(
+                LogLevel.Error,
+                new EventId(422, nameof(WorkerRestartRetriesExceeded)),
+                "Exceeded language worker restart retry count for runtime:{runtime}. Shutting down and proactively recycling the Functions Host to recover");
+
         public static void HostIdIsSet(this ILogger logger)
         {
             _hostIdIsSet(logger, null);
@@ -225,6 +231,11 @@ namespace Microsoft.Azure.WebJobs.Script.Diagnostics.Extensions
         public static void ResolvedWorkerRuntimeFromMetadata(this ILogger logger, string workerRuntime)
         {
             _resolvedWorkerRuntimeFromMetadata(logger, workerRuntime, null);
+        }
+
+        public static void WorkerRestartRetriesExceeded(this ILogger logger, string runtime, Exception lastWorkerError)
+        {
+            _workerRestartRetriesExceeded(logger, runtime, lastWorkerError);
         }
     }
 }

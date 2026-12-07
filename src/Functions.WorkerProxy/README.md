@@ -18,8 +18,11 @@ MSI_SECRET=<host-only-token-service-secret>
 WorkerProxy__TokenServiceProxy__Enabled=true
 WorkerProxy__TokenServiceProxy__Port=8081
 WorkerProxy__TokenServiceProxy__TokenPath=/msi/token
-IDENTITY_HEADER=<random-per-pod-secret>
 ```
+
+The platform supplies `IDENTITY_HEADER=<random-per-pod-secret>` in `PUT /admin/worker/assignment`.
+WorkerProxy binds the loopback listener at startup, waits for assignment within the request deadline,
+and then authenticates requests against the assigned secret.
 
 **Customer/language-worker container**, sharing WorkerProxy's pod network:
 
@@ -37,7 +40,7 @@ MSI_ENDPOINT=http://127.0.0.1:8081/msi/token
 MSI_SECRET=<same-random-per-pod-secret>
 ```
 
-Generate and inject the same per-pod secret into WorkerProxy as `IDENTITY_HEADER` and into the customer using the credential variable for its SDK contract. The customer's legacy `MSI_SECRET` is the local pod credential; it is **not** the Host's separate upstream `MSI_SECRET`. Do not set `IDENTITY_ENDPOINT` or customer credential variables on WorkerProxy. WorkerProxy binds only to loopback; reserve a port distinct from its management/gRPC listeners and do not publish it outside the pod. `Port` and `TokenPath` above show their defaults.
+Generate one per-pod secret. Send it to WorkerProxy as `IDENTITY_HEADER` in the worker assignment environment (not as a WorkerProxy startup variable), and inject it into the customer using the credential variable for its SDK contract. The customer's legacy `MSI_SECRET` is the local pod credential; it is **not** the Host's separate upstream `MSI_SECRET`. Do not set `IDENTITY_ENDPOINT` or customer credential variables on WorkerProxy. WorkerProxy binds only to loopback; reserve a port distinct from its management/gRPC listeners and do not publish it outside the pod. `Port` and `TokenPath` above show their defaults.
 
 WorkerProxy accepts exactly one local credential header: modern `X-IDENTITY-HEADER` or legacy `Secret`. It validates either against the same injected per-pod secret, then removes it; Host adds its separate upstream credential. The local token path is matched case-insensitively and need not match `MSI_ENDPOINT`. Host always uses the configured upstream authority/path, retains any configured query, and appends the incoming raw query without decoding or interpreting it. Other local routes, including Token Service management routes, are not exposed. Neither component parses token bodies or caches tokens.
 
@@ -82,6 +85,10 @@ Body limits are **provisional, configurable engineering defaults**, not Token Se
 ## Startup and failure behavior
 
 Identity calls can precede customer `StartStream`/`WorkerInit`. Waiting for a transport, Host preparation, HTTP forwarding, and local response delivery share one request deadline. Canceling an administrative link HTTP caller ends only that caller's wait; the registry retains its bounded link attempt. Proxy Hello/Ready is not worker initialization or upstream health.
+
+Once WorkerProxy admits a Runtime EventStream, unexpected EOF, call cancellation, read failure, or write failure requests sticky pod removal, even before the Runtime sends its first protocol message or the customer Worker attaches. Removal clears live session and assignment identity, publishes `RemovalRequested` through instance-state polling, and closes new gRPC, assignment, and HTTP admission. Replacement Runtime connections are not supported. Rejected or duplicate streams, Worker-first termination, and planned application shutdown do not select this Runtime-loss transition. A Worker-first assigned termination retains its existing assignment-retry and health semantics.
+
+Token Service bootstrap controls are consumed by the infrastructure bridge and can run before `StartStream`, but they do not exempt an admitted Runtime connection from the removal policy. Outstanding bootstrap requests fail during transport cleanup rather than being replayed onto a replacement connection.
 
 Saturation returns `429` with `Retry-After: 1`, without a capacity wait queue. Local oversized bodies/headers return `413`/`431`; upstream transport/response-limit failures return `502`; unavailable transport or prepared-but-invalid Host configuration returns `503`; deadline expiry returns `504`. Upstream HTTP statuses and retry headers otherwise pass through. Cancellation retains capacity until terminal acknowledgment or transport cleanup; queued terminal responses retain Host reservations until physical write/discard.
 

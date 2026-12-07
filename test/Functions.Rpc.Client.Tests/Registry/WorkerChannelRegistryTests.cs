@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -19,7 +20,9 @@ using Microsoft.Azure.WebJobs.Script.Grpc;
 using Microsoft.Azure.WebJobs.Script.Grpc.Messages;
 using Microsoft.Azure.WebJobs.Script.Http;
 using Microsoft.Azure.WebJobs.Script.ManagedDependencies;
+using Microsoft.Azure.WebJobs.Script.Metrics;
 using Microsoft.Azure.WebJobs.Script.Workers;
+using Microsoft.Azure.WebJobs.Script.Workers.Rpc;
 using Microsoft.Azure.WebJobs.Script.Workers.SharedMemoryDataTransfer;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
@@ -27,6 +30,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Moq;
 using Xunit;
+using FunctionTimeoutAbortException = Microsoft.Azure.WebJobs.Host.FunctionTimeoutAbortException;
 
 namespace Azure.Functions.Rpc.Client.Tests;
 
@@ -36,6 +40,25 @@ namespace Azure.Functions.Rpc.Client.Tests;
 public sealed partial class WorkerChannelRegistryTests
 {
     private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(10);
+
+    [Fact]
+    public async Task LinkAndUnlink_TrackWorkerLifetimeExactlyOnce()
+    {
+        RegistryHarness harness = new();
+        ChannelControl channel = new("worker");
+        harness.Enqueue(channel);
+        await using WorkerChannelRegistry registry = harness.Registry;
+
+        await LinkAsync(registry, "worker");
+        await LinkAsync(registry, "worker");
+        Assert.True(await registry.UnlinkAsync("worker"));
+        Assert.False(await registry.UnlinkAsync("worker"));
+        await registry.DisposeAsync();
+
+        harness.InvocationTracker.Verify(tracker => tracker.WorkerLinked("worker"), Times.Once);
+        harness.InvocationTracker.Verify(tracker => tracker.WorkerUnlinked("worker"), Times.Once);
+        harness.InvocationTracker.VerifyNoOtherCalls();
+    }
 
     [Fact]
     public async Task LinkAsync_PassesConnectedTransportToChannelFactory()
@@ -56,8 +79,8 @@ public sealed partial class WorkerChannelRegistryTests
         await using WorkerChannelRegistry registry = harness.Registry;
         IOException failure = new("connection failed");
         Task<WorkerLinkResult> replay = null;
-        harness.DuplexFactory.Setup(factory => factory.ConnectAsync(It.IsAny<Uri>(), It.IsAny<CancellationToken>()))
-            .Returns((Uri endpoint, CancellationToken _) =>
+        harness.DuplexFactory.Setup(factory => factory.ConnectAsync(It.IsAny<Uri>(), null, It.IsAny<CancellationToken>()))
+            .Returns((Uri endpoint, WorkerLinkRuntimeIdentity _, CancellationToken _) =>
             {
                 // Another thread must be able to enter the registry even if connection setup runs synchronously.
                 Task<IReadOnlyList<WorkerChannel>> snapshot = Task.Run(registry.GetInitializedChannels);
@@ -74,8 +97,9 @@ public sealed partial class WorkerChannelRegistryTests
 
         Assert.Same(failure, firstFailure);
         Assert.Same(failure, replayFailure);
+        AssertLinkFailure(harness, "ConnectingToProxy", "ConnectionFailed", typeof(IOException));
         harness.DuplexFactory.Verify(
-            factory => factory.ConnectAsync(It.IsAny<Uri>(), It.IsAny<CancellationToken>()), Times.Once);
+            factory => factory.ConnectAsync(It.IsAny<Uri>(), null, It.IsAny<CancellationToken>()), Times.Once);
         harness.ChannelFactory.VerifyNoOtherCalls();
     }
 
@@ -103,8 +127,8 @@ public sealed partial class WorkerChannelRegistryTests
         RegistryHarness harness = new(TimeSpan.FromMilliseconds(50));
         TaskCompletionSource<DuplexChannel<StreamingMessage>> connection = new(TaskCreationOptions.RunContinuationsAsynchronously);
         CancellationToken connectionToken = default;
-        harness.DuplexFactory.Setup(factory => factory.ConnectAsync(It.IsAny<Uri>(), It.IsAny<CancellationToken>()))
-            .Returns((Uri _, CancellationToken token) =>
+        harness.DuplexFactory.Setup(factory => factory.ConnectAsync(It.IsAny<Uri>(), null, It.IsAny<CancellationToken>()))
+            .Returns((Uri _, WorkerLinkRuntimeIdentity _, CancellationToken token) =>
             {
                 connectionToken = token;
 
@@ -116,6 +140,7 @@ public sealed partial class WorkerChannelRegistryTests
             .WaitAsync(TestTimeout));
 
         Assert.True(connectionToken.IsCancellationRequested);
+        AssertLinkFailure(harness, "ConnectingToProxy", "InitializationDeadlineExpired", typeof(TimeoutException));
         Assert.Empty(registry.GetInitializedChannels());
         harness.ChannelFactory.VerifyNoOtherCalls();
     }
@@ -254,10 +279,68 @@ public sealed partial class WorkerChannelRegistryTests
             () => registry.LinkAsync("worker", grpcEndpoint));
         Assert.Equal(WorkerLinkFailureReason.WorkerTerminated, terminated.Reason);
         Assert.Single(harness.Transports);
-        harness.DuplexFactory.Verify(factory => factory.ConnectAsync(grpcEndpoint, It.IsAny<CancellationToken>()), Times.Once);
+        harness.DuplexFactory.Verify(factory => factory.ConnectAsync(grpcEndpoint, null, It.IsAny<CancellationToken>()), Times.Once);
         harness.DuplexFactory.VerifyNoOtherCalls();
         harness.ChannelFactory.Verify(factory => factory.Create("worker", channel.Transport), Times.Once);
         harness.ChannelFactory.VerifyNoOtherCalls();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LinkAsync_RuntimeIdentityIsSentAndComparedAcrossRetries(bool identifiedRuntime)
+    {
+        WorkerLinkRuntimeIdentity identity = new("runtime-ns", "runtime-pod", new("test-app", 42, "test-stamp"));
+        WorkerLinkRuntimeIdentity runtimeIdentity = identifiedRuntime ? identity : null;
+        WorkerLinkRuntimeIdentity equivalentIdentity = identifiedRuntime
+            ? new(identity.ResourceNamespace, identity.PodName,
+                new(identity.App.FunctionAppName, identity.App.FunctionAppSiteId, identity.App.AntaresStampName))
+            : null;
+        WorkerLinkRuntimeIdentity[] conflictingIdentities = identifiedRuntime
+            ? [
+                null,
+                identity with { ResourceNamespace = "other-namespace" },
+                identity with { PodName = "other-runtime" },
+                identity with { PodName = "Runtime-pod" },
+                identity with { App = identity.App with { FunctionAppName = "other-app" } },
+                identity with { App = identity.App with { FunctionAppSiteId = 43 } },
+                identity with { App = identity.App with { AntaresStampName = "other-stamp" } }
+            ]
+            : [identity];
+        RegistryHarness harness = new();
+        ChannelControl channel = new("worker", blockStart: true);
+        Uri endpoint = CreateEndpoint("worker");
+        harness.Enqueue(endpoint, channel);
+        await using WorkerChannelRegistry registry = harness.Registry;
+
+        Task<WorkerLinkResult> link = registry.LinkAsync("worker", endpoint, runtimeIdentity);
+        await channel.StartEntered.WaitAsync(TestTimeout);
+
+        Task<WorkerLinkResult> pendingReplay = registry.LinkAsync("worker", endpoint, equivalentIdentity);
+        foreach (WorkerLinkRuntimeIdentity conflictingIdentity in conflictingIdentities)
+        {
+            WorkerLinkException conflict = await Assert.ThrowsAsync<WorkerLinkException>(
+                () => registry.LinkAsync("worker", endpoint, conflictingIdentity));
+            Assert.Equal(WorkerLinkFailureReason.Conflict, conflict.Reason);
+        }
+
+        Assert.False(link.IsCompleted);
+        Assert.False(pendingReplay.IsCompleted);
+
+        channel.AllowStart();
+        WorkerLinkResult linked = await link.WaitAsync(TestTimeout);
+        WorkerLinkResult pendingResult = await pendingReplay.WaitAsync(TestTimeout);
+        WorkerLinkResult replay = await registry.LinkAsync("worker", endpoint, equivalentIdentity);
+
+        Assert.False(pendingResult.IsNewLink);
+        Assert.Same(linked.Channel, pendingResult.Channel);
+        Assert.False(replay.IsNewLink);
+        Assert.Same(linked.Channel, replay.Channel);
+        Assert.Empty(harness.LinkFailures);
+        Assert.Single(harness.Transports);
+        harness.DuplexFactory.Verify(
+            factory => factory.ConnectAsync(endpoint, runtimeIdentity, It.IsAny<CancellationToken>()), Times.Once);
+        harness.DuplexFactory.VerifyNoOtherCalls();
     }
 
     [Theory]
@@ -281,6 +364,7 @@ public sealed partial class WorkerChannelRegistryTests
 
         TimeoutException actual = await Assert.ThrowsAsync<TimeoutException>(() => link.WaitAsync(TestTimeout));
         Assert.Same(failure, actual);
+        AssertLinkFailure(harness, "InitializingWorker", "WorkerInitializationFailed", typeof(TimeoutException));
         Assert.Empty(registry.GetInitializedChannels());
         Assert.Equal(1, failed.DisposeCount);
         WorkerLinkResult linked = await linker.LinkAsync("worker", retryGrpcEndpoint).WaitAsync(TestTimeout);
@@ -288,6 +372,93 @@ public sealed partial class WorkerChannelRegistryTests
         Assert.Same(replacement.Channel, linked.Channel);
         Assert.Single(registry.GetInitializedChannels());
         harness.ChannelFactory.Verify(factory => factory.Create("worker", replacement.Transport), Times.Once);
+    }
+
+    [Fact]
+    public async Task LinkAsync_RegistryOwnedFailureEmitsOnlyOneWarning()
+    {
+        RegistryHarness harness = new(TimeSpan.FromMinutes(2), registryOwnedAttempt: true);
+        ChannelControl channel = new("worker", blockStart: true);
+        harness.Enqueue(channel);
+        await using WorkerChannelRegistry registry = harness.Registry;
+        Task<WorkerLinkResult> link = registry.LinkAsync("worker", CreateEndpoint("worker"));
+        await channel.StartEntered.WaitAsync(TestTimeout);
+        IOException failure = new("private-failure-sentinel");
+        channel.FailStart(failure);
+
+        IOException actual = await Assert.ThrowsAsync<IOException>(() => link.WaitAsync(TestTimeout));
+        await registry.DisposeAsync();
+
+        Assert.Same(failure, actual);
+        AssertLinkFailure(harness, "InitializingWorker", "WorkerInitializationFailed", typeof(IOException));
+        Assert.Single(harness.Logger.Invocations, call =>
+            string.Equals(call.Method.Name, nameof(ILogger.Log), StringComparison.Ordinal)
+            && call.Arguments[0] is LogLevel.Warning);
+    }
+
+    [Fact]
+    public async Task LinkAsync_LogsPrimaryFailureAfterCleanupAndGateRelease()
+    {
+        RegistryHarness harness = new();
+        await using WorkerChannelRegistry registry = harness.Registry;
+        InvalidOperationException primaryFailure = new("private-failure-sentinel");
+        IOException cleanupFailure = new("cleanup failed");
+        TaskCompletionSource cleanup = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource disposalStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Mock<DuplexChannel<StreamingMessage>> transport = new();
+        Mock<IAsyncDisposable> disposable = transport.As<IAsyncDisposable>();
+        disposable.Setup(channel => channel.DisposeAsync())
+            .Callback(() => disposalStarted.TrySetResult())
+            .Returns(new ValueTask(cleanup.Task));
+        harness.DuplexFactory.Setup(factory => factory.ConnectAsync(It.IsAny<Uri>(), null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(transport.Object);
+        harness.ChannelFactory.Setup(factory => factory.Create("worker", transport.Object))
+            .Throws(primaryFailure);
+
+        Task<WorkerLinkResult> link = registry.LinkAsync("worker", CreateEndpoint("worker"));
+        Task<bool> unlink = null;
+        try
+        {
+            await disposalStarted.Task.WaitAsync(TestTimeout);
+            unlink = registry.UnlinkAsync("worker");
+            Assert.False(unlink.IsCompleted);
+            Assert.False(link.IsCompleted);
+            Assert.Empty(harness.LinkFailures);
+            harness.OnLinkFailure = () => Assert.False(unlink.WaitAsync(TestTimeout).GetAwaiter().GetResult());
+        }
+        finally
+        {
+            cleanup.TrySetException(cleanupFailure);
+        }
+
+        AggregateException failure = await Assert.ThrowsAsync<AggregateException>(() => link.WaitAsync(TestTimeout));
+        Assert.Equal(2, failure.InnerExceptions.Count);
+        Assert.Contains(primaryFailure, failure.InnerExceptions);
+        Assert.Contains(cleanupFailure, failure.InnerExceptions);
+        AssertLinkFailure(harness, "CreatingWorkerChannel", "ChannelCreationFailed", typeof(InvalidOperationException));
+        disposable.Verify(channel => channel.DisposeAsync(), Times.Once);
+    }
+
+    [Fact]
+    public async Task LinkAsync_DeadlineCreationFailureLogsUnknownStageAfterCleanup()
+    {
+        InvalidOperationException failure = new("private-failure-sentinel");
+        Mock<TimeProvider> timeProvider = new();
+        timeProvider.Setup(provider => provider.CreateTimer(
+            It.IsAny<TimerCallback>(), It.IsAny<object>(), It.IsAny<TimeSpan>(), It.IsAny<TimeSpan>()))
+            .Throws(failure);
+        RegistryHarness harness = new(TimeSpan.FromSeconds(30), timeProvider: timeProvider.Object);
+        await using WorkerChannelRegistry registry = harness.Registry;
+        harness.OnLinkFailure = () => Assert.False(registry.UnlinkAsync("worker").WaitAsync(TestTimeout).GetAwaiter().GetResult());
+
+        InvalidOperationException actual = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            registry.LinkAsync("worker", CreateEndpoint("worker")).WaitAsync(TestTimeout));
+
+        Assert.Same(failure, actual);
+        AssertLinkFailure(harness, "Unknown", "UnexpectedFailure", typeof(InvalidOperationException));
+        Assert.Empty(registry.GetInitializedChannels());
+        harness.DuplexFactory.VerifyNoOtherCalls();
+        harness.ChannelFactory.VerifyNoOtherCalls();
     }
 
     [Fact]
@@ -303,6 +474,7 @@ public sealed partial class WorkerChannelRegistryTests
 
         IOException failure = await Assert.ThrowsAsync<IOException>(() => link.WaitAsync(TestTimeout));
         Assert.IsType<InvalidOperationException>(failure.InnerException);
+        AssertLinkFailure(harness, "InitializingWorker", "WorkerInitializationFailed", typeof(IOException));
         Assert.Empty(registry.GetInitializedChannels());
         Assert.Equal(1, channel.DisposeCount);
     }
@@ -347,6 +519,7 @@ public sealed partial class WorkerChannelRegistryTests
         cancellation.Cancel();
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first.WaitAsync(TestTimeout));
+        AssertLinkFailure(harness, "InitializingWorker", "CallerCanceled", typeof(TaskCanceledException), "Canceled");
         Assert.Equal(1, canceled.DisposeCount);
         Assert.Empty(registry.GetInitializedChannels());
         WorkerLinkResult linked = await linker.LinkAsync("worker", CreateEndpoint("worker")).WaitAsync(TestTimeout);
@@ -379,8 +552,8 @@ public sealed partial class WorkerChannelRegistryTests
         TaskCompletionSource<DuplexChannel<StreamingMessage>> connection = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource<CancellationToken> connectionStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource<Thread> registrationStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        harness.DuplexFactory.Setup(factory => factory.ConnectAsync(endpoint, It.IsAny<CancellationToken>()))
-            .Returns((Uri _, CancellationToken token) =>
+        harness.DuplexFactory.Setup(factory => factory.ConnectAsync(endpoint, null, It.IsAny<CancellationToken>()))
+            .Returns((Uri _, WorkerLinkRuntimeIdentity _, CancellationToken token) =>
             {
                 connectionStarted.SetResult(token);
                 return connection.Task;
@@ -392,7 +565,7 @@ public sealed partial class WorkerChannelRegistryTests
                 return waitingChannel;
             });
         using CancellationTokenSource cancellation = new();
-        Task<WorkerLinkResult> link = Task.Run(() => registry.LinkAsync(waiting.Id, endpoint, cancellation.Token));
+        Task<WorkerLinkResult> link = Task.Run(() => registry.LinkAsync(waiting.Id, endpoint, null, cancellation.Token));
         CancellationToken operationToken = await connectionStarted.Task.WaitAsync(TestTimeout);
         IOException transportFailure = faultTransport ? new("transport failed") : null;
         Task activation = Task.Run(() => registry.ActivateAsync(
@@ -467,7 +640,7 @@ public sealed partial class WorkerChannelRegistryTests
         harness.Enqueue(channel);
         await using WorkerChannelRegistry registry = harness.Registry;
         using CancellationTokenSource caller = new();
-        Task<WorkerLinkResult> original = registry.LinkAsync("worker", CreateEndpoint("worker"), caller.Token);
+        Task<WorkerLinkResult> original = registry.LinkAsync("worker", CreateEndpoint("worker"), null, caller.Token);
         await channel.StartEntered.WaitAsync(TestTimeout);
         caller.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => original);
@@ -480,6 +653,7 @@ public sealed partial class WorkerChannelRegistryTests
         Assert.False(result.IsNewLink);
         Assert.Same(channel.Channel, result.Channel);
         Assert.Single(harness.Transports);
+        Assert.Empty(harness.LinkFailures);
     }
 
     [Fact]
@@ -528,6 +702,7 @@ public sealed partial class WorkerChannelRegistryTests
         expire(timerState);
 
         await Assert.ThrowsAsync<TimeoutException>(() => link.WaitAsync(TestTimeout));
+        AssertLinkFailure(harness, "InitializingWorker", "InitializationDeadlineExpired", typeof(TimeoutException));
         Assert.Empty(registry.GetInitializedChannels());
         Assert.Equal(1, channel.DisposeCount);
     }
@@ -583,6 +758,93 @@ public sealed partial class WorkerChannelRegistryTests
             () => registry.LinkAsync(failed.Id, CreateEndpoint(failed.Id)));
         Assert.Equal(WorkerLinkFailureReason.WorkerTerminated, terminated.Reason);
         Assert.Equal(2, harness.Transports.Count);
+    }
+
+    [Fact]
+    public async Task TransportCompletion_FailsInvocationQueuedBeforeFunctionLoadResponse()
+    {
+        RegistryHarness harness = new();
+        BlockingSharedMemory conversion = new();
+        ChannelControl channel = new("worker", sharedMemory: conversion);
+        harness.Enqueue(channel);
+        await using WorkerChannelRegistry registry = harness.Registry;
+        await LinkAsync(registry, channel.Id);
+        FunctionMetadata function = CreateFunction("TestFunction");
+        await registry.ActivateAsync([function], new ManagedDependencyOptions(), functionTimeout: null);
+        await channel.ReadRequestAsync(StreamingMessage.ContentOneofCase.FunctionLoadRequest);
+        using RpcClientFunctionInvocationDispatcher dispatcher =
+            new(registry, NullLogger<RpcClientFunctionInvocationDispatcher>.Instance);
+        await dispatcher.InitializeAsync([function]);
+        ScriptInvocationContext firstInvocation = CreateInvocation(function, new byte[] { 1 });
+        ScriptInvocationContext secondInvocation = CreateInvocation(function, new byte[] { 2 });
+
+        await dispatcher.InvokeAsync(firstInvocation).WaitAsync(TestTimeout);
+        await dispatcher.InvokeAsync(secondInvocation).WaitAsync(TestTimeout);
+
+        try
+        {
+            await channel.SendFunctionLoadResponseAsync(function.GetFunctionId());
+            await conversion.Started.WaitAsync(TestTimeout);
+            await WaitUntilAsync(() => channel.Channel.FunctionInputBuffers[function.GetFunctionId()].Count == 0);
+            Assert.False(firstInvocation.ResultSource.Task.IsCompleted);
+            Assert.False(secondInvocation.ResultSource.Task.IsCompleted);
+
+            channel.Complete();
+
+            await Assert.ThrowsAsync<FunctionTimeoutAbortException>(
+                () => firstInvocation.ResultSource.Task.WaitAsync(TestTimeout));
+            await Assert.ThrowsAsync<FunctionTimeoutAbortException>(
+                () => secondInvocation.ResultSource.Task.WaitAsync(TestTimeout));
+        }
+        finally
+        {
+            conversion.Release();
+        }
+    }
+
+    [Fact]
+    public async Task FunctionLoadFailure_FailsInvocationQueuedBeforeFunctionLoadResponse()
+    {
+        RegistryHarness harness = new();
+        BlockingSharedMemory conversion = new();
+        ChannelControl channel = new("worker", sharedMemory: conversion);
+        harness.Enqueue(channel);
+        await using WorkerChannelRegistry registry = harness.Registry;
+        await LinkAsync(registry, channel.Id);
+        FunctionMetadata function = CreateFunction("TestFunction");
+        FunctionMetadata secondFunction = CreateFunction("SecondFunction");
+        await registry.ActivateAsync([function, secondFunction], new ManagedDependencyOptions(), functionTimeout: null);
+        await channel.ReadRequestAsync(StreamingMessage.ContentOneofCase.FunctionLoadRequest);
+        await channel.ReadRequestAsync(StreamingMessage.ContentOneofCase.FunctionLoadRequest);
+        using RpcClientFunctionInvocationDispatcher dispatcher =
+            new(registry, NullLogger<RpcClientFunctionInvocationDispatcher>.Instance);
+        await dispatcher.InitializeAsync([function, secondFunction]);
+        ScriptInvocationContext firstInvocation = CreateInvocation(function, new byte[] { 1 });
+        ScriptInvocationContext secondInvocation = CreateInvocation(function, new byte[] { 2 });
+
+        await dispatcher.InvokeAsync(firstInvocation).WaitAsync(TestTimeout);
+        await dispatcher.InvokeAsync(secondInvocation).WaitAsync(TestTimeout);
+
+        try
+        {
+            await channel.SendFunctionLoadResponseAsync(function.GetFunctionId());
+            await conversion.Started.WaitAsync(TestTimeout);
+            await WaitUntilAsync(() => channel.Channel.FunctionInputBuffers[function.GetFunctionId()].Count == 0);
+            Assert.False(firstInvocation.ResultSource.Task.IsCompleted);
+            Assert.False(secondInvocation.ResultSource.Task.IsCompleted);
+
+            Exception failure = await channel.FailFunctionLoadAsync();
+            Exception firstFailure = await Assert.ThrowsAnyAsync<Exception>(
+                () => firstInvocation.ResultSource.Task.WaitAsync(TestTimeout));
+            Exception secondFailure = await Assert.ThrowsAnyAsync<Exception>(
+                () => secondInvocation.ResultSource.Task.WaitAsync(TestTimeout));
+            Assert.Same(failure, firstFailure);
+            Assert.Same(failure, secondFailure);
+        }
+        finally
+        {
+            conversion.Release();
+        }
     }
 
     [Fact]
@@ -797,7 +1059,7 @@ public sealed partial class WorkerChannelRegistryTests
 
         Assert.False(await unlink);
         harness.DuplexFactory.Verify(
-            factory => factory.ConnectAsync(It.IsAny<Uri>(), It.IsAny<CancellationToken>()), Times.Once);
+            factory => factory.ConnectAsync(It.IsAny<Uri>(), null, It.IsAny<CancellationToken>()), Times.Once);
         Assert.Equal(1, canceled.DisposeCount);
         WorkerChannel linked = await LinkAsync(registry, "worker").WaitAsync(TestTimeout);
         Assert.Same(replacement.Channel, linked);
@@ -836,7 +1098,7 @@ public sealed partial class WorkerChannelRegistryTests
     {
         RegistryHarness harness = new();
         await using WorkerChannelRegistry registry = harness.Registry;
-        InvalidOperationException expected = new("factory failed");
+        InvalidOperationException expected = new("private-failure-sentinel");
         harness.ChannelFactory
             .Setup(factory => factory.Create(It.IsAny<string>(), It.IsAny<DuplexChannel<StreamingMessage>>()))
             .Throws(expected);
@@ -845,6 +1107,7 @@ public sealed partial class WorkerChannelRegistryTests
             () => LinkAsync(registry, "worker").WaitAsync(TestTimeout));
 
         Assert.Same(expected, actual);
+        AssertLinkFailure(harness, "CreatingWorkerChannel", "ChannelCreationFailed", typeof(InvalidOperationException));
         TestDuplexChannel<StreamingMessage> transport = Assert.Single(harness.Transports);
         await transport.DisposeStarted.WaitAsync(TestTimeout);
         Assert.Equal(1, transport.DisposeCount);
@@ -1204,6 +1467,7 @@ public sealed partial class WorkerChannelRegistryTests
             [CreateFunction("TestFunction")], new ManagedDependencyOptions(), functionTimeout: null);
         Task<WorkerChannel> secondLink = LinkAsync(registry, second.Id);
         await second.SetupEntered.WaitAsync(TestTimeout);
+        Task setupChanged = registry.GetChangeTask();
         Task<ValueTask<IReadOnlyList<WorkerChannel>>> read = null;
         ValueTask<IReadOnlyList<WorkerChannel>> readyChannels;
         try
@@ -1229,13 +1493,14 @@ public sealed partial class WorkerChannelRegistryTests
         {
             second.AllowSetup();
             await secondLink.WaitAsync(TestTimeout);
+            await setupChanged.WaitAsync(TestTimeout);
             if (read is not null)
             {
                 await read.WaitAsync(TestTimeout);
             }
         }
 
-        // Link completion does not wait for background setup; this locked read observes its completed publication.
+        // Link completion does not wait for background setup; the captured change signals its publication.
         Assert.Contains(second.Channel, registry.GetInitializedChannels());
         IReadOnlyList<WorkerChannel> snapshot = await registry.GetReadyChannelsAsync();
         Assert.Equal(stopFirst ? 1 : 2, snapshot.Count);
@@ -1731,11 +1996,13 @@ public sealed partial class WorkerChannelRegistryTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task DisposeAsync_CancelsLinksAndDisposesChannelsOnce(bool initialized)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task DisposeAsync_CancelsLinksAndDisposesChannelsOnce(bool initialized, bool registryOwnedAttempt)
     {
-        RegistryHarness harness = new();
+        RegistryHarness harness = new(TimeSpan.FromMinutes(2), registryOwnedAttempt: registryOwnedAttempt);
         ChannelControl ready = new("ready");
         ChannelControl linking = new("worker", blockStart: true);
         harness.Enqueue(ready);
@@ -1757,9 +2024,13 @@ public sealed partial class WorkerChannelRegistryTests
         if (!initialized)
         {
             await Assert.ThrowsAsync<ObjectDisposedException>(() => link.WaitAsync(TestTimeout));
+            AssertLinkFailure(harness, "InitializingWorker", "HostShutdown", typeof(ObjectDisposedException), "Canceled", LogLevel.Information);
         }
 
         await firstDispose.WaitAsync(TestTimeout);
+        Assert.DoesNotContain(harness.Logger.Invocations, call =>
+            string.Equals(call.Method.Name, nameof(ILogger.Log), StringComparison.Ordinal)
+            && call.Arguments[2].ToString().Contains("Registry-owned worker link", StringComparison.Ordinal));
         Assert.Equal(1, ready.DisposeCount);
         Assert.Equal(1, linking.DisposeCount);
         ObjectDisposedException exception =
@@ -1775,7 +2046,7 @@ public sealed partial class WorkerChannelRegistryTests
     {
         RegistryHarness harness = new();
         TaskCompletionSource<DuplexChannel<StreamingMessage>> connection = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        harness.DuplexFactory.Setup(factory => factory.ConnectAsync(It.IsAny<Uri>(), It.IsAny<CancellationToken>()))
+        harness.DuplexFactory.Setup(factory => factory.ConnectAsync(It.IsAny<Uri>(), null, It.IsAny<CancellationToken>()))
             .Returns(connection.Task);
         await using WorkerChannelRegistry registry = harness.Registry;
         Task<WorkerChannel> link = LinkAsync(registry, "worker");
@@ -1792,8 +2063,9 @@ public sealed partial class WorkerChannelRegistryTests
             await dispose.WaitAsync(TestTimeout);
         }
 
+        AssertLinkFailure(harness, "ConnectingToProxy", "HostShutdown", typeof(ObjectDisposedException), "Canceled", LogLevel.Information);
         harness.DuplexFactory.Verify(
-            factory => factory.ConnectAsync(It.IsAny<Uri>(), It.IsAny<CancellationToken>()), Times.Once);
+            factory => factory.ConnectAsync(It.IsAny<Uri>(), null, It.IsAny<CancellationToken>()), Times.Once);
         harness.ChannelFactory.VerifyNoOtherCalls();
         Assert.Empty(registry.GetInitializedChannels());
     }
@@ -1841,6 +2113,47 @@ public sealed partial class WorkerChannelRegistryTests
         Assert.Equal(typeof(WorkerChannelRegistry).FullName, exception.ObjectName);
     }
 
+    private static void AssertLinkFailure(RegistryHarness harness, string stage, string reason, Type exceptionType,
+        string outcome = "Failed", LogLevel level = LogLevel.Warning)
+    {
+        var record = Assert.Single(harness.LinkFailures);
+        var fields = record.Fields;
+        Assert.Equal(level, record.Level);
+        Assert.Equal("worker", fields["WorkerId"]);
+        Assert.Equal(stage, fields["Stage"].ToString());
+        Assert.Equal(reason, fields["Reason"]);
+        Assert.Equal(outcome, fields["Outcome"]);
+        Assert.Equal(exceptionType.FullName, fields["ExceptionType"]);
+        Assert.Null(record.Exception);
+        Assert.DoesNotContain("private-failure-sentinel", record.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task GetChangeTask_DoesNotWaitForChannelSetup()
+    {
+        RegistryHarness harness = new();
+        ChannelControl channel = new("worker", blockSetup: true);
+        harness.Enqueue(channel);
+        await using WorkerChannelRegistry registry = harness.Registry;
+        await registry.ActivateAsync([CreateFunction("TestFunction")], new ManagedDependencyOptions(), functionTimeout: null);
+        await LinkAsync(registry, channel.Id);
+        await channel.SetupEntered.WaitAsync(TestTimeout);
+
+        try
+        {
+            Task<Task> observation = Task.Factory.StartNew(() => registry.GetChangeTask(), CancellationToken.None,
+                TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
+            Task changed = await observation.WaitAsync(TestTimeout);
+            Assert.False(changed.IsCompleted);
+            channel.AllowSetup();
+            await changed.WaitAsync(TestTimeout);
+        }
+        finally
+        {
+            channel.AllowSetup();
+        }
+    }
+
     private static async Task<WorkerChannel> LinkAsync(WorkerChannelRegistry registry, string workerId)
         => (await registry.LinkAsync(workerId, CreateEndpoint(workerId)).ConfigureAwait(false)).Channel;
 
@@ -1854,6 +2167,22 @@ public sealed partial class WorkerChannelRegistryTests
             Name = name,
         };
 
+    private static ScriptInvocationContext CreateInvocation(FunctionMetadata function, object input = null)
+        => new()
+        {
+            FunctionMetadata = function,
+            ExecutionContext = new()
+            {
+                FunctionName = function.Name,
+                InvocationId = Guid.NewGuid(),
+            },
+            BindingData = [],
+            Inputs = input is null ? [] : [("input", DataType.Binary, input)],
+            ResultSource = new(TaskCreationOptions.RunContinuationsAsynchronously),
+            AsyncExecutionContext = System.Threading.ExecutionContext.Capture(),
+            Logger = NullLogger.Instance,
+        };
+
     private static async Task WaitUntilAsync(Func<bool> condition)
     {
         using CancellationTokenSource timeoutSource = new(TestTimeout);
@@ -1863,7 +2192,11 @@ public sealed partial class WorkerChannelRegistryTests
         }
     }
 
-    private static RpcClientWorkerChannelFactory CreateRealChannelFactory(IMetricsLogger metricsLogger = null)
+    private static RpcClientWorkerChannelFactory CreateRealChannelFactory(
+        IMetricsLogger metricsLogger = null,
+        IEnvironment environment = null,
+        ISharedMemoryManager sharedMemoryManager = null,
+        IHttpProxyService httpProxyService = null)
     {
         Mock<IScriptHostManager> hostManager = new();
         hostManager.As<IServiceProvider>()
@@ -1879,15 +2212,48 @@ public sealed partial class WorkerChannelRegistryTests
         return new(
             new ScriptEventManager(),
             hostManager.Object,
-            Mock.Of<IEnvironment>(),
+            environment ?? Mock.Of<IEnvironment>(),
             NullLoggerFactory.Instance,
             applicationHostOptions.Object,
-            Mock.Of<ISharedMemoryManager>(),
+            sharedMemoryManager ?? Mock.Of<ISharedMemoryManager>(),
             Options.Create(new WorkerConcurrencyOptions()),
             Options.Create(new FunctionsHostingConfigOptions()),
             appCapabilitiesStore.Object,
-            Mock.Of<IHttpProxyService>(),
+            httpProxyService ?? Mock.Of<IHttpProxyService>(),
             metricsLogger ?? Mock.Of<IMetricsLogger>());
+    }
+
+    private sealed class BlockingSharedMemory
+    {
+        private readonly TaskCompletionSource _release =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        private readonly TaskCompletionSource _started =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal BlockingSharedMemory()
+        {
+            Environment.Setup(environment => environment.GetEnvironmentVariable(
+                    RpcWorkerConstants.FunctionsWorkerSharedMemoryDataTransferEnabledSettingName))
+                .Returns("1");
+            Manager.Setup(manager => manager.IsSupported(It.IsAny<object>()))
+                .Returns(true);
+            Manager.Setup(manager => manager.PutObjectAsync(It.IsAny<object>()))
+                .Returns(async (object _) =>
+                {
+                    _started.TrySetResult();
+                    await _release.Task;
+                    return null;
+                });
+        }
+
+        internal Mock<IEnvironment> Environment { get; } = new();
+
+        internal Mock<ISharedMemoryManager> Manager { get; } = new();
+
+        internal Task Started => _started.Task;
+
+        internal void Release() => _release.TrySetResult();
     }
 
     private sealed class RegistryHarness
@@ -1908,12 +2274,27 @@ public sealed partial class WorkerChannelRegistryTests
             bool registryOwnedAttempt = false,
             TimeProvider timeProvider = null)
         {
+            Logger.Setup(logger => logger.IsEnabled(It.IsAny<LogLevel>())).Returns(true);
+            Logger.Setup(logger => logger.Log(
+                It.IsAny<LogLevel>(), It.IsAny<EventId>(), It.IsAny<It.IsAnyType>(),
+                It.IsAny<Exception>(), It.IsAny<Func<It.IsAnyType, Exception, string>>()))
+                .Callback(new InvocationAction(call =>
+                {
+                    if (call.Arguments[1] is EventId { Id: 8 })
+                    {
+                        var fields = (IEnumerable<KeyValuePair<string, object>>)call.Arguments[2];
+                        LinkFailures.Enqueue(((LogLevel)call.Arguments[0],
+                            fields.ToDictionary(pair => pair.Key, pair => pair.Value),
+                            (Exception)call.Arguments[3], call.Arguments[2].ToString()));
+                        OnLinkFailure?.Invoke();
+                    }
+                }));
             HostConfigurationLogger.Setup(logger => logger.IsEnabled(It.IsAny<LogLevel>())).Returns(true);
             workerHostConfigurationParser ??= new WorkerHostConfigurationParser(
                 configuration ?? new ConfigurationBuilder().Build(),
                 HostConfigurationLogger.Object);
-            DuplexFactory.Setup(factory => factory.ConnectAsync(It.IsAny<Uri>(), It.IsAny<CancellationToken>()))
-                .Returns((Uri endpoint, CancellationToken cancellationToken) =>
+            DuplexFactory.Setup(factory => factory.ConnectAsync(It.IsAny<Uri>(), It.IsAny<WorkerLinkRuntimeIdentity>(), It.IsAny<CancellationToken>()))
+                .Returns((Uri endpoint, WorkerLinkRuntimeIdentity _, CancellationToken cancellationToken) =>
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     TestDuplexChannel<StreamingMessage> transport;
@@ -1942,17 +2323,30 @@ public sealed partial class WorkerChannelRegistryTests
                         throw new InvalidOperationException($"No test channel was configured for worker '{workerId}'.");
                     }
 
-                    RpcClientWorkerChannel channel = CreateRealChannelFactory(control.MetricsLogger.Object)
+                    RpcClientWorkerChannel channel = CreateRealChannelFactory(
+                            control.MetricsLogger.Object,
+                            control.SharedMemory?.Environment.Object,
+                            control.SharedMemory?.Manager.Object,
+                            control.HttpProxyService)
                         .Create(control.Id, ownedChannel);
                     control.Attach(channel);
 
                     return channel;
                 });
             Registry = linkTimeout.HasValue
-                ? new(DuplexFactory.Object, ChannelFactory.Object, NullLogger<WorkerChannelRegistry>.Instance,
-                    linkTimeout.Value, workerHostConfigurationParser, registryOwnedAttempt, timeProvider)
-                : new(DuplexFactory.Object, ChannelFactory.Object, NullLogger<WorkerChannelRegistry>.Instance, workerHostConfigurationParser);
+                ? new(DuplexFactory.Object, ChannelFactory.Object, Logger.Object,
+                    linkTimeout.Value, workerHostConfigurationParser, registryOwnedAttempt, timeProvider, InvocationTracker.Object)
+                : new(DuplexFactory.Object, ChannelFactory.Object, Logger.Object, workerHostConfigurationParser,
+                    invocationTracker: InvocationTracker.Object);
         }
+
+        internal Mock<ILogger<WorkerChannelRegistry>> Logger { get; } = new();
+
+        internal ConcurrentQueue<(LogLevel Level, Dictionary<string, object> Fields, Exception Exception, string Message)> LinkFailures { get; } = [];
+
+        internal Action OnLinkFailure { get; set; }
+
+        internal Mock<IWorkerInvocationTracker> InvocationTracker { get; } = new();
 
         internal Mock<IRpcClientWorkerChannelFactory> ChannelFactory { get; } = new();
 
@@ -1984,6 +2378,8 @@ public sealed partial class WorkerChannelRegistryTests
         private readonly TaskCompletionSource _setupEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _setupRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly Exception _setupFailure;
+        private readonly string _functionGroupName;
+        private readonly int? _maxHttpConcurrency;
         private int _remainingSetupFailures;
         private int _setupAttempts;
         private Exception _startFailure;
@@ -1995,12 +2391,18 @@ public sealed partial class WorkerChannelRegistryTests
             bool blockDisposal = false,
             bool blockSetup = false,
             int setupFailureCount = 0,
-            Exception setupFailure = null)
+            Exception setupFailure = null,
+            BlockingSharedMemory sharedMemory = null,
+            string functionGroupName = null,
+            int? maxHttpConcurrency = null)
         {
             Id = id;
             Transport = new(blockDisposal);
+            SharedMemory = sharedMemory;
             _remainingSetupFailures = setupFailureCount;
             _setupFailure = setupFailure ?? new InvalidOperationException("Channel setup failed.");
+            _functionGroupName = functionGroupName ?? "function:TestFunction";
+            _maxHttpConcurrency = maxHttpConcurrency;
             if (!blockStart)
             {
                 _startRelease.TrySetResult();
@@ -2048,6 +2450,8 @@ public sealed partial class WorkerChannelRegistryTests
 
         internal Mock<IMetricsLogger> MetricsLogger { get; } = new();
 
+        internal BlockingSharedMemory SharedMemory { get; }
+
         internal int SetupAttempts => Interlocked.CompareExchange(ref _setupAttempts, 0, 0);
 
         internal Task SetupEntered => _setupEntered.Task;
@@ -2057,6 +2461,10 @@ public sealed partial class WorkerChannelRegistryTests
         internal TestDuplexChannel<StreamingMessage> Transport { get; }
 
         internal HostConfiguration HostConfiguration { get; init; }
+
+        internal IDictionary<string, string> Capabilities { get; init; } = new Dictionary<string, string>();
+
+        internal IHttpProxyService HttpProxyService { get; init; }
 
         internal WorkerInitRequest InitRequest { get; private set; }
 
@@ -2103,6 +2511,16 @@ public sealed partial class WorkerChannelRegistryTests
             return await Channel.FunctionLoadFailure.WaitAsync(TestTimeout);
         }
 
+        internal ValueTask SendFunctionLoadResponseAsync(string functionId)
+            => Transport.SendResponseAsync(new()
+            {
+                FunctionLoadResponse = new()
+                {
+                    FunctionId = functionId,
+                    Result = new() { Status = StatusResult.Types.Status.Success },
+                },
+            });
+
         internal async Task<StreamingMessage> ReadRequestAsync(
             StreamingMessage.ContentOneofCase contentCase)
         {
@@ -2138,14 +2556,28 @@ public sealed partial class WorkerChannelRegistryTests
                     return;
                 }
 
-                await Transport.SendResponseAsync(new StreamingMessage
+                WorkerInitResponse response = new()
                 {
-                    WorkerInitResponse = new WorkerInitResponse
-                    {
-                        Result = InitResult,
-                        HostConfiguration = HostConfiguration,
-                    },
-                });
+                    Result = InitResult,
+                    HostConfiguration = HostConfiguration,
+                };
+                response.Capabilities.Add(Capabilities);
+                if (SharedMemory is not null)
+                {
+                    response.Capabilities.Add(RpcWorkerConstants.SharedMemoryDataTransfer, "1");
+                }
+
+                if (_functionGroupName is not null && !response.Capabilities.ContainsKey(RpcClientWorkerChannel.FunctionGroupNameCapability))
+                {
+                    response.Capabilities.Add(RpcClientWorkerChannel.FunctionGroupNameCapability, _functionGroupName);
+                }
+
+                if (_maxHttpConcurrency is { } concurrency)
+                {
+                    response.Capabilities.Add(RpcClientWorkerChannel.MaxHttpConcurrencyCapability, concurrency.ToString(CultureInfo.InvariantCulture));
+                }
+
+                await Transport.SendResponseAsync(new() { WorkerInitResponse = response });
             }
             catch (ChannelClosedException)
             {

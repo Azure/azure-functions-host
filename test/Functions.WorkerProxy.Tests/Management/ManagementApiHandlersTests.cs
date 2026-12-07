@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Azure.Functions.WorkerProxy.Http;
 using Azure.Functions.WorkerProxy.Management;
 using Azure.Functions.WorkerProxy.State;
 using Microsoft.AspNetCore.Http;
@@ -35,7 +36,7 @@ public class ManagementApiHandlersTests
         WorkerPodState started = manager.State;
         Assert.Equal(200, Assert.IsType<Ok>(ManagementApiHandlers.GetWorkerReady(manager)).StatusCode);
         Assert.Same(started, manager.State);
-        Assert.Equal(WorkerPodStatus.None, started.PodStatus);
+        Assert.Equal(WorkerPodStatus.Starting, started.PodStatus);
 
         Assert.IsType<Created>(ManagementApiHandlers.AssignWorker(CreateRequest(), manager));
         Assert.IsType<Ok>(ManagementApiHandlers.GetWorkerReady(manager));
@@ -167,7 +168,7 @@ public class ManagementApiHandlersTests
         Assert.Equal("/admin/worker/assignment", created.Location);
         Assert.Equal(before.Revision + 1, manager.State.Revision);
         Assert.Equal(WorkerAssignmentState.Ready, manager.State.AssignmentState);
-        Assert.Equal(WorkerPodStatus.ReadyForRequest, manager.State.PodStatus);
+        Assert.Equal(WorkerPodStatus.Running, manager.State.PodStatus);
         Assert.Equal("app", manager.State.FunctionAppName);
         Assert.Equal("group", manager.State.FunctionGroupName);
         Assert.Equal(isAlwaysReady, manager.State.IsAlwaysReady);
@@ -275,7 +276,7 @@ public class ManagementApiHandlersTests
         Assert.Equal(startupMode, assigned.StartupMode.ToString());
         Assert.Equal(before.Revision + 1, assigned.Revision);
         Assert.Equal(WorkerAssignmentState.Ready, assigned.AssignmentState);
-        Assert.Equal(WorkerPodStatus.ReadyForRequest, assigned.PodStatus);
+        Assert.Equal(WorkerPodStatus.Running, assigned.PodStatus);
         Assert.IsType<NoContent>(ManagementApiHandlers.AssignWorker(request, manager));
         Assert.Same(assigned, manager.State);
         AssertError(ManagementApiHandlers.AssignWorker(
@@ -324,7 +325,7 @@ public class ManagementApiHandlersTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void AssignWorker_NotReadyDoesNotReserveIdentity(bool attached)
+    public void AssignWorker_BeforeStartStreamReservesIdentityAndBecomesReady(bool attached)
     {
         WorkerPodStateManager manager = CreateManager();
         if (attached)
@@ -332,9 +333,13 @@ public class ManagementApiHandlersTests
             manager.OnWorkerAttached(1);
         }
 
-        WorkerPodState before = manager.State;
-        AssertError(ManagementApiHandlers.AssignWorker(CreateRequest(), manager), 503, "WorkerNotReady");
-        Assert.Same(before, manager.State);
+        Assert.IsType<Created>(ManagementApiHandlers.AssignWorker(CreateRequest(), manager));
+        Assert.Equal(WorkerAssignmentState.Assigned, manager.State.AssignmentState);
+        Assert.Equal("app", manager.State.FunctionAppName);
+        AssertError(
+            ManagementApiHandlers.AssignWorker(CreateRequest(functionAppName: "other-app"), manager),
+            409,
+            "AssignmentConflict");
 
         if (!attached)
         {
@@ -342,8 +347,8 @@ public class ManagementApiHandlersTests
         }
 
         manager.OnWorkerStartStream(1, "worker");
-        Assert.IsType<Created>(ManagementApiHandlers.AssignWorker(CreateRequest(functionAppName: "other-app"), manager));
-        Assert.Equal("other-app", manager.State.FunctionAppName);
+        Assert.Equal(WorkerAssignmentState.Ready, manager.State.AssignmentState);
+        Assert.IsType<NoContent>(ManagementApiHandlers.AssignWorker(CreateRequest(), manager));
     }
 
     [Fact]
@@ -619,8 +624,11 @@ public class ManagementApiHandlersTests
         Assert.Empty(clock.Timers);
     }
 
-    private static WorkerPodStateManager CreateManager(TimeProvider? timeProvider = null) =>
-        new(Options.Create(new WorkerProxyOptions { PodName = "pod" }), timeProvider ?? TimeProvider.System);
+    private static WorkerPodStateManager CreateManager(TimeProvider? timeProvider = null)
+    {
+        IOptions<WorkerProxyOptions> options = Options.Create(new WorkerProxyOptions { PodName = "pod" });
+        return new(options, timeProvider ?? TimeProvider.System);
+    }
 
     private static WorkerPodStateManager CreateReadyManager(TimeProvider? timeProvider = null)
     {

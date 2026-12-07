@@ -2,6 +2,7 @@
 // Licensed under the MIT License. See License.txt in the project root for license information.
 
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -10,6 +11,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
+using Azure.Functions.WorkerProxy.Http;
 using Azure.Functions.WorkerProxy.Management;
 using Azure.Functions.WorkerProxy.Rpc;
 using Azure.Functions.WorkerProxy.State;
@@ -23,6 +25,7 @@ namespace Azure.Functions.WorkerProxy.Tests.Management;
 public class ManagementApiEndpointTests
 {
     private const string AssignPath = "/admin/worker/assignment";
+    private const string InfraStatePath = "/admin/infra/instanceState";
     private const string StatePath = "/admin/worker/state";
     private const string ValidAssignment = """
         {"startupMode":"SpecializationRequired","functionAppName":"test-app","functionGroupName":"test-group","isAlwaysReady":false,
@@ -43,7 +46,7 @@ public class ManagementApiEndpointTests
         AssertNoStore(response);
         using JsonDocument state = JsonDocument.Parse(await response.Content.ReadAsStringAsync(timeout.Token));
         Assert.Equal(0, state.RootElement.GetProperty("revisionId").GetInt64());
-        Assert.Equal("None", state.RootElement.GetProperty("workerPodState").GetProperty("podStatus").GetString());
+        Assert.Equal("Starting", state.RootElement.GetProperty("workerPodState").GetProperty("podStatus").GetString());
         Assert.False(state.RootElement.GetProperty("workerPodState").TryGetProperty("startupMode", out _));
         Assert.Equal(0, factory.Services.GetRequiredService<WorkerPodStateManager>().PendingWaiterCount);
     }
@@ -107,6 +110,26 @@ public class ManagementApiEndpointTests
     [InlineData("functionAppName", "\" \"", "Required")]
     [InlineData("functionGroupName", null, "Required")]
     [InlineData("functionGroupName", "\"\"", "Required")]
+    [InlineData("maxHttpConcurrency", "0", "InvalidValue", "SpecializationRequired", "http")]
+    [InlineData("maxHttpConcurrency", "0", "InvalidValue", "Preconfigured", "HtTp")]
+    [InlineData("maxHttpConcurrency", "-1", "InvalidValue")]
+    [InlineData("maxHttpConcurrency", "1001", "InvalidValue")]
+    [InlineData("maxHttpConcurrency", "null", null)]
+    [InlineData("maxHttpConcurrency", "\"10\"", null)]
+    [InlineData("maxHttpConcurrency", "\"\"", null)]
+    [InlineData("maxHttpConcurrency", "1.5", null)]
+    [InlineData("maxHttpConcurrency", "2147483648", null)]
+    [InlineData("maxHttpConcurrency", "true", null)]
+    [InlineData("maxHttpConcurrency", "{}", null)]
+    [InlineData("httpProxyEndpoint", "\"https://worker-pod:28080\"", "InvalidValue")]
+    [InlineData("httpProxyEndpoint", "\"worker-pod:28080/path\"", "InvalidValue")]
+    [InlineData("httpProxyEndpoint", "\"user@worker-pod:28080\"", "InvalidValue")]
+    [InlineData("httpProxyEndpoint", "\"0.0.0.0:28080\"", "InvalidValue")]
+    [InlineData("httpProxyEndpoint", "\"[::1]:28080\"", "InvalidValue")]
+    [InlineData("httpProxyEndpoint", "\"[2001:db8::1]:28080\"", "InvalidValue")]
+    [InlineData("httpProxyEndpoint", "\"[fe80::1%3]:28080\"", "InvalidValue")]
+    [InlineData("httpProxyEndpoint", "\"[fe80::1%253]:28080\"", "InvalidValue")]
+    [InlineData("httpProxyEndpoint", "\"[::ffff:127.0.0.1]:28080\"", "InvalidValue")]
     [InlineData("functionAppDirectory", null, "Required")]
     [InlineData("functionAppDirectory", "null", "Required")]
     [InlineData("functionAppDirectory", "\"\"", "Required")]
@@ -128,10 +151,11 @@ public class ManagementApiEndpointTests
     [InlineData("environment", "{\"SETTING\":null}", "InvalidValue", "Preconfigured")]
     [InlineData("environment", "{\"SETTING\":123}", null, "Preconfigured")]
     public async Task InvalidAssignmentDoesNotClaimIdentity(
-        string field, string? value, string? code, string startupMode = "SpecializationRequired")
+        string field, string? value, string? code, string startupMode = "SpecializationRequired", string functionGroupName = "test-group")
     {
         JsonObject body = JsonNode.Parse(ValidAssignment)!.AsObject();
         body["startupMode"] = startupMode;
+        body["functionGroupName"] = functionGroupName;
         if (value is null)
         {
             body.Remove(field);
@@ -185,6 +209,99 @@ public class ManagementApiEndpointTests
         }
 
         Assert.Same(assigned, manager.State);
+    }
+
+    [Theory]
+    [InlineData("http", null, 16)]
+    [InlineData("hTtP", 10, 10)]
+    [InlineData("http", 1, 1)]
+    [InlineData("http", 1000, 1000)]
+    [InlineData("background", null, null)]
+    [InlineData("background", 0, 0)]
+    public async Task Assignment_NormalizesHttpConcurrencyAndReplaysEffectiveIdentity(string group, int? supplied, int? effective)
+    {
+        JsonObject body = JsonNode.Parse(ValidAssignment)!.AsObject();
+        body["functionGroupName"] = group;
+        if (supplied is { } concurrency)
+        {
+            body["maxHttpConcurrency"] = concurrency;
+        }
+
+        await using WorkerProxyWebApplicationFactory factory = new();
+        WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
+        manager.OnWorkerAttached(1);
+        manager.OnWorkerStartStream(1, "worker");
+        using HttpClient client = factory.CreateWorkerProxyClient();
+        using CancellationTokenSource timeout = new(TestTimeout);
+        using StringContent content = JsonBody(body.ToJsonString());
+        using HttpResponseMessage accepted = await client.PutAsync(AssignPath, content, timeout.Token);
+        await AssertAssignmentSuccessAsync(accepted, HttpStatusCode.Created, timeout.Token);
+        WorkerPodState assigned = manager.State;
+        Assert.Equal(effective, assigned.MaxHttpConcurrency);
+
+        if (effective is { } value)
+        {
+            body["maxHttpConcurrency"] = value;
+        }
+
+        string acceptedIdentity = body.ToJsonString();
+        using StringContent replayContent = JsonBody(acceptedIdentity);
+        using HttpResponseMessage replay = await client.PutAsync(AssignPath, replayContent, timeout.Token);
+        await AssertAssignmentSuccessAsync(replay, HttpStatusCode.NoContent, timeout.Token);
+        Assert.Same(assigned, manager.State);
+
+        body["maxHttpConcurrency"] = effective is 10 ? 11 : 10;
+        using StringContent conflictingContent = JsonBody(body.ToJsonString());
+        using HttpResponseMessage conflict = await client.PutAsync(AssignPath, conflictingContent, timeout.Token);
+        Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
+        Assert.Same(assigned, manager.State);
+
+        manager.OnSessionTerminated(1);
+        WorkerPodState failed = manager.State;
+        using StringContent terminalReplayContent = JsonBody(acceptedIdentity);
+        using HttpResponseMessage terminalReplay = await client.PutAsync(AssignPath, terminalReplayContent, timeout.Token);
+        Assert.Equal(HttpStatusCode.Conflict, terminalReplay.StatusCode);
+        using JsonDocument error = JsonDocument.Parse(await terminalReplay.Content.ReadAsStringAsync(timeout.Token));
+        Assert.Equal("WorkerTerminated", error.RootElement.GetProperty("error").GetProperty("code").GetString());
+        Assert.Same(failed, manager.State);
+    }
+
+    [Fact]
+    public async Task Assignment_PublishesHttpProxyEndpointAndPreservesAuthorityRetryIdentity()
+    {
+        await using WorkerProxyWebApplicationFactory factory = new();
+        WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
+        Assert.Null(manager.GetWorkerCapabilitySnapshot(1).HttpProxyEndpoint);
+        manager.OnWorkerAttached(1);
+        manager.OnWorkerStartStream(1, "worker");
+        using HttpClient client = factory.CreateWorkerProxyClient();
+        using CancellationTokenSource timeout = new(TestTimeout);
+
+        JsonObject body = JsonNode.Parse(ValidAssignment)!.AsObject();
+        body["httpProxyEndpoint"] = "worker-pod:28080";
+        using StringContent content = JsonBody(body.ToJsonString());
+        using HttpResponseMessage accepted = await client.PutAsync(AssignPath, content, timeout.Token);
+
+        await AssertAssignmentSuccessAsync(accepted, HttpStatusCode.Created, timeout.Token);
+        Assert.Equal("http://worker-pod:28080/", manager.GetWorkerCapabilitySnapshot(1).HttpProxyEndpoint);
+
+        using StringContent replayContent = JsonBody(body.ToJsonString());
+        using HttpResponseMessage replay = await client.PutAsync(AssignPath, replayContent, timeout.Token);
+        await AssertAssignmentSuccessAsync(replay, HttpStatusCode.NoContent, timeout.Token);
+        Assert.Equal("http://worker-pod:28080/", manager.GetWorkerCapabilitySnapshot(1).HttpProxyEndpoint);
+
+        body["httpProxyEndpoint"] = "worker-pod:28081";
+        using StringContent conflictingContent = JsonBody(body.ToJsonString());
+        using HttpResponseMessage conflict = await client.PutAsync(AssignPath, conflictingContent, timeout.Token);
+        Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
+        Assert.Equal("http://worker-pod:28080/", manager.GetWorkerCapabilitySnapshot(1).HttpProxyEndpoint);
+
+        manager.OnSessionTerminated(1);
+        body["httpProxyEndpoint"] = "worker-pod:28080";
+        using StringContent terminalReplayContent = JsonBody(body.ToJsonString());
+        using HttpResponseMessage terminalReplay = await client.PutAsync(AssignPath, terminalReplayContent, timeout.Token);
+        Assert.Equal(HttpStatusCode.Conflict, terminalReplay.StatusCode);
+        Assert.Null(manager.GetWorkerCapabilitySnapshot(1).HttpProxyEndpoint);
     }
 
     [Theory]
@@ -373,6 +490,7 @@ public class ManagementApiEndpointTests
     [Theory]
     [InlineData("/admin/worker/ready", "GET")]
     [InlineData(AssignPath, "PUT")]
+    [InlineData(InfraStatePath, "POST")]
     [InlineData(StatePath, "GET")]
     public async Task WorkerManagementRoutesAreUnavailableOnOtherListeners(string path, string method)
     {
@@ -462,6 +580,47 @@ public class ManagementApiEndpointTests
     }
 
     [Fact]
+    public async Task InfraState_UnchangedCheckpoint_ReturnsNoContentAtDeadline()
+    {
+        Mock<TimeProvider> clock = new();
+        Mock<ITimer> timer = new();
+        TaskCompletionSource disposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        timer.Setup(instance => instance.Dispose()).Callback(() => disposed.TrySetResult());
+        TaskCompletionSource<Action> expire = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        clock.Setup(provider => provider.CreateTimer(
+                It.IsAny<TimerCallback>(),
+                It.IsAny<object?>(),
+                It.IsAny<TimeSpan>(),
+                It.IsAny<TimeSpan>()))
+            .Returns((TimerCallback callback, object? state, TimeSpan _, TimeSpan _) =>
+            {
+                expire.TrySetResult(() => callback(state));
+                return timer.Object;
+            });
+        await using WorkerProxyWebApplicationFactory factory = new(configureServices: services =>
+            services.Replace(ServiceDescriptor.Singleton<TimeProvider>(clock.Object)));
+        using HttpClient client = factory.CreateWorkerProxyClient();
+        using CancellationTokenSource timeout = new(TestTimeout);
+        using HttpResponseMessage current = await client.PostAsync(InfraStatePath, content: null, timeout.Token);
+        Assert.Equal(HttpStatusCode.OK, current.StatusCode);
+        string body = await current.Content.ReadAsStringAsync(timeout.Token);
+        using StringContent content = JsonBody(body);
+
+        Task<HttpResponseMessage> poll = client.PostAsync(InfraStatePath, content, timeout.Token);
+        Action fireTimer = await expire.Task.WaitAsync(timeout.Token);
+        Assert.False(poll.IsCompleted);
+        fireTimer();
+
+        using HttpResponseMessage response = await poll;
+        Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+        AssertNoStore(response);
+        Assert.Empty(await response.Content.ReadAsByteArrayAsync(timeout.Token));
+        Assert.Equal(0, factory.Services.GetRequiredService<WorkerPodStateManager>().PendingWaiterCount);
+        await disposed.Task.WaitAsync(timeout.Token);
+        timer.Verify(instance => instance.Dispose(), Times.AtLeastOnce);
+    }
+
+    [Fact]
     public async Task ClientCancellationRemovesPendingPoll()
     {
         await using WorkerProxyWebApplicationFactory factory = new();
@@ -488,8 +647,6 @@ public class ManagementApiEndpointTests
     [Theory]
     [InlineData("/admin/worker/assign", "POST")]
     [InlineData("/admin/worker/assign", "PUT")]
-    [InlineData("/admin/infra/instanceState", "POST")]
-    [InlineData("/admin/infra/instanceState", "GET")]
     public async Task ObsoleteManagementRoutesAreNotFound(string path, string method)
     {
         await using WorkerProxyWebApplicationFactory factory = new();
@@ -644,24 +801,12 @@ public class ManagementApiEndpointTests
     [Theory]
     [InlineData("{}")]
     [InlineData("{\"SETTING\":\"\"}")]
-    public async Task EmptyEnvironmentOrValueIsValidAndNotReadyDoesNotReserveIdentity(string environment)
+    public async Task EmptyEnvironmentOrValueIsValidBeforeWorkerStartStream(string environment)
     {
         await using WorkerProxyWebApplicationFactory factory = new();
         WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
         using HttpClient client = factory.CreateWorkerProxyClient();
         using CancellationTokenSource timeout = new(TestTimeout);
-        WorkerPodState before = manager.State;
-        using StringContent notReadyContent = JsonBody(ValidAssignment);
-        using HttpResponseMessage notReady = await client.PutAsync(AssignPath, notReadyContent, timeout.Token);
-        await AssertAssignmentErrorAsync(notReady, HttpStatusCode.ServiceUnavailable, "WorkerNotReady", timeout.Token);
-        Assert.Same(before, manager.State);
-        Assert.Equal(0, manager.State.Revision);
-        Assert.Equal(WorkerAssignmentState.Unassigned, manager.State.AssignmentState);
-        Assert.Null(manager.State.FunctionAppName);
-        Assert.Null(manager.State.StartupMode);
-
-        Assert.True(manager.OnWorkerAttached(1));
-        Assert.True(manager.OnWorkerStartStream(1, "worker"));
         JsonObject assignment = JsonNode.Parse(ValidAssignment)!.AsObject();
         assignment["functionAppName"] = "other-app";
         assignment["startupMode"] = "Preconfigured";
@@ -669,9 +814,19 @@ public class ManagementApiEndpointTests
         using StringContent content = JsonBody(assignment.ToJsonString());
         using HttpResponseMessage created = await client.PutAsync(AssignPath, content, timeout.Token);
         await AssertAssignmentSuccessAsync(created, HttpStatusCode.Created, timeout.Token);
-        Assert.Equal(3, manager.State.Revision);
+        Assert.Equal(1, manager.State.Revision);
+        Assert.Equal(WorkerAssignmentState.Assigned, manager.State.AssignmentState);
         Assert.Equal("other-app", manager.State.FunctionAppName);
         Assert.Equal(WorkerStartupMode.Preconfigured, manager.State.StartupMode);
+
+        Assert.True(manager.OnWorkerAttached(1));
+        Assert.True(manager.OnWorkerStartStream(1, "worker"));
+        Assert.Equal(3, manager.State.Revision);
+        Assert.Equal(WorkerAssignmentState.Ready, manager.State.AssignmentState);
+
+        using StringContent replayContent = JsonBody(assignment.ToJsonString());
+        using HttpResponseMessage replay = await client.PutAsync(AssignPath, replayContent, timeout.Token);
+        await AssertAssignmentSuccessAsync(replay, HttpStatusCode.NoContent, timeout.Token);
     }
 
     [Theory]
@@ -696,7 +851,7 @@ public class ManagementApiEndpointTests
         WorkerPodState assigned = manager.State;
         Assert.Equal(WorkerStartupMode.Preconfigured, assigned.StartupMode);
         Assert.Equal(WorkerAssignmentState.Ready, assigned.AssignmentState);
-        Assert.Equal(WorkerPodStatus.ReadyForRequest, assigned.PodStatus);
+        Assert.Equal(WorkerPodStatus.Running, assigned.PodStatus);
         Assert.Equal(3, assigned.Revision);
 
         using StringContent replayContent = JsonBody(body.ToJsonString());

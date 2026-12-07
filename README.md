@@ -3,9 +3,6 @@
 |Branch|Status|
 |---|---|
 |dev|[![Build Status](https://dev.azure.com/azfunc/public/_apis/build/status%2Fazure%2Fazure-functions-host%2Fhost.public?repoName=Azure%2Fazure-functions-host&branchName=dev)](https://dev.azure.com/azfunc/public/_build/latest?definitionId=377&repoName=Azure%2Fazure-functions-host&branchName=dev)|
-|in-proc|[![Build Status](https://dev.azure.com/azfunc/public/_apis/build/status%2Fazure%2Fazure-functions-host%2Fhost.public?repoName=Azure%2Fazure-functions-host&branchName=in-proc)](https://dev.azure.com/azfunc/public/_build/latest?definitionId=377&repoName=Azure%2Fazure-functions-host&branchName=in-proc)|
-|release/4.x|[![Build Status](https://dev.azure.com/azfunc/public/_apis/build/status%2Fazure%2Fazure-functions-host%2Fhost.public?repoName=Azure%2Fazure-functions-host&branchName=release%2F4.x)](https://dev.azure.com/azfunc/public/_build/latest?definitionId=377&repoName=Azure%2Fazure-functions-host&branchName=release%2F4.x)|
-|release/in-proc|[![Build Status](https://dev.azure.com/azfunc/public/_apis/build/status%2Fazure%2Fazure-functions-host%2Fhost.public?repoName=Azure%2Fazure-functions-host&branchName=release%2Fin-proc)](https://dev.azure.com/azfunc/public/_build/latest?definitionId=377&repoName=Azure%2Fazure-functions-host&branchName=release%2Fin-proc)|
 
 Azure Functions Host
 ===

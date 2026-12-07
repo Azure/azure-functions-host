@@ -19,7 +19,8 @@ namespace Azure.Functions.WorkerProxy.Rpc;
 /// <remarks>
 /// A relay session admits one stream per <see cref="FunctionRpcRelaySide"/>. The first peer close,
 /// cancellation, stream failure, or application shutdown terminates the whole session. A replacement
-/// session is created only after both attachments from the previous session have released.
+/// session is created only after both attachments from the previous session have released and removal
+/// has not been requested.
 /// Locks are acquired in relay, session, then pod-state order; the state manager never calls back into the relay.
 /// </remarks>
 internal sealed partial class FunctionRpcRelay(
@@ -32,6 +33,7 @@ internal sealed partial class FunctionRpcRelay(
     private readonly Lock _syncLock = new();
     private readonly IWorkerCapabilityFinalizer _capabilityFinalizer = capabilityFinalizer ?? throw new ArgumentNullException(nameof(capabilityFinalizer));
     private readonly WorkerPodStateManager _stateManager = stateManager ?? throw new ArgumentNullException(nameof(stateManager));
+
     // Teardown continues independently of each caller's wait token; every StopAsync and DisposeAsync joins this completion.
     private readonly TaskCompletionSource<bool> _stopCompletionSource = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private FunctionRpcRelaySession? _currentSession;
@@ -43,6 +45,7 @@ internal sealed partial class FunctionRpcRelay(
     {
         Attached,
         Duplicate,
+        Rejected,
         Terminated
     }
 
@@ -115,48 +118,76 @@ internal sealed partial class FunctionRpcRelay(
     /// <param name="requestStream">The messages produced by the attached peer.</param>
     /// <param name="responseStream">The messages relayed from the opposite peer.</param>
     /// <param name="cancellationToken">The gRPC call cancellation token.</param>
+    /// <param name="runtimeIdentity">Optional identity from the Runtime-facing stream metadata.</param>
     /// <returns>A task that returns the first terminal state after the session terminates and this attachment releases.</returns>
     /// <exception cref="FunctionRpcRelayAttachmentException">
     /// The side is already attached, the previous session is still tearing down, or shutdown has started.
     /// </exception>
     public Task<FunctionRpcRelayTerminalState> AttachAsync(FunctionRpcRelaySide side, IAsyncStreamReader<StreamingMessage> requestStream,
-        IServerStreamWriter<StreamingMessage> responseStream, CancellationToken cancellationToken)
+        IServerStreamWriter<StreamingMessage> responseStream, CancellationToken cancellationToken,
+        PodIdentity? runtimeIdentity = null)
     {
         ArgumentNullException.ThrowIfNull(requestStream);
         ArgumentNullException.ThrowIfNull(responseStream);
 
         FunctionRpcRelaySession session;
 
-        lock (_syncLock)
+        try
         {
-            if (_stopping)
+            lock (_syncLock)
             {
-                throw new FunctionRpcRelayAttachmentException(side, FunctionRpcRelayAttachmentFailure.Shutdown,
-                    "The FunctionRpc relay is shutting down.");
-            }
-
-            if (_currentSession?.IsTerminalAndReleased == true)
-            {
-                ClearCurrentSessionLocked();
-            }
-
-            session = _currentSession ??= new FunctionRpcRelaySession(
-                Interlocked.Increment(ref _nextSessionId), logger, _capabilityFinalizer, _stateManager, tokenServiceProxy);
-
-            FunctionRpcRelayAttachResult attachResult = session.TryAttach(side);
-            if (attachResult != FunctionRpcRelayAttachResult.Attached)
-            {
-                (FunctionRpcRelayAttachmentFailure failure, string message) = attachResult switch
+                if (_stopping)
                 {
-                    FunctionRpcRelayAttachResult.Duplicate => (FunctionRpcRelayAttachmentFailure.Duplicate,
-                        $"A {side} FunctionRpc stream is already attached."),
-                    FunctionRpcRelayAttachResult.Terminated => (FunctionRpcRelayAttachmentFailure.PreviousSessionTearingDown,
-                        "The previous FunctionRpc relay session is still tearing down."),
-                    _ => throw new InvalidOperationException($"Unexpected attach result '{attachResult}'.")
-                };
+                    throw new FunctionRpcRelayAttachmentException(side, FunctionRpcRelayAttachmentFailure.Shutdown,
+                        "The FunctionRpc relay is shutting down.");
+                }
 
-                throw new FunctionRpcRelayAttachmentException(side, failure, message);
+                if (_stateManager.State.RemovalRequested)
+                {
+                    throw new FunctionRpcRelayAttachmentException(side, FunctionRpcRelayAttachmentFailure.PodStateRejected,
+                        "The worker pod has requested removal and is not accepting FunctionRpc streams.");
+                }
+
+                if (_currentSession?.IsTerminalAndReleased == true)
+                {
+                    ClearCurrentSessionLocked();
+                }
+
+                bool createdSession = _currentSession is null;
+                session = _currentSession ??= new FunctionRpcRelaySession(
+                    Interlocked.Increment(ref _nextSessionId),
+                    logger,
+                    _capabilityFinalizer,
+                    _stateManager,
+                    tokenServiceProxy);
+
+                FunctionRpcRelayAttachResult attachResult = session.TryAttach(side, runtimeIdentity);
+                if (attachResult != FunctionRpcRelayAttachResult.Attached)
+                {
+                    if (createdSession && attachResult == FunctionRpcRelayAttachResult.Rejected)
+                    {
+                        _currentSession = null;
+                    }
+
+                    (FunctionRpcRelayAttachmentFailure failure, string message) = attachResult switch
+                    {
+                        FunctionRpcRelayAttachResult.Duplicate => (FunctionRpcRelayAttachmentFailure.Duplicate,
+                            $"A {side} FunctionRpc stream is already attached."),
+                        FunctionRpcRelayAttachResult.Rejected => (FunctionRpcRelayAttachmentFailure.PodStateRejected,
+                            $"A {side} FunctionRpc stream is not accepted for the current WorkerProxy state."),
+                        FunctionRpcRelayAttachResult.Terminated => (FunctionRpcRelayAttachmentFailure.PreviousSessionTearingDown,
+                            "The previous FunctionRpc relay session is still tearing down."),
+                        _ => throw new InvalidOperationException($"Unexpected attach result '{attachResult}'.")
+                    };
+
+                    throw new FunctionRpcRelayAttachmentException(side, failure, message);
+                }
             }
+        }
+        catch (FunctionRpcRelayAttachmentException exception)
+        {
+            Log.AttachmentRejected(logger, side, exception.Failure);
+            throw;
         }
 
         return RunAttachmentAsync(session, side, requestStream, responseStream, cancellationToken);
@@ -176,8 +207,9 @@ internal sealed partial class FunctionRpcRelay(
         {
             if (!_stopping)
             {
-                _stopping = true;
                 session = _currentSession;
+                session?.MarkShutdownRequested();
+                _stopping = true;
                 initiateStop = true;
             }
         }
@@ -201,12 +233,14 @@ internal sealed partial class FunctionRpcRelay(
     {
         try
         {
+            session.LogAttachment(side, released: false);
             return await session.RunAsync(side, requestStream, responseStream, cancellationToken);
         }
         finally
         {
             session.Detach(side);
             TryClearReleasedSession(session);
+            session.LogAttachment(side, released: true);
         }
     }
 

@@ -19,6 +19,15 @@ internal static class ManagementApiHandlers
     public static IResult GetWorkerReady(WorkerPodStateManager manager) =>
         manager.State.IsWorkerReady ? TypedResults.Ok() : TypedResults.StatusCode(StatusCodes.Status503ServiceUnavailable);
 
+    /// <summary>
+    /// Validates an assignment request and applies it to the pod, mapping the outcome to an HTTP result.
+    /// </summary>
+    /// <param name="request">The assignment request received from the platform.</param>
+    /// <param name="manager">The owner of the current pod state.</param>
+    /// <returns>
+    /// HTTP 201 for a new assignment, HTTP 204 when the same assignment is replayed, HTTP 400 for an invalid request,
+    /// HTTP 409 for a conflicting assignment or terminated worker, or HTTP 503 when the worker is not ready.
+    /// </returns>
     public static IResult AssignWorker(WorkerAssignRequest request, WorkerPodStateManager manager)
     {
         if (!WorkerAssignRequestValidator.TryCreateAssignment(
@@ -32,7 +41,7 @@ internal static class ManagementApiHandlers
             WorkerAssignmentResult.Created => TypedResults.Created("/admin/worker/assignment"),
             WorkerAssignmentResult.AlreadyAssigned => TypedResults.NoContent(),
             WorkerAssignmentResult.WorkerNotReady => Error(
-                StatusCodes.Status503ServiceUnavailable, WorkerApiErrorCodes.WorkerNotReady, "The worker has not established a valid StartStream."),
+                StatusCodes.Status503ServiceUnavailable, WorkerApiErrorCodes.WorkerNotReady, "The worker pod is not accepting assignment."),
             WorkerAssignmentResult.AssignmentConflict => Error(
                 StatusCodes.Status409Conflict, WorkerApiErrorCodes.AssignmentConflict, "The pod is already assigned to a different assignment."),
             WorkerAssignmentResult.WorkerTerminated => Error(
@@ -52,6 +61,32 @@ internal static class ManagementApiHandlers
         }
 
         return await GetInstanceStateAsync(lastKnownRevision, manager, request.HttpContext.RequestAborted);
+    }
+
+    /// <summary>
+    /// Returns the current infrastructure checkpoint, or polls when the caller's checkpoint is unchanged.
+    /// </summary>
+    /// <param name="previousState">The caller's last checkpoint, or <see langword="null"/> for an immediate snapshot.</param>
+    /// <param name="request">The HTTP request whose cancellation aborts the poll.</param>
+    /// <param name="manager">The owner of the current pod state.</param>
+    /// <returns>The current checkpoint, or HTTP 204 when the poll times out without a change.</returns>
+    public static async Task<IResult> PostInfraInstanceStateAsync(
+        WorkerOriginState? previousState,
+        HttpRequest request,
+        WorkerPodStateManager manager)
+    {
+        CancellationToken cancellationToken = request.HttpContext.RequestAborted;
+        cancellationToken.ThrowIfCancellationRequested();
+        WorkerOriginState current = WorkerOriginState.FromState(manager.State);
+        if (previousState is null || previousState != current)
+        {
+            return OriginStateResponse(current);
+        }
+
+        WorkerStatePollResult result = await manager.WaitForChangeAsync(current.RevisionId, cancellationToken);
+        return result.State is { } state
+            ? OriginStateResponse(WorkerOriginState.FromState(state))
+            : TypedResults.NoContent();
     }
 
     public static async Task<IResult> GetInstanceStateAsync(
@@ -110,4 +145,7 @@ internal static class ManagementApiHandlers
 
     private static IResult StateResponse(WorkerPodState state) =>
         TypedResults.Json(WorkerInstanceState.FromState(state), WorkerProxyJsonContext.Default.WorkerInstanceState);
+
+    private static IResult OriginStateResponse(WorkerOriginState state) =>
+        TypedResults.Json(state, WorkerProxyJsonContext.Default.WorkerOriginState);
 }

@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
+using Azure.Functions.WorkerProxy.Http;
 using Azure.Functions.WorkerProxy.State;
 
 namespace Azure.Functions.WorkerProxy.Management;
@@ -36,6 +37,19 @@ internal static class WorkerAssignRequestValidator
             errors.Add(new(WorkerApiErrorCodes.Required, "functionGroupName"));
         }
 
+        if (request.MaxHttpConcurrency is < 0 or > 1000
+            || (request.MaxHttpConcurrency is 0 && string.Equals(request.FunctionGroupName, "http", StringComparison.OrdinalIgnoreCase)))
+        {
+            errors.Add(new(WorkerApiErrorCodes.InvalidValue, "maxHttpConcurrency"));
+        }
+
+        if (request.HttpProxyEndpoint is { } httpProxyEndpoint
+            && !WorkerHttpProxyEndpointResolver.TryResolve(
+                httpProxyEndpoint, WorkerProxyEndpointConfiguration.HttpListenerScheme, out _))
+        {
+            errors.Add(new(WorkerApiErrorCodes.InvalidValue, "httpProxyEndpoint"));
+        }
+
         if (request.IsAlwaysReady is null)
         {
             errors.Add(new(WorkerApiErrorCodes.Required, "isAlwaysReady"));
@@ -65,7 +79,9 @@ internal static class WorkerAssignRequestValidator
             functionGroupName,
             isAlwaysReady,
             environment,
-            functionAppDirectory);
+            functionAppDirectory,
+            request.MaxHttpConcurrency,
+            request.HttpProxyEndpoint);
 
         return true;
     }

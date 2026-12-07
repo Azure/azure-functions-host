@@ -4,7 +4,9 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
+using Azure.Functions.WorkerProxy.Http;
 using Azure.Functions.WorkerProxy.State;
 using Microsoft.Extensions.Options;
 using Xunit;
@@ -16,7 +18,7 @@ public partial class WorkerPodStateManagerTests
     [Fact]
     public void InitialState_IsUnassignedAtRevisionZero()
     {
-        WorkerPodStateManager manager = new(CreateOptions(), TimeProvider.System);
+        WorkerPodStateManager manager = CreateManager(CreateOptions(), TimeProvider.System);
         WorkerPodState state = manager.State;
 
         Assert.Equal("pod", state.PodName);
@@ -27,7 +29,7 @@ public partial class WorkerPodStateManagerTests
         Assert.Null(state.WorkerId);
         Assert.Equal(WorkerAssignmentState.Unassigned, state.AssignmentState);
         Assert.Null(state.StartupMode);
-        Assert.Equal(WorkerPodStatus.None, state.PodStatus);
+        Assert.Equal(WorkerPodStatus.Starting, state.PodStatus);
         Assert.Null(state.FunctionAppName);
         Assert.Null(state.FunctionGroupName);
         Assert.Null(state.IsAlwaysReady);
@@ -40,7 +42,7 @@ public partial class WorkerPodStateManagerTests
     public void Lifecycle_PublishesImmutableMonotonicSnapshots(bool specializationRequired)
     {
         WorkerStartupMode startupMode = specializationRequired ? WorkerStartupMode.SpecializationRequired : WorkerStartupMode.Preconfigured;
-        WorkerPodStateManager manager = new(CreateOptions(), TimeProvider.System);
+        WorkerPodStateManager manager = CreateManager(CreateOptions(), TimeProvider.System);
         WorkerPodState initial = manager.State;
         Assert.True(manager.OnWorkerAttached(1));
         WorkerPodState attached = manager.State;
@@ -48,13 +50,13 @@ public partial class WorkerPodStateManagerTests
         Assert.True(manager.OnWorkerStartStream(1, "worker"));
         WorkerPodState started = manager.State;
         Assert.True(started.IsWorkerReady);
-        Assert.Equal(WorkerPodStatus.None, started.PodStatus);
+        Assert.Equal(WorkerPodStatus.Starting, started.PodStatus);
 
         Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(CreateAssignment(startupMode: startupMode)));
         WorkerPodState assigned = manager.State;
         Assert.Equal(WorkerAssignmentState.Ready, assigned.AssignmentState);
         Assert.Equal(startupMode, assigned.StartupMode);
-        Assert.Equal(WorkerPodStatus.ReadyForRequest, assigned.PodStatus);
+        Assert.Equal(WorkerPodStatus.Running, assigned.PodStatus);
         Assert.Equal("app", assigned.FunctionAppName);
         Assert.Equal("http", assigned.FunctionGroupName);
         Assert.False(assigned.IsAlwaysReady);
@@ -65,9 +67,9 @@ public partial class WorkerPodStateManagerTests
         WorkerPodState failed = manager.State;
         Assert.False(failed.IsWorkerReady);
         Assert.False(failed.IsWorkerAttached);
-        Assert.Equal(WorkerAssignmentState.Failed, failed.AssignmentState);
+        Assert.Equal(WorkerAssignmentState.Terminated, failed.AssignmentState);
         Assert.Equal(startupMode, failed.StartupMode);
-        Assert.Equal(WorkerPodStatus.None, failed.PodStatus);
+        Assert.Equal(WorkerPodStatus.RemovalRequested, failed.PodStatus);
         Assert.Equal("app", failed.FunctionAppName);
         Assert.Equal(new long[] { 0, 1, 2, 3, 4 },
             new[] { initial.Revision, attached.Revision, started.Revision, assigned.Revision, failed.Revision });
@@ -80,23 +82,27 @@ public partial class WorkerPodStateManagerTests
     }
 
     [Fact]
-    public void NotReadyAssignment_DoesNotClaimIdentityOrChangeRevision()
+    public void AssignmentBeforeWorkerAttachment_ClaimsIdentityAndBecomesReadyAfterStartStream()
     {
-        WorkerPodStateManager manager = new(CreateOptions(), TimeProvider.System);
-        WorkerPodState initial = manager.State;
-        Assert.Equal(WorkerAssignmentResult.WorkerNotReady, manager.Assign(CreateAssignment("rejected")));
-        Assert.Same(initial, manager.State);
-        Assert.Null(manager.State.StartupMode);
+        WorkerPodStateManager manager = CreateManager(CreateOptions(), TimeProvider.System);
+        Assert.Equal(
+            WorkerAssignmentResult.Created,
+            manager.Assign(CreateAssignment("accepted", WorkerStartupMode.SpecializationRequired)));
+        WorkerPodState assigned = manager.State;
+        Assert.Equal(1, assigned.Revision);
+        Assert.Equal(WorkerAssignmentState.Assigned, assigned.AssignmentState);
+        Assert.Equal("accepted", assigned.FunctionAppName);
+        Assert.Equal(WorkerStartupMode.SpecializationRequired, assigned.StartupMode);
+        Assert.False(assigned.IsWorkerReady);
+        Assert.Equal(WorkerPodStatus.Starting, assigned.PodStatus);
 
-        manager.OnWorkerAttached(1);
-        WorkerPodState attached = manager.State;
-        Assert.Equal(WorkerAssignmentResult.WorkerNotReady, manager.Assign(CreateAssignment("also-rejected")));
-        Assert.Same(attached, manager.State);
-
-        manager.OnWorkerStartStream(1, "worker");
-        Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(CreateAssignment("accepted", WorkerStartupMode.SpecializationRequired)));
-        Assert.Equal("accepted", manager.State.FunctionAppName);
-        Assert.Equal(WorkerStartupMode.SpecializationRequired, manager.State.StartupMode);
+        Assert.True(manager.OnWorkerAttached(1));
+        Assert.Equal(WorkerAssignmentState.Assigned, manager.State.AssignmentState);
+        Assert.True(manager.OnWorkerStartStream(1, "worker"));
+        Assert.Equal(3, manager.State.Revision);
+        Assert.Equal(WorkerAssignmentState.Ready, manager.State.AssignmentState);
+        Assert.True(manager.State.IsWorkerReady);
+        Assert.Equal(WorkerPodStatus.Running, manager.State.PodStatus);
     }
 
     [Fact]
@@ -112,13 +118,117 @@ public partial class WorkerPodStateManagerTests
     }
 
     [Fact]
-    public void TerminalFailure_IsStickyAndConflictingIdentityStillConflicts()
+    public void AcceptedAssignment_ReplacesEffectiveHttpProxyEndpointBeforePublishingState()
+    {
+        WorkerProxyOptions options = new() { PodName = "pod" };
+        IOptions<WorkerProxyOptions> configuredOptions = Options.Create(options);
+        WorkerPodStateManager manager = new(configuredOptions, TimeProvider.System);
+
+        WorkerAssignment assignment = CreateAssignment(httpProxyEndpoint: "mapped.example:48801");
+        Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(assignment));
+        Assert.Equal(WorkerAssignmentState.Assigned, manager.State.AssignmentState);
+        Assert.Null(manager.GetWorkerCapabilitySnapshot(1).HttpProxyEndpoint);
+
+        manager.OnWorkerAttached(1);
+        Assert.Null(manager.GetWorkerCapabilitySnapshot(1).HttpProxyEndpoint);
+        manager.OnWorkerStartStream(1, "worker");
+        Assert.Equal(WorkerAssignmentState.Ready, manager.State.AssignmentState);
+        WorkerPodState assigned = manager.State;
+
+        Assert.Equal("http://mapped.example:48801/", manager.GetWorkerCapabilitySnapshot(1).HttpProxyEndpoint);
+        Assert.Equal(WorkerAssignmentResult.AlreadyAssigned, manager.Assign(assignment));
+        Assert.Equal(WorkerAssignmentResult.AssignmentConflict, manager.Assign(CreateAssignment(httpProxyEndpoint: "mapped.example:48802")));
+        Assert.Same(assigned, manager.State);
+        Assert.Equal("http://mapped.example:48801/", manager.GetWorkerCapabilitySnapshot(1).HttpProxyEndpoint);
+
+        manager.OnSessionTerminated(1);
+        Assert.Equal(WorkerAssignmentResult.WorkerTerminated, manager.Assign(assignment));
+        Assert.Null(manager.GetWorkerCapabilitySnapshot(1).HttpProxyEndpoint);
+        Assert.Equal(new Uri("http://mapped.example:48801/"), assignment.ResolvedHttpProxyEndpoint);
+    }
+
+    [Fact]
+    public void AcceptedAssignmentWithoutHttpProxyEndpoint_LeavesEffectiveEndpointUnset()
+    {
+        WorkerProxyOptions options = new() { PodName = "pod" };
+        IOptions<WorkerProxyOptions> configuredOptions = Options.Create(options);
+        WorkerPodStateManager manager = new(configuredOptions, TimeProvider.System);
+        manager.OnWorkerAttached(1);
+        manager.OnWorkerStartStream(1, "worker");
+
+        Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(CreateAssignment()));
+
+        Assert.Null(manager.GetWorkerCapabilitySnapshot(1).HttpProxyEndpoint);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WaitForAssignment_CompletesAfterAcceptedAssignment(bool workerReady)
+    {
+        WorkerPodStateManager manager = new(CreateOptions(), TimeProvider.System);
+        if (workerReady)
+        {
+            manager.OnWorkerAttached(1);
+            manager.OnWorkerStartStream(1, "worker");
+        }
+
+        WorkerAssignment accepted = CreateAssignment("accepted");
+        Task<WorkerAssignment> wait = manager.WaitForAssignmentAsync();
+        Assert.False(wait.IsCompleted);
+
+        Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(accepted));
+        Assert.Same(accepted, await wait.WaitAsync(TestTimeout));
+        Assert.Same(accepted, await manager.WaitForAssignmentAsync().WaitAsync(TestTimeout));
+    }
+
+    [Fact]
+    public async Task WaitForAssignment_RejectedAssignmentDoesNotCompleteWaiter()
+    {
+        WorkerPodStateManager manager = new(CreateOptions(), TimeProvider.System);
+        Assert.True(manager.OnRuntimeAttached(1, new("namespace", "pod", new("accepted", 1, "stamp"))));
+        Task<WorkerAssignment> wait = manager.WaitForAssignmentAsync();
+
+        Assert.Equal(WorkerAssignmentResult.AssignmentConflict, manager.Assign(CreateAssignment("rejected")));
+        Assert.False(wait.IsCompleted);
+
+        WorkerAssignment accepted = CreateAssignment("accepted");
+        Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(accepted));
+        Assert.Same(accepted, await wait.WaitAsync(TestTimeout));
+    }
+
+    [Fact]
+    public async Task WaitForAssignment_CancellationDoesNotCancelOtherWaiters()
+    {
+        WorkerPodStateManager manager = new(CreateOptions(), TimeProvider.System);
+        using CancellationTokenSource cancellation = new();
+        Task<WorkerAssignment> canceledWait = manager.WaitForAssignmentAsync(cancellation.Token);
+        Task<WorkerAssignment> activeWait = manager.WaitForAssignmentAsync();
+
+        cancellation.Cancel();
+        OperationCanceledException exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => canceledWait.WaitAsync(TestTimeout));
+        Assert.Equal(cancellation.Token, exception.CancellationToken);
+        Assert.False(activeWait.IsCompleted);
+
+        WorkerAssignment accepted = CreateAssignment();
+        Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(accepted));
+        Assert.Same(accepted, await activeWait.WaitAsync(TestTimeout));
+        Assert.Same(accepted, await manager.WaitForAssignmentAsync().WaitAsync(TestTimeout));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TerminalFailure_IsStickyAndConflictingIdentityStillConflicts(bool assignmentFailed)
     {
         WorkerPodStateManager manager = CreateReadyManager();
         manager.Assign(CreateAssignment());
-        manager.OnSessionTerminated(1);
+        manager.OnSessionTerminated(1, assignmentFailed);
         WorkerPodState failed = manager.State;
 
+        Assert.Equal(assignmentFailed ? WorkerAssignmentState.Failed : WorkerAssignmentState.Terminated, failed.AssignmentState);
+        Assert.Equal(assignmentFailed, WorkerOriginState.FromState(failed).IsUnhealthy);
         Assert.Equal(WorkerAssignmentResult.WorkerTerminated, manager.Assign(CreateAssignment()));
         Assert.Equal(WorkerAssignmentResult.AssignmentConflict, manager.Assign(CreateAssignment("other")));
         Assert.False(manager.OnWorkerAttached(2));
@@ -134,7 +244,8 @@ public partial class WorkerPodStateManagerTests
         WorkerPodStateManager manager = CreateReadyManager();
         manager.OnSessionTerminated(1);
         Assert.Equal(WorkerAssignmentState.Unassigned, manager.State.AssignmentState);
-        Assert.Equal(WorkerAssignmentResult.WorkerNotReady, manager.Assign(CreateAssignment()));
+        Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(CreateAssignment()));
+        Assert.Equal(WorkerAssignmentState.Assigned, manager.State.AssignmentState);
 
         Assert.True(manager.OnWorkerAttached(2));
         Assert.False(manager.State.IsWorkerReady);
@@ -145,15 +256,15 @@ public partial class WorkerPodStateManagerTests
         Assert.False(manager.OnWorkerStartStream(1, "old-worker"));
         Assert.False(manager.OnSessionTerminated(1));
         Assert.Same(replacement, manager.State);
-        Assert.Equal(5, replacement.Revision);
-        Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(CreateAssignment()));
         Assert.Equal(6, manager.State.Revision);
+        Assert.Equal(WorkerAssignmentState.Ready, replacement.AssignmentState);
+        Assert.Equal(WorkerAssignmentResult.AlreadyAssigned, manager.Assign(CreateAssignment()));
     }
 
     [Fact]
     public void RuntimeOnlyTermination_PreventsLateWorkerAttachmentForThatSession()
     {
-        WorkerPodStateManager manager = new(CreateOptions(), TimeProvider.System);
+        WorkerPodStateManager manager = CreateManager(CreateOptions(), TimeProvider.System);
         WorkerPodState initial = manager.State;
 
         Assert.False(manager.OnSessionTerminated(1));
@@ -192,7 +303,7 @@ public partial class WorkerPodStateManagerTests
     [InlineData(null)]
     public void InvalidWorkerIdentity_DoesNotEnableReadiness(string? workerId)
     {
-        WorkerPodStateManager manager = new(CreateOptions(), TimeProvider.System);
+        WorkerPodStateManager manager = CreateManager(CreateOptions(), TimeProvider.System);
         manager.OnWorkerAttached(1);
         WorkerPodState attached = manager.State;
 
@@ -206,7 +317,7 @@ public partial class WorkerPodStateManagerTests
     [InlineData(-1)]
     public void InvalidSessionIdentity_IsRejected(long sessionId)
     {
-        WorkerPodStateManager manager = new(CreateOptions(), TimeProvider.System);
+        WorkerPodStateManager manager = CreateManager(CreateOptions(), TimeProvider.System);
         Assert.Throws<ArgumentOutOfRangeException>(() => manager.OnWorkerAttached(sessionId));
         Assert.Throws<ArgumentOutOfRangeException>(() => manager.OnWorkerStartStream(sessionId, "worker"));
         Assert.Throws<ArgumentOutOfRangeException>(() => manager.OnSessionTerminated(sessionId));
@@ -219,26 +330,33 @@ public partial class WorkerPodStateManagerTests
     [InlineData(null)]
     public void MissingPodIdentity_IsRejected(string? podName)
     {
-        Assert.ThrowsAny<ArgumentException>(() => new WorkerPodStateManager(CreateOptions(podName!), TimeProvider.System));
+        IOptions<WorkerProxyOptions> options = CreateOptions(podName!);
+        Assert.ThrowsAny<ArgumentException>(() =>
+            new WorkerPodStateManager(options, TimeProvider.System));
     }
 
     [Fact]
     public void NullTimeProvider_IsRejected()
     {
-        Assert.Throws<ArgumentNullException>(() => new WorkerPodStateManager(CreateOptions(), null!));
+        IOptions<WorkerProxyOptions> options = CreateOptions();
+        Assert.Throws<ArgumentNullException>(() =>
+            new WorkerPodStateManager(options, null!));
     }
 
     [Fact]
     public void NullOptions_IsRejected()
     {
-        Assert.Throws<ArgumentNullException>(() => new WorkerPodStateManager(null!, TimeProvider.System));
+        IOptions<WorkerProxyOptions> options = CreateOptions();
+        Assert.Throws<ArgumentNullException>(() =>
+            new WorkerPodStateManager(null!, TimeProvider.System));
     }
 
     [Fact]
     public void PodIdentity_IsCapturedDuringConstruction()
     {
         WorkerProxyOptions options = new() { PodName = "original-pod" };
-        WorkerPodStateManager manager = new(Options.Create(options), TimeProvider.System);
+        IOptions<WorkerProxyOptions> configuredOptions = Options.Create(options);
+        WorkerPodStateManager manager = CreateManager(configuredOptions, TimeProvider.System);
 
         options.PodName = "different-pod";
         manager.OnWorkerAttached(1);
@@ -341,33 +459,42 @@ public partial class WorkerPodStateManagerTests
             await Task.WhenAll(assignment, termination);
 
             WorkerAssignmentResult result = await assignment;
+            Assert.Equal(WorkerAssignmentResult.Created, result);
             Assert.False(manager.State.IsWorkerReady);
-            Assert.Equal(WorkerPodStatus.None, manager.State.PodStatus);
-            if (result == WorkerAssignmentResult.Created)
+            if (manager.State.AssignmentState == WorkerAssignmentState.Terminated)
             {
-                Assert.Equal(WorkerAssignmentState.Failed, manager.State.AssignmentState);
+                Assert.Equal(WorkerPodStatus.RemovalRequested, manager.State.PodStatus);
+                Assert.Equal(WorkerAssignmentState.Terminated, manager.State.AssignmentState);
                 Assert.Equal(WorkerAssignmentResult.WorkerTerminated, manager.Assign(CreateAssignment()));
-                Assert.Equal(4, manager.State.Revision);
             }
             else
             {
-                Assert.Equal(WorkerAssignmentResult.WorkerNotReady, result);
-                Assert.Equal(WorkerAssignmentState.Unassigned, manager.State.AssignmentState);
-                Assert.Equal(3, manager.State.Revision);
+                Assert.Equal(WorkerPodStatus.Starting, manager.State.PodStatus);
+                Assert.Equal(WorkerAssignmentState.Assigned, manager.State.AssignmentState);
+                Assert.Equal(WorkerAssignmentResult.AlreadyAssigned, manager.Assign(CreateAssignment()));
             }
+
+            Assert.Equal(4, manager.State.Revision);
         }
     }
 
+    private static WorkerPodStateManager CreateManager(IOptions<WorkerProxyOptions> options, TimeProvider timeProvider)
+        => new(options, timeProvider);
+
     private static WorkerPodStateManager CreateReadyManager()
     {
-        WorkerPodStateManager manager = new(CreateOptions(), TimeProvider.System);
+        WorkerPodStateManager manager = CreateManager(CreateOptions(), TimeProvider.System);
         manager.OnWorkerAttached(1);
         manager.OnWorkerStartStream(1, "worker");
         return manager;
     }
 
-    private static WorkerAssignment CreateAssignment(string appName = "app", WorkerStartupMode startupMode = WorkerStartupMode.Preconfigured)
-        => new(startupMode, appName, "http", false, new Dictionary<string, string> { ["SETTING"] = "value" }, "/home/site/wwwroot");
+    private static WorkerAssignment CreateAssignment(
+        string appName = "app",
+        WorkerStartupMode startupMode = WorkerStartupMode.Preconfigured,
+        string? httpProxyEndpoint = null)
+        => new(startupMode, appName, "http", false, new Dictionary<string, string> { ["SETTING"] = "value" }, "/home/site/wwwroot",
+            httpProxyEndpoint: httpProxyEndpoint);
 
     private static IOptions<WorkerProxyOptions> CreateOptions(string podName = "pod")
         => Options.Create(new WorkerProxyOptions { PodName = podName });
