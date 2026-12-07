@@ -11,6 +11,18 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost;
 internal static class ActivityExtensions
 {
     private static readonly ActivitySource _source = new(OpenTelemetryConstants.ActivitySourceNames.Host, OpenTelemetryConstants.HostActivitySourceVersion);
+    private static readonly ActivitySource _webJobsSource = new(OpenTelemetryConstants.ActivitySourceNames.WebJobs, OpenTelemetryConstants.WebJobsActivitySourceVersion);
+
+    /// <summary>
+    /// Starts a function invocation activity (kind: Server) from the same source used for regular function invocations,
+    /// so the configured sampler makes the sampling decision.
+    /// </summary>
+    /// <param name="functionName">The name of the function being invoked.</param>
+    /// <returns>The started Activity, or null if there are no listeners or the activity is not sampled.</returns>
+    internal static Activity? StartFunctionInvocationActivity(string functionName)
+    {
+        return _webJobsSource.StartActivity(functionName, ActivityKind.Server);
+    }
 
     /// <summary>
     /// Starts a specialization activity (kind: Internal).

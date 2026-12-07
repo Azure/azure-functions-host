@@ -148,6 +148,60 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
             Assert.True(baggageAdded);
         }
 
+        [Fact]
+        public async Task Invoke_WithSession_UsesSampledFunctionActivity()
+        {
+            var testFunctions = new Collection<FunctionDescriptor>();
+            string testFunctionName = "TestFunction";
+            string sessionId = Guid.NewGuid().ToString();
+            Activity invocationActivity = null;
+            bool functionInvoked = false;
+
+            using var listener = new ActivityListener
+            {
+                ShouldListenTo = source => string.Equals(source.Name, "Microsoft.Azure.WebJobs", StringComparison.Ordinal),
+                Sample = (ref ActivityCreationOptions<ActivityContext> options) => ActivitySamplingResult.AllDataAndRecorded
+            };
+            ActivitySource.AddActivityListener(listener);
+
+            var scriptHostMock = new Mock<IScriptJobHost>();
+            scriptHostMock.Setup(p => p.CallAsync(It.IsAny<string>(), It.IsAny<IDictionary<string, object>>(), CancellationToken.None))
+            .Callback<string, IDictionary<string, object>, CancellationToken>((name, args, token) =>
+            {
+                invocationActivity = Activity.Current;
+                functionInvoked = true;
+            })
+            .Returns(Task.CompletedTask);
+
+            scriptHostMock.Setup(p => p.Functions).Returns(testFunctions);
+            Collection<ParameterDescriptor> parameters = new Collection<ParameterDescriptor>
+            {
+                new ParameterDescriptor("testTrigger", typeof(string))
+                {
+                    IsTrigger = true
+                }
+            };
+            testFunctions.Add(new FunctionDescriptor(testFunctionName, null, null, parameters, null, null, null));
+
+            var optionsWrapper = new OptionsWrapper<ScriptApplicationHostOptions>(new ScriptApplicationHostOptions { ScriptPath = Path.GetTempPath() });
+            var testController = new FunctionsController(new Mock<IWebFunctionsManager>().Object, new Mock<IWebJobsRouter>().Object, new LoggerFactory(), optionsWrapper);
+            var httpContext = new DefaultHttpContext();
+            httpContext.Request.Headers.Append(ScriptConstants.LiveLogsSessionAIKey, sessionId);
+            testController.ControllerContext.HttpContext = httpContext;
+
+            IActionResult response = testController.Invoke(testFunctionName, new FunctionInvocation { Input = "input" }, scriptHostMock.Object);
+            Assert.IsType<AcceptedResult>(response);
+
+            await TestHelpers.Await(() => functionInvoked, timeout: 3000, pollingInterval: 100);
+
+            Assert.NotNull(invocationActivity);
+            Assert.Equal("Microsoft.Azure.WebJobs", invocationActivity.Source.Name);
+            Assert.Equal(testFunctionName, invocationActivity.OperationName);
+            Assert.Equal(ActivityKind.Server, invocationActivity.Kind);
+            Assert.True(invocationActivity.Recorded);
+            Assert.Equal(sessionId, invocationActivity.GetBaggageItem(ScriptConstants.LiveLogsSessionAIKey));
+        }
+
         private static FunctionsController SetUpFunctionsController(string testFunctionName, bool isFileSystemReadOnly, bool functionCreatedSuccess = true)
         {
             var scriptPath = Path.GetTempPath();
