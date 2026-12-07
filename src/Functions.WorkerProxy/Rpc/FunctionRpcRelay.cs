@@ -19,7 +19,8 @@ namespace Azure.Functions.WorkerProxy.Rpc;
 /// <remarks>
 /// A relay session admits one stream per <see cref="FunctionRpcRelaySide"/>. The first peer close,
 /// cancellation, stream failure, or application shutdown terminates the whole session. A replacement
-/// session is created only after both attachments from the previous session have released.
+/// session is created only after both attachments from the previous session have released and removal
+/// has not been requested.
 /// Locks are acquired in relay, session, then pod-state order; the state manager never calls back into the relay.
 /// </remarks>
 internal sealed partial class FunctionRpcRelay(
@@ -141,6 +142,12 @@ internal sealed partial class FunctionRpcRelay(
                         "The FunctionRpc relay is shutting down.");
                 }
 
+                if (_stateManager.State.RemovalRequested)
+                {
+                    throw new FunctionRpcRelayAttachmentException(side, FunctionRpcRelayAttachmentFailure.PodStateRejected,
+                        "The worker pod has requested removal and is not accepting FunctionRpc streams.");
+                }
+
                 if (_currentSession?.IsTerminalAndReleased == true)
                 {
                     ClearCurrentSessionLocked();
@@ -200,8 +207,9 @@ internal sealed partial class FunctionRpcRelay(
         {
             if (!_stopping)
             {
-                _stopping = true;
                 session = _currentSession;
+                session?.MarkShutdownRequested();
+                _stopping = true;
                 initiateStop = true;
             }
         }

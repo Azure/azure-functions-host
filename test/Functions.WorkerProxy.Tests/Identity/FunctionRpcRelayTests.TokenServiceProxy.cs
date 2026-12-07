@@ -22,7 +22,7 @@ namespace Azure.Functions.WorkerProxy.Tests;
 public partial class FunctionRpcRelayTests
 {
     [Fact]
-    public async Task Relay_ProxyBootstrapPrecedesCustomerAndForwardsWithAssignedIdentitySecret()
+    public async Task Relay_ProxyBootstrapPrecedesCustomerAndRuntimeLossRequestsRemoval()
     {
         const string localSecret = "synthetic-pod-identity-secret";
         await using WorkerProxyWebApplicationFactory factory = new(new Dictionary<string, string?>
@@ -85,5 +85,29 @@ public partial class FunctionRpcRelayTests
         Assert.Equal(StatusCode.Unavailable, await runtime.WaitForTerminationAsync(timeout.Token));
         using HttpResponseMessage abandoned = await abandonedRequest.WaitAsync(timeout.Token);
         Assert.Equal(HttpStatusCode.ServiceUnavailable, abandoned.StatusCode);
+        Assert.Equal(StatusCode.Unavailable, await worker.WaitForTerminationAsync(timeout.Token));
+        WorkerPodState removed = manager.State;
+        Assert.True(removed.RemovalRequested);
+        Assert.False(removed.IsWorkerReady);
+        Assert.Equal(assigned.StartupTime, removed.StartupTime);
+
+        await using RelayClient replacement = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
+        string replacementSession = Guid.NewGuid().ToString("N");
+        Grpc.Core.RpcException rejected = await replacement.WriteAndReadRejectionAsync(new()
+        {
+            HttpProxy = new() { SessionId = replacementSession, Hello = new() { Version = TokenServiceProxyProtocol.Version, Limits = limits.ToLimits() } }
+        }, timeout.Token);
+        Assert.Equal(StatusCode.Unavailable, rejected.StatusCode);
+        Assert.Contains("requested removal", rejected.Status.Detail, StringComparison.Ordinal);
+        using HttpClient http = factory.CreateHttpForwardingClient();
+        using HttpResponseMessage invocation = await http.GetAsync("/after-removal", timeout.Token);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, invocation.StatusCode);
+        using HttpResponseMessage freshRequest = await identity.GetAsync("/msi/token?resource=new", timeout.Token);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, freshRequest.StatusCode);
+        using HttpClient management = factory.CreateWorkerProxyClient();
+        WorkerOriginState checkpoint = await ReadManagementStateAsync(management, timeout.Token);
+        Assert.Equal(WorkerStatus.RemovalRequested, checkpoint.Status);
+        Assert.Equal(WorkerLinkState.Unlinked, checkpoint.Link.State);
+        Assert.Same(removed, manager.State);
     }
 }

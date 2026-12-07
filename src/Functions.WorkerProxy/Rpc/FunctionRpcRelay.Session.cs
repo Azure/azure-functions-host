@@ -51,6 +51,7 @@ internal sealed partial class FunctionRpcRelay
         private bool _runtimeAttached;
         private bool _workerAttached;
         private string? _initializationRequestId;
+        private int _shutdownRequested;
         private volatile string? _workerId;
 
         /// <summary>
@@ -243,10 +244,19 @@ internal sealed partial class FunctionRpcRelay
         }
 
         /// <summary>
+        /// Marks application shutdown before host cancellation can race with terminal classification.
+        /// </summary>
+        public void MarkShutdownRequested()
+        {
+            Interlocked.Exchange(ref _shutdownRequested, 1);
+        }
+
+        /// <summary>
         /// Records application shutdown as the terminal state for this session.
         /// </summary>
         public void RequestShutdown()
         {
+            MarkShutdownRequested();
             TryTerminate(new FunctionRpcRelayTerminalState(id, FunctionRpcRelayTerminationReason.Shutdown, Side: null, Exception: null));
         }
 
@@ -290,6 +300,16 @@ internal sealed partial class FunctionRpcRelay
                 StreamingMessage current = requestStream.Current;
                 if (current.HttpProxy is { } control)
                 {
+                    if (side is FunctionRpcRelaySide.Runtime)
+                    {
+                        lock (_stateLock)
+                        {
+                            if (_terminalState is not null || !_runtimeAttached)
+                            {
+                                return;
+                            }
+                        }
+                    }
                     if (side is not FunctionRpcRelaySide.Runtime || proxyConnection is null)
                     {
                         throw new InvalidDataException("HTTP proxy controls are only accepted from an enabled runtime transport.");
@@ -314,9 +334,14 @@ internal sealed partial class FunctionRpcRelay
         {
             if (side != FunctionRpcRelaySide.Worker)
             {
-                if (message.WorkerInitRequest is not null)
+                lock (_stateLock)
                 {
-                    lock (_stateLock)
+                    if (_terminalState is not null || !_runtimeAttached)
+                    {
+                        return null;
+                    }
+
+                    if (message.WorkerInitRequest is not null)
                     {
                         _initializationRequestId = message.RequestId ?? string.Empty;
                     }
@@ -496,6 +521,15 @@ internal sealed partial class FunctionRpcRelay
                     LogProtocolMessage(message, forwarded: true);
                 }
             }
+            catch (Exception exception) when (side is FunctionRpcRelaySide.Runtime)
+            {
+                // Preserve the originating failure before queue closure can fault the Worker processor.
+                FunctionRpcRelayTerminationReason reason = exception is OperationCanceledException || cancellationToken.IsCancellationRequested
+                    ? FunctionRpcRelayTerminationReason.Canceled
+                    : FunctionRpcRelayTerminationReason.Faulted;
+                TryTerminate(new FunctionRpcRelayTerminalState(id, reason, side, exception));
+                throw;
+            }
             finally
             {
                 if (side is FunctionRpcRelaySide.Runtime)
@@ -523,6 +557,7 @@ internal sealed partial class FunctionRpcRelay
                 if (_terminalState is null && _initializationRequestId is not null &&
                     string.Equals(_initializationRequestId, message.RequestId ?? string.Empty, StringComparison.Ordinal))
                 {
+                    _initializationRequestId = null;
                     stateManager.OnRuntimeInitialized(id);
                 }
             }
@@ -656,15 +691,28 @@ internal sealed partial class FunctionRpcRelay
                     return false;
                 }
 
-                _terminalState = terminalState;
+                bool runtimePeerTerminated = Interlocked.CompareExchange(ref _shutdownRequested, 0, 0) == 0 &&
+                    terminalState.Side == FunctionRpcRelaySide.Runtime &&
+                    terminalState.Reason is FunctionRpcRelayTerminationReason.PeerClosed
+                        or FunctionRpcRelayTerminationReason.Canceled
+                        or FunctionRpcRelayTerminationReason.Faulted;
                 // Withdraw readiness before completing stream tasks or starting potentially slow teardown/logging.
-                bool assignmentFailed = terminalState is
+                if (runtimePeerTerminated)
                 {
-                    Reason: FunctionRpcRelayTerminationReason.Faulted,
-                    Side: FunctionRpcRelaySide.Worker,
-                    Exception: InvalidDataException
-                };
-                stateManager.OnSessionTerminated(id, assignmentFailed);
+                    stateManager.RequestRemoval();
+                }
+                else
+                {
+                    bool assignmentFailed = terminalState is
+                    {
+                        Reason: FunctionRpcRelayTerminationReason.Faulted,
+                        Side: FunctionRpcRelaySide.Worker,
+                        Exception: InvalidDataException
+                    };
+                    stateManager.OnSessionTerminated(id, assignmentFailed);
+                }
+
+                _terminalState = terminalState;
                 _completion.SetResult(terminalState);
             }
 
