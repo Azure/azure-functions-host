@@ -2,10 +2,12 @@
 // Licensed under the MIT License. See License.txt in the project root for license information.
 
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Google.Protobuf.WellKnownTypes;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Azure.WebJobs.Script;
 using Microsoft.Azure.WebJobs.Script.AppCapabilities;
@@ -16,6 +18,7 @@ using Microsoft.Azure.WebJobs.Script.Eventing;
 using Microsoft.Azure.WebJobs.Script.Grpc;
 using Microsoft.Azure.WebJobs.Script.Grpc.Messages;
 using Microsoft.Azure.WebJobs.Script.Http;
+using Microsoft.Azure.WebJobs.Script.Workers;
 using Microsoft.Azure.WebJobs.Script.Workers.Rpc;
 using Microsoft.Azure.WebJobs.Script.Workers.SharedMemoryDataTransfer;
 using Microsoft.Extensions.Logging;
@@ -47,7 +50,7 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
     private long? _idleSince;
     private int _ongoingRequests;
     private bool _hasReceivedRequest;
-    private volatile bool _retiring;
+    private volatile bool _draining;
 
     public RpcClientWorkerChannel(
         string workerId,
@@ -147,8 +150,93 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
 
     internal bool IsTerminated => Completion.IsCompleted || FunctionLoadFailure.IsCompleted;
 
+    internal bool IsDraining
+    {
+        get
+        {
+            lock (_lifecycleLock)
+            {
+                return _draining;
+            }
+        }
+    }
+
     // Keep readiness snapshots nonblocking; dispatch and retirement recheck under the lifecycle lock.
-    internal bool IsReadyForInvocations => !_retiring && !IsTerminated && IsChannelReadyForInvocations();
+    internal bool IsReadyForInvocations => !_draining && !IsTerminated && IsChannelReadyForInvocations();
+
+    internal bool IsHttpCapacityAvailable
+    {
+        get
+        {
+            return IsReadyForInvocations;
+        }
+    }
+
+    internal bool TryStartFunctionMetadataRequest(out Task<List<RawFunctionMetadata>> metadataTask)
+    {
+        lock (_lifecycleLock)
+        {
+            if (_draining || IsTerminated)
+            {
+                metadataTask = null;
+                return false;
+            }
+
+            try
+            {
+                metadataTask = GetFunctionMetadata();
+            }
+            catch (Exception exception) when (!Utility.IsFatal(exception))
+            {
+                metadataTask = Task.FromException<List<RawFunctionMetadata>>(exception);
+            }
+
+            return true;
+        }
+    }
+
+    internal bool TryDispatchInvocation(ScriptInvocationContext context)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        lock (_lifecycleLock)
+        {
+            if (!IsReadyForInvocationsLocked())
+            {
+                return false;
+            }
+
+            if (!TryPostInvocation(context))
+            {
+                context.ResultSource.TrySetException(
+                    new InvalidOperationException($"Worker '{Id}' is no longer accepting invocations."));
+            }
+        }
+
+        return true;
+    }
+
+    internal bool IsScaleInCandidate(string functionGroup, bool isAlwaysReady)
+    {
+        lock (_lifecycleLock)
+        {
+            return IsScaleInEligibleLocked(functionGroup, isAlwaysReady);
+        }
+    }
+
+    internal bool TryBeginScaleIn(string functionGroup, bool isAlwaysReady, out Task drainTask)
+    {
+        lock (_lifecycleLock)
+        {
+            if (!IsScaleInEligibleLocked(functionGroup, isAlwaysReady))
+            {
+                drainTask = Task.CompletedTask;
+                return false;
+            }
+
+            drainTask = BeginScaleInLocked();
+            return true;
+        }
+    }
 
     internal void StartIdleTracking(TimeProvider timeProvider)
     {
@@ -160,20 +248,83 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
         }
     }
 
-    internal bool TryClaimIdleRetirement(TimeSpan threshold, out TimeSpan idleDuration)
+    internal bool TryClaimIdleRetirement(TimeSpan threshold, out TimeSpan idleDuration, out Task drainTask)
     {
         lock (_lifecycleLock)
         {
             idleDuration = _idleSince is long since ? _activityTimeProvider.GetElapsedTime(since) : TimeSpan.Zero;
             TimeSpan idleThreshold = _hasReceivedRequest ? threshold : InitialIdleThreshold;
-            if (!IsHttpFunctionGroup || IsAlwaysReady is true || !IsReadyForInvocations ||
+            if (!IsHttpFunctionGroup || IsAlwaysReady is true || !IsReadyForInvocationsLocked() ||
                 _ongoingRequests != 0 || idleDuration <= idleThreshold)
             {
+                drainTask = null;
                 return false;
             }
 
-            _retiring = true;
+            drainTask = BeginScaleInLocked();
             return true;
+        }
+    }
+
+    private Task BeginScaleInLocked()
+    {
+        _draining = true;
+        Task drainTask = DrainInvocationsAsync();
+        Task notificationTask = NotifyWorkerProxyDrainingAsync();
+        return Task.WhenAll(drainTask, notificationTask);
+    }
+
+    internal async Task TerminateWorkerAsync()
+    {
+        if (string.IsNullOrEmpty(GetCapabilityState(RpcWorkerConstants.HandlesWorkerTerminateMessage)))
+        {
+            return;
+        }
+
+        int gracePeriodSeconds = WorkerConstants.WorkerTerminateGracePeriodInSeconds;
+        try
+        {
+            await SendStreamingMessageAsync(new()
+            {
+                WorkerTerminate = new()
+                {
+                    GracePeriod = Duration.FromTimeSpan(TimeSpan.FromSeconds(gracePeriodSeconds))
+                }
+            }).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (!Utility.IsFatal(exception))
+        {
+            LogMessages.WorkerTerminateSendFailed(_logger, exception, Id);
+            return;
+        }
+
+        Task channelCompletion = Completion;
+        Task timeout = Task.Delay(TimeSpan.FromSeconds(gracePeriodSeconds));
+        if (await Task.WhenAny(channelCompletion, timeout).ConfigureAwait(false) != channelCompletion)
+        {
+            LogMessages.WorkerTerminateGracePeriodElapsed(_logger, Id, gracePeriodSeconds);
+            return;
+        }
+
+        try
+        {
+            await channelCompletion.ConfigureAwait(false);
+        }
+        catch (Exception exception) when (!Utility.IsFatal(exception))
+        {
+            LogMessages.WorkerTerminateConnectionClosed(_logger, exception, Id);
+        }
+    }
+
+    private async Task NotifyWorkerProxyDrainingAsync()
+    {
+        try
+        {
+            await SendStreamingMessageAsync(new() { WorkerDraining = new() }).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (!Utility.IsFatal(exception))
+        {
+            LogMessages.DrainingNotificationFailed(_logger, exception, Id);
         }
     }
 
@@ -181,7 +332,7 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
     {
         lock (_lifecycleLock)
         {
-            _retiring = true;
+            _draining = true;
         }
     }
 
@@ -285,8 +436,11 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
 
         if (disposing)
         {
+            ObjectDisposedException exception = new(GetType().FullName);
             // Metadata callers did not request cancellation; fail so host startup can retry.
-            FailPendingMetadataRequest(new ObjectDisposedException(GetType().FullName));
+            FailPendingMetadataRequest(exception);
+            StopAcceptingInvocations();
+            Shutdown(exception);
         }
 
         base.Dispose(disposing);
@@ -382,6 +536,14 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
         }
     }
 
+    private bool IsScaleInEligibleLocked(string functionGroup, bool isAlwaysReady)
+        => IsReadyForInvocationsLocked() &&
+            string.Equals(FunctionGroupName, functionGroup,
+                IsHttpFunctionGroup ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) &&
+            IsAlwaysReady == isAlwaysReady;
+
+    private bool IsReadyForInvocationsLocked() => !_draining && !IsTerminated && IsChannelReadyForInvocations();
+
     private static TimeSpan ValidateStartStreamTimeout(TimeSpan startStreamTimeout)
     {
         if (startStreamTimeout <= TimeSpan.Zero)
@@ -402,5 +564,20 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
         [LoggerMessage(907, LogLevel.Warning,
             "Worker {WorkerId} did not advertise valid IsAlwaysReady metadata; treating this worker as on-demand for idle retirement.")]
         public static partial void AlwaysReadyMetadataMissing(ILogger logger, string workerId);
+    }
+
+    private static partial class LogMessages
+    {
+        [LoggerMessage(1000, LogLevel.Warning, "Failed to notify WorkerProxy that worker {WorkerId} is draining.")]
+        public static partial void DrainingNotificationFailed(ILogger logger, Exception exception, string workerId);
+
+        [LoggerMessage(1001, LogLevel.Warning, "Failed to send WorkerTerminate to worker {WorkerId}; closing the Host channel.")]
+        public static partial void WorkerTerminateSendFailed(ILogger logger, Exception exception, string workerId);
+
+        [LoggerMessage(1002, LogLevel.Warning, "Worker {WorkerId} did not disconnect within {GracePeriodSeconds} seconds after WorkerTerminate; closing the Host channel.")]
+        public static partial void WorkerTerminateGracePeriodElapsed(ILogger logger, string workerId, int gracePeriodSeconds);
+
+        [LoggerMessage(1003, LogLevel.Debug, "Worker {WorkerId} disconnected while handling WorkerTerminate.")]
+        public static partial void WorkerTerminateConnectionClosed(ILogger logger, Exception exception, string workerId);
     }
 }
