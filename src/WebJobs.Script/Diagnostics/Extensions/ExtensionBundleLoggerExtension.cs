@@ -116,11 +116,11 @@ namespace Microsoft.Azure.WebJobs.Script.Diagnostics.Extensions
             new EventId(116, nameof(ExtensionBundleRepaired)),
             "Verified extension bundle at {bundlePath}. Restored {restoredFileCount} missing or incomplete file(s) in {elapsedMilliseconds} ms.");
 
-        private static readonly Action<ILogger, string, Exception> _extensionBundleRepairFailed =
-            LoggerMessage.Define<string>(
+        private static readonly Action<ILogger, string, long, string, string, Exception> _extensionBundleRepairFailed =
+            LoggerMessage.Define<string, long, string, string>(
             LogLevel.Warning,
             new EventId(117, nameof(ExtensionBundleRepairFailed)),
-            "Unable to verify extension bundle at {bundlePath}. The existing bundle will be used.");
+            "Unable to verify extension bundle at {bundlePath} after {totalMilliseconds} ms. Failed stage: {failedStage}. Stage timings: {stageTimings}. The existing bundle will be used.");
 
         private static readonly Action<ILogger, string, Exception> _extensionBundleInstalledByAnotherInstance =
             LoggerMessage.Define<string>(
@@ -134,6 +134,12 @@ namespace Microsoft.Azure.WebJobs.Script.Diagnostics.Extensions
             new EventId(119, nameof(ExtensionBundleFileOperationFailed)),
             "Extension bundle file operation failed for path {path}.");
 
+        private static readonly Action<ILogger, string, long, string, Exception> _extensionBundleVerificationCompleted =
+            LoggerMessage.Define<string, long, string>(
+            LogLevel.Information,
+            new EventId(120, nameof(ExtensionBundleVerificationCompleted)),
+            "Verified extension bundle at {bundlePath} in {totalMilliseconds} ms. Stage timings: {stageTimings}.");
+
         public static void ExtensionBundleInstallIncomplete(this ILogger logger, string bundlePath)
         {
             _extensionBundleInstallIncomplete(logger, bundlePath, null);
@@ -144,9 +150,14 @@ namespace Microsoft.Azure.WebJobs.Script.Diagnostics.Extensions
             _extensionBundleRepaired(logger, bundlePath, restoredFileCount, elapsedMilliseconds, null);
         }
 
-        public static void ExtensionBundleRepairFailed(this ILogger logger, string bundlePath, Exception ex = null)
+        public static void ExtensionBundleRepairFailed(this ILogger logger, string bundlePath, long totalMilliseconds, string failedStage, string stageTimings, Exception ex = null)
         {
-            _extensionBundleRepairFailed(logger, bundlePath, ex);
+            _extensionBundleRepairFailed(logger, bundlePath, totalMilliseconds, failedStage, stageTimings, ex);
+        }
+
+        public static void ExtensionBundleVerificationCompleted(this ILogger logger, string bundlePath, long totalMilliseconds, string stageTimings)
+        {
+            _extensionBundleVerificationCompleted(logger, bundlePath, totalMilliseconds, stageTimings, null);
         }
 
         public static void ExtensionBundleInstalledByAnotherInstance(this ILogger logger, string bundlePath)

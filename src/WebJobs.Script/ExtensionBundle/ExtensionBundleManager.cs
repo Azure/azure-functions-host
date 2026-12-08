@@ -46,6 +46,13 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
             _httpClientFactory = httpClientFactory ?? throw new ArgumentNullException(nameof(httpClientFactory));
         }
 
+        private enum InstallStage
+        {
+            Download,
+            StagingExtraction,
+            Repair,
+        }
+
         /// <summary>
         /// Gets or sets the total time allowed to verify an existing unmarked bundle, covering the download and the repair.
         /// When it expires, the existing bundle is used as-is so that startup is never blocked by a slow download or file system.
@@ -231,7 +238,7 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
                 return await VerifyExtensionBundleAsync(bundlePath, version, httpClient);
             }
 
-            await DownloadAndInstallExtensionBundleAsync(bundlePath, version, httpClient, CancellationToken.None);
+            await DownloadAndInstallExtensionBundleAsync(bundlePath, version, httpClient, new InstallStageTimings(TimeProvider), CancellationToken.None);
             return IsBundleInstallationComplete(bundlePath) ? bundlePath : null;
         }
 
@@ -244,27 +251,29 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
         {
             _logger.ExtensionBundleInstallIncomplete(bundlePath);
 
+            var timings = new InstallStageTimings(TimeProvider);
             using var verificationTimeout = new CancellationTokenSource(UnverifiedBundleVerificationTimeout, TimeProvider);
             try
             {
-                await DownloadAndInstallExtensionBundleAsync(bundlePath, version, httpClient, verificationTimeout.Token);
+                await DownloadAndInstallExtensionBundleAsync(bundlePath, version, httpClient, timings, verificationTimeout.Token);
                 if (IsBundleInstallationComplete(bundlePath))
                 {
+                    _logger.ExtensionBundleVerificationCompleted(bundlePath, timings.TotalMilliseconds, timings.ToString());
                     return bundlePath;
                 }
 
-                _logger.ExtensionBundleRepairFailed(bundlePath);
+                _logger.ExtensionBundleRepairFailed(bundlePath, timings.TotalMilliseconds, timings.FailedStage, timings.ToString());
             }
             catch (Exception ex)
             {
-                _logger.ExtensionBundleRepairFailed(bundlePath, ex);
+                _logger.ExtensionBundleRepairFailed(bundlePath, timings.TotalMilliseconds, timings.FailedStage, timings.ToString(), ex);
             }
 
             WriteVerificationAttemptedMarker(bundlePath);
             return bundlePath;
         }
 
-        private async Task DownloadAndInstallExtensionBundleAsync(string bundlePath, string version, HttpClient httpClient, CancellationToken cancellationToken)
+        private async Task DownloadAndInstallExtensionBundleAsync(string bundlePath, string version, HttpClient httpClient, InstallStageTimings timings, CancellationToken cancellationToken)
         {
             string zipDirectoryPath = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
             string zipFilePath = Path.Combine(zipDirectoryPath, $"{_options.Id}.{version}.zip");
@@ -276,9 +285,11 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
                 var zipUri = new Uri($"{_cdnUri}/{ScriptConstants.ExtensionBundleDirectory}/{_options.Id}/{version}/{_options.Id}.{version}_{bundleFlavor}.zip");
 
                 FileUtility.EnsureDirectoryExists(zipDirectoryPath);
+                timings.Start(InstallStage.Download);
                 if (await TryDownloadZipFileAsync(zipUri, zipFilePath, httpClient, cancellationToken))
                 {
-                    await InstallExtensionBundleAsync(zipFilePath, bundlePath, cancellationToken);
+                    timings.Complete();
+                    await InstallExtensionBundleAsync(zipFilePath, bundlePath, timings, cancellationToken);
                 }
             }
             finally
@@ -305,13 +316,13 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
         /// An existing bundle directory, or one whose rename keeps failing, is repaired in place from the zip instead.
         /// The install completion marker is always written last.
         /// </summary>
-        private async Task InstallExtensionBundleAsync(string zipFilePath, string bundlePath, CancellationToken cancellationToken)
+        private async Task InstallExtensionBundleAsync(string zipFilePath, string bundlePath, InstallStageTimings timings, CancellationToken cancellationToken)
         {
             FileUtility.EnsureDirectoryExists(_options.DownloadPath);
             CleanupStaleStagingDirectories();
             if (FileUtility.DirectoryExists(bundlePath))
             {
-                RepairExtensionBundle(zipFilePath, bundlePath, cancellationToken);
+                RepairExtensionBundle(zipFilePath, bundlePath, timings, cancellationToken);
                 return;
             }
 
@@ -319,13 +330,16 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
             string stagingPath = Path.Combine(_options.DownloadPath, ScriptConstants.ExtensionBundleStagingDirectoryPrefix + Guid.NewGuid().ToString("N"));
             try
             {
+                timings.Start(InstallStage.StagingExtraction);
                 _logger.ExtractingBundleZip(bundlePath);
                 ZipFile.ExtractToDirectory(zipFilePath, stagingPath);
                 _logger.ZipExtractionComplete();
 
                 WriteInstallCompleteMarker(stagingPath);
 
-                if (await TryPublishStagingDirectoryAsync(stagingPath, bundlePath, cancellationToken))
+                bool published = await TryPublishStagingDirectoryAsync(stagingPath, bundlePath, cancellationToken);
+                timings.Complete();
+                if (published)
                 {
                     return;
                 }
@@ -336,7 +350,7 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
                     return;
                 }
 
-                RepairExtensionBundle(zipFilePath, bundlePath, cancellationToken);
+                RepairExtensionBundle(zipFilePath, bundlePath, timings, cancellationToken);
             }
             finally
             {
@@ -380,9 +394,9 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
         /// Earlier hosts use a bundle as soon as bundle.json exists, so bundle.json is restored after every other file and
         /// the install completion marker is written last.
         /// </summary>
-        private void RepairExtensionBundle(string zipFilePath, string bundlePath, CancellationToken cancellationToken)
+        private void RepairExtensionBundle(string zipFilePath, string bundlePath, InstallStageTimings timings, CancellationToken cancellationToken)
         {
-            var stopwatch = ValueStopwatch.StartNew();
+            timings.Start(InstallStage.Repair);
             int restoredFileCount = 0;
             string bundleRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(bundlePath)) + Path.DirectorySeparatorChar;
             using ZipArchive archive = ZipFile.OpenRead(zipFilePath);
@@ -416,8 +430,9 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
             }
 
             WriteInstallCompleteMarker(bundlePath);
+            long repairMilliseconds = timings.Complete();
 
-            _logger.ExtensionBundleRepaired(bundlePath, restoredFileCount, (long)stopwatch.GetElapsedTime().TotalMilliseconds);
+            _logger.ExtensionBundleRepaired(bundlePath, restoredFileCount, repairMilliseconds);
         }
 
         private bool TryRestoreFile(ZipArchiveEntry entry, string bundleRoot)
@@ -812,6 +827,48 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
             }
 
             return null;
+        }
+
+        /// <summary>
+        /// Records how long each install stage ran, so a slow or failed bundle verification shows where startup time went.
+        /// Stages that never started are left out instead of being reported as 0 ms.
+        /// </summary>
+        private sealed class InstallStageTimings(TimeProvider timeProvider)
+        {
+            private readonly long _startTimestamp = timeProvider.GetTimestamp();
+            private readonly List<string> _completedStages = [];
+            private InstallStage? _currentStage;
+            private long _currentStageStartTimestamp;
+
+            public long TotalMilliseconds => ElapsedMilliseconds(_startTimestamp);
+
+            /// <summary>
+            /// Gets the stage that was running when the install stopped, or "None" if every started stage completed.
+            /// </summary>
+            public string FailedStage => _currentStage?.ToString() ?? "None";
+
+            public void Start(InstallStage stage)
+            {
+                _currentStage = stage;
+                _currentStageStartTimestamp = timeProvider.GetTimestamp();
+            }
+
+            public long Complete()
+            {
+                long elapsedMilliseconds = ElapsedMilliseconds(_currentStageStartTimestamp);
+                _completedStages.Add($"{_currentStage}={elapsedMilliseconds}ms");
+                _currentStage = null;
+                return elapsedMilliseconds;
+            }
+
+            public override string ToString()
+            {
+                return _currentStage is null
+                    ? string.Join(", ", _completedStages)
+                    : string.Join(", ", _completedStages.Append($"{_currentStage}={ElapsedMilliseconds(_currentStageStartTimestamp)}ms (incomplete)"));
+            }
+
+            private long ElapsedMilliseconds(long startTimestamp) => (long)timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds;
         }
     }
 }

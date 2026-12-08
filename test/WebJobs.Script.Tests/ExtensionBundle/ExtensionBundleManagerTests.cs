@@ -808,7 +808,45 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
             Assert.Equal("trunc", File.ReadAllText(Path.Combine(bundlePath, "bin", "Extension.dll")));
             Assert.True(File.Exists(Path.Combine(bundlePath, ScriptConstants.ExtensionBundleVerificationAttemptedMarkerFile)));
             Assert.False(File.Exists(Path.Combine(bundlePath, ScriptConstants.ExtensionBundleInstallCompleteMarkerFile)));
-            Assert.Contains(capturingLogger.Entries, e => e.Level == LogLevel.Warning && e.Exception is OperationCanceledException);
+            var failure = Assert.Single(capturingLogger.Entries, e => e.Level == LogLevel.Warning && e.Exception is OperationCanceledException);
+            Assert.Equal(80000L, failure.State["totalMilliseconds"]);
+            Assert.Equal("Repair", failure.State["failedStage"]);
+            Assert.Equal("Download=80000ms, Repair=0ms (incomplete)", failure.State["stageTimings"]);
+        }
+
+        [Fact]
+        public async Task GetExtensionBundle_UnmarkedBundleRepaired_LogsVerificationStageTimings()
+        {
+            var options = GetTestExtensionBundleOptions(BundleId, "[2.*, 3.0.0)");
+            string bundlePath = Path.Combine(_downloadPath, "2.0.0");
+            Directory.CreateDirectory(Path.Combine(bundlePath, "bin"));
+            File.WriteAllText(Path.Combine(bundlePath, "bundle.json"), BundleZipEntries["bundle.json"]);
+            File.WriteAllText(Path.Combine(bundlePath, "bin", "Extension.dll"), "trunc");
+
+            var timeProvider = new FakeTimeProvider();
+            var capturingLogger = new CapturingLogger
+            {
+                OnLog = eventId =>
+                {
+                    if (eventId.Name == "DownloadComplete")
+                    {
+                        timeProvider.Advance(TimeSpan.FromSeconds(2));
+                    }
+                }
+            };
+            var manager = new ExtensionBundleManager(options, GetTestAppServiceEnvironment(), new CapturingLoggerFactory(capturingLogger), new FunctionsHostingConfigOptions(), new Mock<IHttpClientFactory>().Object)
+            {
+                TimeProvider = timeProvider
+            };
+            var handler = new BundleZipHandler("2.0.0", BundleZipEntries);
+
+            var path = await manager.GetExtensionBundlePath(new HttpClient(handler));
+
+            Assert.Equal(bundlePath, path);
+            Assert.True(File.Exists(Path.Combine(bundlePath, ScriptConstants.ExtensionBundleInstallCompleteMarkerFile)));
+            var verified = Assert.Single(capturingLogger.Entries, e => e.Message.StartsWith("Verified extension bundle", StringComparison.Ordinal) && e.State.ContainsKey("stageTimings"));
+            Assert.Equal(2000L, verified.State["totalMilliseconds"]);
+            Assert.Equal("Download=2000ms, Repair=0ms", verified.State["stageTimings"]);
         }
 
         [Fact]
