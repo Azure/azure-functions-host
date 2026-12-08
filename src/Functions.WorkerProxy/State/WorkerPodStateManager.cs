@@ -379,7 +379,6 @@ internal sealed class WorkerPodStateManager
                 AssignmentState = WorkerAssignmentState.Unassigned,
                 StartupMode = null,
                 FunctionAppName = null,
-                FunctionGroupName = null,
                 MaxHttpConcurrency = null,
                 IsAlwaysReady = null,
                 RuntimeIdentity = null,
