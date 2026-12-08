@@ -47,10 +47,12 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
         }
 
         /// <summary>
-        /// Gets or sets the total time allowed to verify an existing unmarked bundle, including retries and the zip body transfer.
-        /// When it expires, the existing bundle is used as-is so that startup is never blocked by a slow or stalled download.
+        /// Gets or sets the total time allowed to verify an existing unmarked bundle, covering the download and the repair.
+        /// When it expires, the existing bundle is used as-is so that startup is never blocked by a slow download or file system.
         /// </summary>
         internal TimeSpan UnverifiedBundleVerificationTimeout { get; set; } = TimeSpan.FromMinutes(1);
+
+        internal TimeProvider TimeProvider { get; set; } = TimeProvider.System;
 
         /// <summary>
         /// Gets or sets how long a failed verification of an unmarked bundle suppresses further attempts.
@@ -242,7 +244,7 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
         {
             _logger.ExtensionBundleInstallIncomplete(bundlePath);
 
-            using var verificationTimeout = new CancellationTokenSource(UnverifiedBundleVerificationTimeout);
+            using var verificationTimeout = new CancellationTokenSource(UnverifiedBundleVerificationTimeout, TimeProvider);
             try
             {
                 await DownloadAndInstallExtensionBundleAsync(bundlePath, version, httpClient, verificationTimeout.Token);
@@ -298,17 +300,20 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
         }
 
         /// <summary>
-        /// Extracts the bundle into a staging directory next to the final bundle directory and then publishes it.
-        /// A new bundle is published with a single directory rename, so other instances sharing the file system never
-        /// observe a partially extracted bundle. If the rename keeps failing, the staged files are copied as in a repair.
-        /// An existing incomplete bundle is repaired in place by restoring missing or
-        /// incomplete files; existing files are never deleted because other instances may be loading assemblies from them.
+        /// Extracts a new bundle into a staging directory next to the final bundle directory and then publishes it with a
+        /// single directory rename, so other instances sharing the file system never observe a partially extracted bundle.
+        /// An existing bundle directory, or one whose rename keeps failing, is repaired in place from the zip instead.
         /// The install completion marker is always written last.
         /// </summary>
         private async Task InstallExtensionBundleAsync(string zipFilePath, string bundlePath, CancellationToken cancellationToken)
         {
             FileUtility.EnsureDirectoryExists(_options.DownloadPath);
             CleanupStaleStagingDirectories();
+            if (FileUtility.DirectoryExists(bundlePath))
+            {
+                RepairExtensionBundle(zipFilePath, bundlePath, cancellationToken);
+                return;
+            }
 
             // The staging directory name is not a valid version, so it is never selected as a bundle by this or earlier hosts.
             string stagingPath = Path.Combine(_options.DownloadPath, ScriptConstants.ExtensionBundleStagingDirectoryPrefix + Guid.NewGuid().ToString("N"));
@@ -320,7 +325,7 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
 
                 WriteInstallCompleteMarker(stagingPath);
 
-                if (!FileUtility.DirectoryExists(bundlePath) && await TryPublishStagingDirectoryAsync(stagingPath, bundlePath, cancellationToken))
+                if (await TryPublishStagingDirectoryAsync(stagingPath, bundlePath, cancellationToken))
                 {
                     return;
                 }
@@ -331,7 +336,7 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
                     return;
                 }
 
-                RepairExtensionBundle(stagingPath, bundlePath);
+                RepairExtensionBundle(zipFilePath, bundlePath, cancellationToken);
             }
             finally
             {
@@ -370,67 +375,82 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
         }
 
         /// <summary>
-        /// Restores missing or incomplete files from the staging directory. Earlier hosts use a bundle as soon as bundle.json
-        /// exists, so bundle.json is restored after every other file and the install completion marker is written last.
+        /// Restores missing or incomplete files directly from the zip, so an intact bundle is verified without extracting it.
+        /// Existing files are never deleted because other instances may be loading assemblies from them.
+        /// Earlier hosts use a bundle as soon as bundle.json exists, so bundle.json is restored after every other file and
+        /// the install completion marker is written last.
         /// </summary>
-        private void RepairExtensionBundle(string stagingPath, string bundlePath)
+        private void RepairExtensionBundle(string zipFilePath, string bundlePath, CancellationToken cancellationToken)
         {
             var stopwatch = ValueStopwatch.StartNew();
             int restoredFileCount = 0;
-            foreach (string sourceFile in FileUtility.Instance.Directory.EnumerateFiles(stagingPath, "*", SearchOption.AllDirectories))
+            string bundleRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(bundlePath)) + Path.DirectorySeparatorChar;
+            using ZipArchive archive = ZipFile.OpenRead(zipFilePath);
+            ZipArchiveEntry metadataEntry = null;
+            foreach (ZipArchiveEntry entry in archive.Entries)
             {
-                string relativePath = Path.GetRelativePath(stagingPath, sourceFile);
-                if (string.Equals(relativePath, ScriptConstants.ExtensionBundleInstallCompleteMarkerFile, StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(relativePath, ScriptConstants.ExtensionBundleMetadataFile, StringComparison.OrdinalIgnoreCase))
+                cancellationToken.ThrowIfCancellationRequested();
+
+                // Directory entries have no name.
+                if (string.IsNullOrEmpty(entry.Name))
                 {
                     continue;
                 }
 
-                if (TryRestoreFile(stagingPath, bundlePath, relativePath))
+                if (string.Equals(entry.FullName, ScriptConstants.ExtensionBundleMetadataFile, StringComparison.OrdinalIgnoreCase))
+                {
+                    metadataEntry = entry;
+                    continue;
+                }
+
+                if (TryRestoreFile(entry, bundleRoot))
                 {
                     restoredFileCount++;
                 }
             }
 
-            if (TryRestoreFile(stagingPath, bundlePath, ScriptConstants.ExtensionBundleMetadataFile))
+            cancellationToken.ThrowIfCancellationRequested();
+            if (metadataEntry is not null && TryRestoreFile(metadataEntry, bundleRoot))
             {
                 restoredFileCount++;
             }
 
-            FileUtility.Instance.File.Copy(
-                Path.Combine(stagingPath, ScriptConstants.ExtensionBundleInstallCompleteMarkerFile),
-                Path.Combine(bundlePath, ScriptConstants.ExtensionBundleInstallCompleteMarkerFile),
-                overwrite: true);
+            WriteInstallCompleteMarker(bundlePath);
 
             _logger.ExtensionBundleRepaired(bundlePath, restoredFileCount, (long)stopwatch.GetElapsedTime().TotalMilliseconds);
         }
 
-        private bool TryRestoreFile(string stagingPath, string bundlePath, string relativePath)
+        private bool TryRestoreFile(ZipArchiveEntry entry, string bundleRoot)
         {
+            string destinationPath = Path.GetFullPath(Path.Combine(bundleRoot, entry.FullName));
+            if (!destinationPath.StartsWith(bundleRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new IOException($"Zip entry '{entry.FullName}' is outside the bundle directory.");
+            }
+
             // An interrupted extraction leaves files missing or truncated, so a matching length means the file is intact.
-            var sourceFile = FileUtility.FileInfoFromFileName(Path.Combine(stagingPath, relativePath));
-            var destinationFile = FileUtility.FileInfoFromFileName(Path.Combine(bundlePath, relativePath));
-            if (destinationFile.Exists && destinationFile.Length == sourceFile.Length)
+            var destinationFile = FileUtility.FileInfoFromFileName(destinationPath);
+            if (destinationFile.Exists && destinationFile.Length == entry.Length)
             {
                 return false;
             }
 
             FileUtility.EnsureDirectoryExists(destinationFile.DirectoryName);
-            ReplaceFileAtomically(sourceFile.FullName, destinationFile.FullName);
+            ReplaceFileAtomically(entry, destinationFile.FullName);
             return true;
         }
 
         /// <summary>
-        /// Copies the file next to its destination and then renames it over the destination, so a concurrent repair or an
-        /// interrupted copy never leaves a partially written file at a path that readers trust once the bundle is marked complete.
+        /// Extracts the entry next to its destination and then renames it over the destination, so a concurrent repair or an
+        /// interrupted extraction never leaves a partially written file at a path that readers trust once the bundle is marked complete.
         /// </summary>
-        private void ReplaceFileAtomically(string sourceFile, string destinationFile)
+        private void ReplaceFileAtomically(ZipArchiveEntry entry, string destinationFile)
         {
             // The temporary name does not end with the original extension, so it is never picked up as an assembly or metadata file.
             string temporaryFile = Path.Combine(Path.GetDirectoryName(destinationFile), $".{Path.GetFileName(destinationFile)}.{Guid.NewGuid():N}.repair");
             try
             {
-                FileUtility.Instance.File.Copy(sourceFile, temporaryFile);
+                entry.ExtractToFile(temporaryFile);
 
                 // System.IO.Abstractions 2.x has no overwriting move.
                 File.Move(temporaryFile, destinationFile, overwrite: true);

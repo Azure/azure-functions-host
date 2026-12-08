@@ -17,6 +17,7 @@ using Microsoft.Azure.WebJobs.Script.Configuration;
 using Microsoft.Azure.WebJobs.Script.ExtensionBundle;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Time.Testing;
 using Moq;
 using NuGet.Versioning;
 using Polly;
@@ -774,6 +775,43 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
         }
 
         [Fact]
+        public async Task GetExtensionBundle_UnmarkedBundleRepairExceedsTimeoutAfterFastDownload_UsesExistingBundle()
+        {
+            var options = GetTestExtensionBundleOptions(BundleId, "[2.*, 3.0.0)");
+            string bundlePath = Path.Combine(_downloadPath, "2.0.0");
+            Directory.CreateDirectory(Path.Combine(bundlePath, "bin"));
+            File.WriteAllText(Path.Combine(bundlePath, "bundle.json"), BundleZipEntries["bundle.json"]);
+            File.WriteAllText(Path.Combine(bundlePath, "bin", "Extension.dll"), "trunc");
+
+            var timeProvider = new FakeTimeProvider();
+            var capturingLogger = new CapturingLogger
+            {
+                // The download finishes quickly, then the local phase runs past the verification time limit.
+                OnLog = eventId =>
+                {
+                    if (eventId.Name == "DownloadComplete")
+                    {
+                        timeProvider.Advance(TimeSpan.FromSeconds(80));
+                    }
+                }
+            };
+            var manager = new ExtensionBundleManager(options, GetTestAppServiceEnvironment(), new CapturingLoggerFactory(capturingLogger), new FunctionsHostingConfigOptions(), new Mock<IHttpClientFactory>().Object)
+            {
+                TimeProvider = timeProvider
+            };
+            var handler = new BundleZipHandler("2.0.0", BundleZipEntries);
+
+            var path = await manager.GetExtensionBundlePath(new HttpClient(handler));
+
+            Assert.Equal(bundlePath, path);
+            Assert.Equal(1, handler.ZipRequests);
+            Assert.Equal("trunc", File.ReadAllText(Path.Combine(bundlePath, "bin", "Extension.dll")));
+            Assert.True(File.Exists(Path.Combine(bundlePath, ScriptConstants.ExtensionBundleVerificationAttemptedMarkerFile)));
+            Assert.False(File.Exists(Path.Combine(bundlePath, ScriptConstants.ExtensionBundleInstallCompleteMarkerFile)));
+            Assert.Contains(capturingLogger.Entries, e => e.Level == LogLevel.Warning && e.Exception is OperationCanceledException);
+        }
+
+        [Fact]
         public async Task GetExtensionBundle_VerificationAttemptExpired_RetriesVerification()
         {
             var options = GetTestExtensionBundleOptions(BundleId, "[2.*, 3.0.0)");
@@ -1232,12 +1270,15 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
         {
             public List<(LogLevel Level, Dictionary<string, object> State, Exception Exception, string Message)> Entries { get; } = new();
 
+            public Action<EventId> OnLog { get; init; }
+
             public IDisposable BeginScope<TState>(TState state) => NullDisposable.Instance;
 
             public bool IsEnabled(LogLevel logLevel) => true;
 
             public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception exception, Func<TState, Exception, string> formatter)
             {
+                OnLog?.Invoke(eventId);
                 var dict = new Dictionary<string, object>(StringComparer.Ordinal);
                 if (state is IEnumerable<KeyValuePair<string, object>> kvps)
                 {
