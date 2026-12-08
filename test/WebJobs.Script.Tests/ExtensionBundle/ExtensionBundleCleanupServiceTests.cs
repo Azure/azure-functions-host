@@ -11,6 +11,7 @@ using System.Threading.Tasks;
 using Microsoft.Azure.WebJobs.Script.Config;
 using Microsoft.Azure.WebJobs.Script.Configuration;
 using Microsoft.Azure.WebJobs.Script.ExtensionBundle;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -76,11 +77,12 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
             string bundlesRoot = Path.Combine(_homeDirectory, "data", "Functions", ScriptConstants.ExtensionBundleDirectory);
             string staleVersionPath = CreateBundleDirectory(bundlesRoot, ScriptConstants.DefaultExtensionBundleId, "1.8.1", now.AddDays(-30), useMarker: true);
 
-            var environment = CreateAppServiceEnvironment(new Dictionary<string, string>
+            var environment = CreateAppServiceEnvironment();
+            var configuration = CreateConfiguration(new Dictionary<string, string>
             {
                 { EnvironmentSettingNames.ExtensionBundleCleanupDisabled, killSwitchValue }
             });
-            var service = CreateService(environment, utcNowProvider: () => now);
+            var service = CreateService(environment, utcNowProvider: () => now, configuration: configuration);
 
             await service.CleanupAsync(CancellationToken.None);
 
@@ -152,9 +154,11 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
 
             var service = new ExtensionBundleCleanupService(
                 CreateAppServiceEnvironment(),
+                CreateConfiguration(),
                 loggerFactory,
                 Options.Create(new ScriptJobHostOptions()),
                 ExtensionBundleCleanupService.DefaultRetentionPeriod,
+                ExtensionBundleCleanupService.DefaultCleanupInterval,
                 TimeSpan.Zero,
                 () => now);
 
@@ -162,6 +166,152 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
 
             dirBase.Verify(d => d.Delete(versionDir, true), Times.Exactly(3));
             Assert.Contains(loggerProvider.GetAllLogMessages(), m => m.Level == LogLevel.Warning && m.FormattedMessage.Contains(versionDir));
+        }
+
+        [Fact]
+        public async Task CleanupAsync_BundleBecomesActiveDuringRetry_DoesNotDeleteOnNextAttempt()
+        {
+            DateTime now = new DateTime(2026, 12, 7, 12, 0, 0, DateTimeKind.Utc);
+            string bundlesRoot = Path.Combine(_homeDirectory, "data", "Functions", ScriptConstants.ExtensionBundleDirectory);
+            string bundleIdDir = Path.Combine(bundlesRoot, ScriptConstants.DefaultExtensionBundleId);
+            string versionDir = Path.Combine(bundleIdDir, "1.8.1");
+            string markerPath = Path.Combine(versionDir, ScriptConstants.ExtensionBundleLastUsedFileName);
+
+            DateTime currentLastUsed = now.AddDays(-10);
+
+            var fileSystem = new Mock<IFileSystem>();
+            var dirBase = new Mock<DirectoryBase>();
+            var fileBase = new Mock<FileBase>();
+            fileSystem.SetupGet(f => f.Directory).Returns(dirBase.Object);
+            fileSystem.SetupGet(f => f.File).Returns(fileBase.Object);
+
+            dirBase.Setup(d => d.Exists(bundlesRoot)).Returns(true);
+            dirBase.Setup(d => d.Exists(versionDir)).Returns(true);
+            dirBase.Setup(d => d.EnumerateDirectories(bundlesRoot)).Returns(new[] { bundleIdDir });
+            dirBase.Setup(d => d.EnumerateDirectories(bundleIdDir)).Returns(new[] { versionDir });
+            dirBase.Setup(d => d.EnumerateFileSystemEntries(bundleIdDir)).Returns(new[] { versionDir });
+            fileBase.Setup(f => f.Exists(markerPath)).Returns(true);
+            fileBase.Setup(f => f.GetLastWriteTimeUtc(markerPath)).Returns(() => currentLastUsed);
+            dirBase.Setup(d => d.Delete(versionDir, true))
+                .Callback(() => currentLastUsed = now)
+                .Throws(new IOException("File in use"));
+
+            FileUtility.Instance = fileSystem.Object;
+
+            var service = new ExtensionBundleCleanupService(
+                CreateAppServiceEnvironment(),
+                CreateConfiguration(),
+                NullLoggerFactory.Instance,
+                Options.Create(new ScriptJobHostOptions()),
+                ExtensionBundleCleanupService.DefaultRetentionPeriod,
+                ExtensionBundleCleanupService.DefaultCleanupInterval,
+                TimeSpan.Zero,
+                () => now);
+
+            await service.CleanupAsync(CancellationToken.None);
+
+            dirBase.Verify(d => d.Delete(versionDir, true), Times.Once);
+        }
+
+        [Fact]
+        public async Task CleanupAsync_BundleLockedByAnotherInstance_SkipsDeletionUntilReleased()
+        {
+            DateTime now = new DateTime(2026, 12, 7, 12, 0, 0, DateTimeKind.Utc);
+            string bundlesRoot = Path.Combine(_homeDirectory, "data", "Functions", ScriptConstants.ExtensionBundleDirectory);
+            string staleVersionPath = CreateBundleDirectory(bundlesRoot, ScriptConstants.DefaultExtensionBundleId, "1.8.1", now.AddDays(-10), useMarker: true);
+
+            var service = CreateService(CreateAppServiceEnvironment(), utcNowProvider: () => now);
+
+            Assert.True(ExtensionBundleManager.TryAcquireBundleVersionLock(staleVersionPath, out Stream lockStream));
+            Assert.NotNull(lockStream);
+
+            try
+            {
+                await service.CleanupAsync(CancellationToken.None);
+                Assert.True(Directory.Exists(staleVersionPath));
+            }
+            finally
+            {
+                lockStream.Dispose();
+            }
+
+            await service.CleanupAsync(CancellationToken.None);
+            Assert.False(Directory.Exists(staleVersionPath));
+        }
+
+        [Fact]
+        public async Task ExecuteAsync_RunsRecurringCleanupAndStopsOnCancellation()
+        {
+            DateTime now = new DateTime(2026, 12, 7, 12, 0, 0, DateTimeKind.Utc);
+            string bundlesRoot = Path.Combine(_homeDirectory, "data", "Functions", ScriptConstants.ExtensionBundleDirectory);
+            string versionPath = CreateBundleDirectory(bundlesRoot, ScriptConstants.DefaultExtensionBundleId, "1.8.1", now.AddDays(-6), useMarker: true);
+
+            var service = new ExtensionBundleCleanupService(
+                CreateAppServiceEnvironment(),
+                CreateConfiguration(),
+                NullLoggerFactory.Instance,
+                Options.Create(new ScriptJobHostOptions()),
+                ExtensionBundleCleanupService.DefaultRetentionPeriod,
+                TimeSpan.FromMilliseconds(50),
+                TimeSpan.Zero,
+                () => now);
+
+            using var cts = new CancellationTokenSource();
+            await service.StartAsync(cts.Token);
+
+            // Initially 6 days old (< 7 day retention), so it should still exist after the first pass.
+            await Task.Delay(100);
+            Assert.True(Directory.Exists(versionPath));
+
+            // Advance clock so the bundle becomes 8 days old; the recurring pass should delete it.
+            now = now.AddDays(2);
+            await TestHelpers.Await(() => !Directory.Exists(versionPath), timeout: 3000);
+
+            Assert.False(Directory.Exists(versionPath));
+
+            cts.Cancel();
+            await service.StopAsync(CancellationToken.None);
+        }
+
+        [Fact]
+        public async Task ExtensionBundleManager_ActiveDownloadedBundle_PeriodicallyRenewsLastUsedMarker()
+        {
+            DateTime now = new DateTime(2026, 12, 7, 12, 0, 0, DateTimeKind.Utc);
+            string downloadRoot = Path.Combine(_homeDirectory, "data", "Functions", ScriptConstants.ExtensionBundleDirectory, ScriptConstants.DefaultExtensionBundleId);
+            string downloadedVersion = CreateBundleDirectory(
+                Path.Combine(_homeDirectory, "data", "Functions", ScriptConstants.ExtensionBundleDirectory),
+                ScriptConstants.DefaultExtensionBundleId,
+                "3.20.0",
+                now.AddDays(-10),
+                useMarker: false);
+
+            var options = new ExtensionBundleOptions
+            {
+                Id = ScriptConstants.DefaultExtensionBundleId,
+                Version = VersionRange.Parse("[3.*, 4.0.0)"),
+                DownloadPath = downloadRoot
+            };
+
+            using var manager = new ExtensionBundleManager(
+                options,
+                CreateAppServiceEnvironment(),
+                NullLoggerFactory.Instance,
+                new FunctionsHostingConfigOptions(),
+                Mock.Of<IHttpClientFactory>(),
+                TimeSpan.FromMilliseconds(50),
+                () => now);
+
+            Assert.True(manager.TryLocateExtensionBundle(out string bundlePath));
+            Assert.Equal(downloadedVersion, bundlePath);
+
+            string markerPath = Path.Combine(downloadedVersion, ScriptConstants.ExtensionBundleLastUsedFileName);
+            DateTime initialMarkerTime = File.GetLastWriteTimeUtc(markerPath);
+
+            // Advance simulated time past the 1-hour throttle so the renewal timer refreshes .lastused.
+            now = now.AddHours(2);
+            await TestHelpers.Await(() => File.GetLastWriteTimeUtc(markerPath) > initialMarkerTime, timeout: 3000);
+
+            Assert.True(File.GetLastWriteTimeUtc(markerPath) >= now.AddSeconds(-1));
         }
 
         [Fact]
@@ -247,13 +397,22 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
             return new TestEnvironment(settings);
         }
 
-        private static ExtensionBundleCleanupService CreateService(IEnvironment environment, Func<DateTime> utcNowProvider)
+        private static IConfiguration CreateConfiguration(IDictionary<string, string> settings = null)
+        {
+            return new ConfigurationBuilder()
+                .AddInMemoryCollection(settings ?? new Dictionary<string, string>())
+                .Build();
+        }
+
+        private static ExtensionBundleCleanupService CreateService(IEnvironment environment, Func<DateTime> utcNowProvider, IConfiguration configuration = null)
         {
             return new ExtensionBundleCleanupService(
                 environment,
+                configuration ?? CreateConfiguration(),
                 NullLoggerFactory.Instance,
                 Options.Create(new ScriptJobHostOptions()),
                 ExtensionBundleCleanupService.DefaultRetentionPeriod,
+                ExtensionBundleCleanupService.DefaultCleanupInterval,
                 TimeSpan.Zero,
                 utcNowProvider);
         }
