@@ -290,6 +290,7 @@ public partial class FunctionRpcRelayTests
         if (startStreamBeforeRuntime)
         {
             await workerInput.Writer.WriteAsync(start, timeout.Token);
+            await WaitForWorkerReadyAsync(manager, timeout.Token);
         }
 
         TaskCompletionSource<bool> lateRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
