@@ -110,11 +110,11 @@ namespace Microsoft.Azure.WebJobs.Script.Diagnostics.Extensions
             new EventId(115, nameof(ExtensionBundleInstallIncomplete)),
             "Extension bundle at {bundlePath} does not have an install completion marker. The bundle will be verified against a fresh download.");
 
-        private static readonly Action<ILogger, string, int, Exception> _extensionBundleRepaired =
-            LoggerMessage.Define<string, int>(
+        private static readonly Action<ILogger, string, int, long, Exception> _extensionBundleRepaired =
+            LoggerMessage.Define<string, int, long>(
             LogLevel.Information,
             new EventId(116, nameof(ExtensionBundleRepaired)),
-            "Verified extension bundle at {bundlePath}. Restored {restoredFileCount} missing or incomplete file(s).");
+            "Verified extension bundle at {bundlePath}. Restored {restoredFileCount} missing or incomplete file(s) in {elapsedMilliseconds} ms.");
 
         private static readonly Action<ILogger, string, Exception> _extensionBundleRepairFailed =
             LoggerMessage.Define<string>(
@@ -139,9 +139,9 @@ namespace Microsoft.Azure.WebJobs.Script.Diagnostics.Extensions
             _extensionBundleInstallIncomplete(logger, bundlePath, null);
         }
 
-        public static void ExtensionBundleRepaired(this ILogger logger, string bundlePath, int restoredFileCount)
+        public static void ExtensionBundleRepaired(this ILogger logger, string bundlePath, int restoredFileCount, long elapsedMilliseconds)
         {
-            _extensionBundleRepaired(logger, bundlePath, restoredFileCount, null);
+            _extensionBundleRepaired(logger, bundlePath, restoredFileCount, elapsedMilliseconds, null);
         }
 
         public static void ExtensionBundleRepairFailed(this ILogger logger, string bundlePath, Exception ex = null)

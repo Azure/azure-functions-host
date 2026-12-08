@@ -276,7 +276,7 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
                 FileUtility.EnsureDirectoryExists(zipDirectoryPath);
                 if (await TryDownloadZipFileAsync(zipUri, zipFilePath, httpClient, cancellationToken))
                 {
-                    await InstallExtensionBundleAsync(zipFilePath, bundlePath, version, cancellationToken);
+                    await InstallExtensionBundleAsync(zipFilePath, bundlePath, cancellationToken);
                 }
             }
             finally
@@ -305,7 +305,7 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
         /// incomplete files; existing files are never deleted because other instances may be loading assemblies from them.
         /// The install completion marker is always written last.
         /// </summary>
-        private async Task InstallExtensionBundleAsync(string zipFilePath, string bundlePath, string version, CancellationToken cancellationToken)
+        private async Task InstallExtensionBundleAsync(string zipFilePath, string bundlePath, CancellationToken cancellationToken)
         {
             FileUtility.EnsureDirectoryExists(_options.DownloadPath);
             CleanupStaleStagingDirectories();
@@ -318,7 +318,7 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
                 ZipFile.ExtractToDirectory(zipFilePath, stagingPath);
                 _logger.ZipExtractionComplete();
 
-                WriteInstallCompleteMarker(stagingPath, version);
+                WriteInstallCompleteMarker(stagingPath);
 
                 if (!FileUtility.DirectoryExists(bundlePath) && await TryPublishStagingDirectoryAsync(stagingPath, bundlePath, cancellationToken))
                 {
@@ -375,6 +375,7 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
         /// </summary>
         private void RepairExtensionBundle(string stagingPath, string bundlePath)
         {
+            var stopwatch = ValueStopwatch.StartNew();
             int restoredFileCount = 0;
             foreach (string sourceFile in FileUtility.Instance.Directory.EnumerateFiles(stagingPath, "*", SearchOption.AllDirectories))
             {
@@ -401,7 +402,7 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
                 Path.Combine(bundlePath, ScriptConstants.ExtensionBundleInstallCompleteMarkerFile),
                 overwrite: true);
 
-            _logger.ExtensionBundleRepaired(bundlePath, restoredFileCount);
+            _logger.ExtensionBundleRepaired(bundlePath, restoredFileCount, (long)stopwatch.GetElapsedTime().TotalMilliseconds);
         }
 
         private bool TryRestoreFile(string stagingPath, string bundlePath, string relativePath)
@@ -447,19 +448,18 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
             }
         }
 
-        private void WriteInstallCompleteMarker(string directoryPath, string version)
+        /// <summary>
+        /// Writes the install completion marker. Only its existence is checked; the content is for diagnostics, and the
+        /// bundle id and version are not included because they are already the marker's parent directory names.
+        /// </summary>
+        private static void WriteInstallCompleteMarker(string directoryPath)
         {
-            var marker = new
-            {
-                id = _options.Id,
-                version,
-                hostVersion = ScriptHost.Version,
-                installedAtUtc = DateTime.UtcNow
-            };
-
-            FileUtility.Instance.File.WriteAllText(
-                Path.Combine(directoryPath, ScriptConstants.ExtensionBundleInstallCompleteMarkerFile),
-                System.Text.Json.JsonSerializer.Serialize(marker));
+            using Stream stream = FileUtility.Instance.File.Create(Path.Combine(directoryPath, ScriptConstants.ExtensionBundleInstallCompleteMarkerFile));
+            using var writer = new System.Text.Json.Utf8JsonWriter(stream);
+            writer.WriteStartObject();
+            writer.WriteString("hostVersion", ScriptHost.Version);
+            writer.WriteString("installedAtUtc", DateTime.UtcNow);
+            writer.WriteEndObject();
         }
 
         private void CleanupStaleStagingDirectories()
