@@ -399,8 +399,11 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
             timings.Start(InstallStage.Repair);
             int restoredFileCount = 0;
             string bundleRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(bundlePath)) + Path.DirectorySeparatorChar;
+            string metadataPath = bundleRoot + ScriptConstants.ExtensionBundleMetadataFile;
+            string installCompleteMarkerPath = bundleRoot + ScriptConstants.ExtensionBundleInstallCompleteMarkerFile;
+            string verificationAttemptedMarkerPath = bundleRoot + ScriptConstants.ExtensionBundleVerificationAttemptedMarkerFile;
             using ZipArchive archive = ZipFile.OpenRead(zipFilePath);
-            ZipArchiveEntry metadataEntry = null;
+            (ZipArchiveEntry Entry, string DestinationPath)? metadata = null;
             foreach (ZipArchiveEntry entry in archive.Entries)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -411,20 +414,27 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
                     continue;
                 }
 
-                if (string.Equals(entry.FullName, ScriptConstants.ExtensionBundleMetadataFile, StringComparison.OrdinalIgnoreCase))
+                string destinationPath = GetBundleDestinationPath(bundleRoot, entry.FullName);
+                if (string.Equals(destinationPath, installCompleteMarkerPath, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(destinationPath, verificationAttemptedMarkerPath, StringComparison.OrdinalIgnoreCase))
                 {
-                    metadataEntry = entry;
                     continue;
                 }
 
-                if (TryRestoreFile(entry, bundleRoot))
+                if (string.Equals(destinationPath, metadataPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    metadata = (entry, destinationPath);
+                    continue;
+                }
+
+                if (TryRestoreFile(entry, destinationPath))
                 {
                     restoredFileCount++;
                 }
             }
 
             cancellationToken.ThrowIfCancellationRequested();
-            if (metadataEntry is not null && TryRestoreFile(metadataEntry, bundleRoot))
+            if (metadata is var (metadataEntry, metadataDestinationPath) && TryRestoreFile(metadataEntry, metadataDestinationPath))
             {
                 restoredFileCount++;
             }
@@ -435,14 +445,24 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
             _logger.ExtensionBundleRepaired(bundlePath, restoredFileCount, repairMilliseconds);
         }
 
-        private bool TryRestoreFile(ZipArchiveEntry entry, string bundleRoot)
+        /// <summary>
+        /// Resolves a zip entry to its destination under <paramref name="bundleRoot"/>. The comparison is ordinal because a
+        /// path that stays under the bundle keeps the exact root prefix on every OS, while a case-insensitive match could accept
+        /// a sibling directory on a case-sensitive file system.
+        /// </summary>
+        private static string GetBundleDestinationPath(string bundleRoot, string entryName)
         {
-            string destinationPath = Path.GetFullPath(Path.Combine(bundleRoot, entry.FullName));
-            if (!destinationPath.StartsWith(bundleRoot, StringComparison.OrdinalIgnoreCase))
+            string destinationPath = Path.GetFullPath(Path.Combine(bundleRoot, entryName));
+            if (!destinationPath.StartsWith(bundleRoot, StringComparison.Ordinal))
             {
-                throw new IOException($"Zip entry '{entry.FullName}' is outside the bundle directory.");
+                throw new IOException($"Zip entry '{entryName}' is outside the bundle directory.");
             }
 
+            return destinationPath;
+        }
+
+        private bool TryRestoreFile(ZipArchiveEntry entry, string destinationPath)
+        {
             // An interrupted extraction leaves files missing or truncated, so a matching length means the file is intact.
             var destinationFile = FileUtility.FileInfoFromFileName(destinationPath);
             if (destinationFile.Exists && destinationFile.Length == entry.Length)
@@ -486,15 +506,44 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
         /// <summary>
         /// Writes the install completion marker. Only its existence is checked; the content is for diagnostics, and the
         /// bundle id and version are not included because they are already the marker's parent directory names.
+        /// The marker is written to a per-instance temporary file and then moved into place, so it appears only once complete
+        /// and instances repairing the same directory concurrently do not fail on each other's open marker.
         /// </summary>
-        private static void WriteInstallCompleteMarker(string directoryPath)
+        private void WriteInstallCompleteMarker(string directoryPath)
         {
-            using Stream stream = FileUtility.Instance.File.Create(Path.Combine(directoryPath, ScriptConstants.ExtensionBundleInstallCompleteMarkerFile));
-            using var writer = new System.Text.Json.Utf8JsonWriter(stream);
-            writer.WriteStartObject();
-            writer.WriteString("hostVersion", ScriptHost.Version);
-            writer.WriteString("installedAtUtc", DateTime.UtcNow);
-            writer.WriteEndObject();
+            string markerPath = Path.Combine(directoryPath, ScriptConstants.ExtensionBundleInstallCompleteMarkerFile);
+            string temporaryPath = $"{markerPath}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                using (Stream stream = FileUtility.Instance.File.Create(temporaryPath))
+                using (var writer = new System.Text.Json.Utf8JsonWriter(stream))
+                {
+                    writer.WriteStartObject();
+                    writer.WriteString("hostVersion", ScriptHost.Version);
+                    writer.WriteString("installedAtUtc", DateTime.UtcNow);
+                    writer.WriteEndObject();
+                }
+
+                try
+                {
+                    FileUtility.Instance.File.Move(temporaryPath, markerPath);
+                }
+                catch (IOException) when (FileUtility.FileExists(markerPath))
+                {
+                    // Another instance published its marker first.
+                }
+            }
+            finally
+            {
+                try
+                {
+                    FileUtility.Instance.File.Delete(temporaryPath);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _logger.ExtensionBundleFileOperationFailed(temporaryPath, ex);
+                }
+            }
         }
 
         private void CleanupStaleStagingDirectories()

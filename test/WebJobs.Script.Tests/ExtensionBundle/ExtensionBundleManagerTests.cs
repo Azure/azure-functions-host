@@ -713,6 +713,49 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
         }
 
         [Fact]
+        public async Task GetExtensionBundle_RepairEntryResolvesOutsideBundleOnlyIgnoringCase_IsRejected()
+        {
+            var options = GetTestExtensionBundleOptions(BundleId, "[2.*, 3.0.0)");
+            string bundlePath = Path.Combine(_downloadPath, "2.0.1");
+            Directory.CreateDirectory(bundlePath);
+            var entries = new Dictionary<string, string>(BundleZipEntries)
+            {
+                [$"../../{BundleId.ToLowerInvariant()}/2.0.1/bin/Evil.dll"] = "evil"
+            };
+
+            var manager = GetExtensionBundleManager(options, GetTestAppServiceEnvironment());
+            var handler = new BundleZipHandler("2.0.1", entries);
+
+            var exception = await Assert.ThrowsAnyAsync<IOException>(() => manager.GetExtensionBundlePath(new HttpClient(handler)));
+
+            Assert.Contains("outside the bundle directory", exception.Message);
+            Assert.False(File.Exists(Path.Combine(bundlePath, ScriptConstants.ExtensionBundleInstallCompleteMarkerFile)));
+        }
+
+        [Fact]
+        public async Task GetExtensionBundle_RepairInterrupted_DoesNotRestoreNormalizedMetadataOrZipMarker()
+        {
+            var options = GetTestExtensionBundleOptions(BundleId, "[2.*, 3.0.0)");
+            string bundlePath = Path.Combine(_downloadPath, "2.0.1");
+            Directory.CreateDirectory(bundlePath);
+            File.WriteAllText(Path.Combine(bundlePath, "blocked"), "blocks restoring the blocked directory");
+            var entries = new Dictionary<string, string>
+            {
+                ["bin/../bundle.json"] = BundleZipEntries["bundle.json"],
+                [ScriptConstants.ExtensionBundleInstallCompleteMarkerFile] = "from zip",
+                ["blocked/File.dll"] = "content"
+            };
+
+            var manager = GetExtensionBundleManager(options, GetTestAppServiceEnvironment());
+            var handler = new BundleZipHandler("2.0.1", entries);
+
+            await Assert.ThrowsAnyAsync<IOException>(() => manager.GetExtensionBundlePath(new HttpClient(handler)));
+
+            Assert.False(File.Exists(Path.Combine(bundlePath, "bundle.json")));
+            Assert.False(File.Exists(Path.Combine(bundlePath, ScriptConstants.ExtensionBundleInstallCompleteMarkerFile)));
+        }
+
+        [Fact]
         public async Task GetExtensionBundle_RepairInterrupted_DoesNotRestoreMetadataFile()
         {
             var options = GetTestExtensionBundleOptions(BundleId, "[2.*, 3.0.0)");
