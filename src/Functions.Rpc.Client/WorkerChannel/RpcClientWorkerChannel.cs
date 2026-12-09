@@ -45,6 +45,7 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
     private readonly Lock _lifecycleLock = new();
     private readonly ILogger _logger;
     private readonly TaskCompletionSource _startCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private Task _drainTask;
     private LifecycleState _lifecycleState;
     private TimeProvider _activityTimeProvider = TimeProvider.System;
     private long? _idleSince;
@@ -233,7 +234,7 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
                 return false;
             }
 
-            drainTask = BeginScaleInLocked();
+            drainTask = BeginDrainLocked();
             return true;
         }
     }
@@ -261,17 +262,18 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
                 return false;
             }
 
-            drainTask = BeginScaleInLocked();
+            drainTask = BeginDrainLocked();
             return true;
         }
     }
 
-    private Task BeginScaleInLocked()
+    private Task BeginDrainLocked()
     {
         _draining = true;
         Task drainTask = DrainInvocationsAsync();
         Task notificationTask = NotifyWorkerProxyDrainingAsync();
-        return Task.WhenAll(drainTask, notificationTask);
+        _drainTask = Task.WhenAll(drainTask, notificationTask);
+        return _drainTask;
     }
 
     internal async Task TerminateWorkerAsync()
@@ -334,6 +336,39 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
         {
             _draining = true;
         }
+    }
+
+    internal bool TryBeginRuntimeDrain(out Task result)
+    {
+        lock (_lifecycleLock)
+        {
+            if (_drainTask is not null)
+            {
+                result = _drainTask;
+                return true;
+            }
+
+            if (IsTerminated)
+            {
+                result = null;
+                return false;
+            }
+
+            result = BeginDrainLocked();
+
+            return true;
+        }
+    }
+
+    internal void ExpireRuntimeDrain(Exception exception)
+    {
+        ArgumentNullException.ThrowIfNull(exception);
+        lock (_lifecycleLock)
+        {
+            _draining = true;
+        }
+
+        Shutdown(exception);
     }
 
     /// <summary>
