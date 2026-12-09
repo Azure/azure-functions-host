@@ -417,18 +417,20 @@ public partial class WorkerPodStateManagerTests
     {
         WorkerPodStateManager manager = CreateReadyManager();
         TaskCompletionSource start = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        Task<(string AppName, WorkerAssignmentResult Result)>[] attempts = Enumerable.Range(0, 32).Select(index => Task.Run(async () =>
+        Task<(WorkerAssignment Assignment, WorkerAssignmentResult Result)>[] attempts = Enumerable.Range(0, 32).Select(index => Task.Run(async () =>
         {
             await start.Task;
-            string appName = $"app-{index}";
-            return (appName, manager.Assign(CreateAssignment(appName)));
+            WorkerAssignment assignment = CreateAssignment($"app-{index}", configVersion: index, contentVersion: index + 100);
+            return (assignment, manager.Assign(assignment));
         })).ToArray();
 
         start.SetResult();
-        (string AppName, WorkerAssignmentResult Result)[] results = await Task.WhenAll(attempts).WaitAsync(TestTimeout);
-        (string AppName, WorkerAssignmentResult Result) winner = Assert.Single(results, result => result.Result == WorkerAssignmentResult.Created);
+        (WorkerAssignment Assignment, WorkerAssignmentResult Result)[] results = await Task.WhenAll(attempts).WaitAsync(TestTimeout);
+        (WorkerAssignment Assignment, WorkerAssignmentResult Result) winner = Assert.Single(results, result => result.Result == WorkerAssignmentResult.Created);
 
-        Assert.Equal(winner.AppName, manager.State.FunctionAppName);
+        Assert.Equal(winner.Assignment.FunctionAppName, manager.State.FunctionAppName);
+        Assert.Equal(winner.Assignment.ConfigLastModifiedTime, manager.State.ConfigLastModifiedTime);
+        Assert.Equal(winner.Assignment.ContentLastModifiedTime, manager.State.ContentLastModifiedTime);
         Assert.Equal(31, results.Count(result => result.Result == WorkerAssignmentResult.AssignmentConflict));
         Assert.Equal(3, manager.State.Revision);
     }
@@ -512,9 +514,9 @@ public partial class WorkerPodStateManagerTests
     private static WorkerAssignment CreateAssignment(
         string appName = "app",
         WorkerStartupMode startupMode = WorkerStartupMode.Preconfigured,
-        string? httpProxyEndpoint = null)
+        string? httpProxyEndpoint = null, long? configVersion = null, long? contentVersion = null)
         => new(startupMode, appName, "http", false, new Dictionary<string, string> { ["SETTING"] = "value" }, "/home/site/wwwroot",
-            httpProxyEndpoint: httpProxyEndpoint);
+            httpProxyEndpoint: httpProxyEndpoint, configLastModifiedTime: configVersion, contentLastModifiedTime: contentVersion);
 
     private static IOptions<WorkerProxyOptions> CreateOptions(string podName = "pod")
         => Options.Create(new WorkerProxyOptions { PodName = podName });

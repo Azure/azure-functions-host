@@ -692,8 +692,8 @@ public partial class FunctionRpcRelayTests
         Assert.Equal(placeholder.Self, assigned.Self);
         Assert.False(assigned.IsAlwaysReady);
         Assert.Equal("deployment:validation", assigned.FunctionGroup);
-        Assert.Equal(0, assigned.ConfigLastModifiedTime);
-        Assert.Equal(0, assigned.ContentLastModifiedTime);
+        Assert.Equal(111, assigned.ConfigLastModifiedTime);
+        Assert.Equal(222, assigned.ContentLastModifiedTime);
         Assert.Equal(placeholder.StartupTime, assigned.StartupTime);
         Assert.Equal(3, assigned.RevisionId);
         Assert.Equal(WorkerStatus.Starting, assigned.Status);
@@ -720,7 +720,11 @@ public partial class FunctionRpcRelayTests
         await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
         await worker.WriteAsync(CreateStartStream(), timeout.Token);
         await WaitForWorkerReadyAsync(manager, timeout.Token);
-        await AssignWorkerAsync(management, timeout.Token);
+        string assignment = ManagementAssignment.Replace("\"isAlwaysReady\":false",
+            "\"isAlwaysReady\":false,\"configLastModifiedTime\":1761868800,\"contentLastModifiedTime\":1761868801", StringComparison.Ordinal);
+        using HttpResponseMessage assignmentResponse = await PutManagementJsonAsync(
+            management, "/admin/worker/assignment", assignment, timeout.Token);
+        Assert.Equal(HttpStatusCode.Created, assignmentResponse.StatusCode);
         WorkerOriginState assigned = await ReadManagementStateAsync(management, timeout.Token);
 
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
@@ -748,6 +752,8 @@ public partial class FunctionRpcRelayTests
         Assert.Equal(assigned.Self, terminated.Self);
         Assert.Equal(assigned.IsAlwaysReady, terminated.IsAlwaysReady);
         Assert.Equal(assigned.FunctionGroup, terminated.FunctionGroup);
+        Assert.Equal(1761868800, terminated.ConfigLastModifiedTime);
+        Assert.Equal(1761868801, terminated.ContentLastModifiedTime);
         Assert.Equal(assigned.StartupTime, terminated.StartupTime);
         Assert.Equal(assigned.RevisionId + 1, terminated.RevisionId);
         Assert.Equal(

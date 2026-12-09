@@ -33,7 +33,9 @@ internal sealed class WorkerAssignment
         IReadOnlyDictionary<string, string> environment,
         string functionAppDirectory,
         int? maxHttpConcurrency = null,
-        string? httpProxyEndpoint = null)
+        string? httpProxyEndpoint = null,
+        long? configLastModifiedTime = null,
+        long? contentLastModifiedTime = null)
     {
         if (startupMode is not (WorkerStartupMode.Preconfigured or WorkerStartupMode.SpecializationRequired))
         {
@@ -80,6 +82,8 @@ internal sealed class WorkerAssignment
         FunctionAppDirectory = functionAppDirectory;
         HttpProxyEndpoint = httpProxyEndpoint;
         ResolvedHttpProxyEndpoint = resolvedHttpProxyEndpoint;
+        ConfigLastModifiedTime = configLastModifiedTime;
+        ContentLastModifiedTime = contentLastModifiedTime;
     }
 
     /// <summary>
@@ -113,6 +117,16 @@ internal sealed class WorkerAssignment
     public Uri? ResolvedHttpProxyEndpoint { get; }
 
     /// <summary>
+    /// Gets the requested configuration version, not a confirmed loaded version.
+    /// </summary>
+    public long? ConfigLastModifiedTime { get; }
+
+    /// <summary>
+    /// Gets the requested content version, not a confirmed loaded version.
+    /// </summary>
+    public long? ContentLastModifiedTime { get; }
+
+    /// <summary>
     /// Compares all assignment fields without depending on dictionary order or the caller's comparer.
     /// </summary>
     public bool IsEquivalentTo(WorkerAssignment other)
@@ -124,6 +138,8 @@ internal sealed class WorkerAssignment
             || !string.Equals(FunctionGroupName, other.FunctionGroupName, StringComparison.Ordinal)
             || MaxHttpConcurrency != other.MaxHttpConcurrency
             || !string.Equals(HttpProxyEndpoint, other.HttpProxyEndpoint, StringComparison.Ordinal)
+            || ConfigLastModifiedTime != other.ConfigLastModifiedTime
+            || ContentLastModifiedTime != other.ContentLastModifiedTime
             || IsAlwaysReady != other.IsAlwaysReady
             || !string.Equals(FunctionAppDirectory, other.FunctionAppDirectory, StringComparison.Ordinal)
             || Environment.Count != other.Environment.Count)
