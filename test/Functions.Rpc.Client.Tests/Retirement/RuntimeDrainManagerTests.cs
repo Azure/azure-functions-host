@@ -439,7 +439,8 @@ public sealed class RuntimeDrainManagerTests
             });
         await using RuntimeDrainManager manager = new(
             workers.Object, Mock.Of<IHostApplicationLifetime>(), time, logger.Object);
-        manager.BeginDrain(RuntimeDrainMode.Phased);
+        // The blocking logger must not occupy xUnit's synchronization context.
+        await Task.Run(() => manager.BeginDrain(RuntimeDrainMode.Phased));
 
         Task advance = Task.Run(() => time.Advance(TimeSpan.FromSeconds(10)));
         try
