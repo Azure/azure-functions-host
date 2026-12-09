@@ -98,7 +98,7 @@ public sealed partial class WorkerChannelRegistryTests
             TimeProvider.System,
             NullLogger<RuntimeDrainManager>.Instance);
 
-        manager.Accept(RuntimeDrainMode.Immediate);
+        manager.BeginDrain(RuntimeDrainMode.Immediate);
         pending.AllowStart();
 
         WorkerLinkException admissionClosed =
@@ -145,13 +145,13 @@ public sealed partial class WorkerChannelRegistryTests
             Mock.Of<IHostApplicationLifetime>(),
             TimeProvider.System,
             NullLogger<RuntimeDrainManager>.Instance);
-        RuntimeDrainReceipt phased = manager.Accept(RuntimeDrainMode.Phased);
+        RuntimeDrainReceipt phased = manager.BeginDrain(RuntimeDrainMode.Phased);
         await background.DisposeStarted.WaitAsync(TestTimeout);
         await WaitForRuntimeStateAsync(stateManager, state => state.WorkerCount == 2 && state.HttpCapacity == 17);
         Assert.All(httpWorkers, worker => Assert.True(worker.Channel.IsReadyForInvocations));
         Task changed = registry.GetChangeTask();
 
-        RuntimeDrainReceipt immediate = manager.Accept(RuntimeDrainMode.Immediate);
+        RuntimeDrainReceipt immediate = manager.BeginDrain(RuntimeDrainMode.Immediate);
 
         Assert.Equal(phased.AcceptedAtUtc, immediate.AcceptedAtUtc);
         await changed.WaitAsync(TestTimeout);
@@ -224,8 +224,6 @@ public sealed partial class WorkerChannelRegistryTests
         await WaitForRuntimeStateAsync(stateManager, state => state.HttpCapacity == 17);
         Assert.False(selected.Channel.IsReadyForInvocations);
         Assert.False(selected.DisposeStarted.IsCompleted);
-        Assert.True(selected.Channel.TryBeginRuntimeDrain(out Task drain));
-        Assert.False(drain.IsCompleted);
         Assert.True(onDemand.Channel.IsReadyForInvocations);
         await using RuntimeDrainManager manager = new(
             registry,
@@ -233,10 +231,9 @@ public sealed partial class WorkerChannelRegistryTests
             TimeProvider.System,
             NullLogger<RuntimeDrainManager>.Instance);
 
-        manager.Accept(RuntimeDrainMode.Immediate);
+        manager.BeginDrain(RuntimeDrainMode.Immediate);
 
-        Assert.True(selected.Channel.TryBeginRuntimeDrain(out Task replay));
-        Assert.Same(drain, replay);
+        Assert.False(selected.Channel.TryBeginRuntimeDrain(out _, out _));
         Assert.False(selected.DisposeStarted.IsCompleted);
         Assert.False(selected.Channel.TryDispatchInvocation(CreateScaleInInvocation(function)));
         await onDemand.DisposeStarted.WaitAsync(TestTimeout);
@@ -256,7 +253,6 @@ public sealed partial class WorkerChannelRegistryTests
             await CompleteHttpWorkAsync(selected, invocation);
         }
 
-        await drain.WaitAsync(TestTimeout);
         await selected.DisposeStarted.WaitAsync(TestTimeout);
         await WaitUntilAsync(() => selected.DisposeCount == 1 && onDemand.DisposeCount == 1);
         await unlinked.Task.WaitAsync(TestTimeout);
@@ -294,8 +290,8 @@ public sealed partial class WorkerChannelRegistryTests
             Mock.Of<IHostApplicationLifetime>(),
             TimeProvider.System,
             NullLogger<RuntimeDrainManager>.Instance);
-        manager.Accept(RuntimeDrainMode.Immediate);
-        manager.Accept(RuntimeDrainMode.Immediate);
+        manager.BeginDrain(RuntimeDrainMode.Immediate);
+        manager.BeginDrain(RuntimeDrainMode.Immediate);
 
         Assert.False(alwaysReady.Channel.IsReadyForInvocations);
         Assert.False(onDemand.Channel.IsReadyForInvocations);
@@ -352,11 +348,9 @@ public sealed partial class WorkerChannelRegistryTests
             Mock.Of<IHostApplicationLifetime>(),
             TimeProvider.System,
             NullLogger<RuntimeDrainManager>.Instance);
-        RuntimeDrainReceipt receipt = manager.Accept(RuntimeDrainMode.Immediate);
-        Assert.Equal(receipt, manager.Accept(RuntimeDrainMode.Immediate));
-        Assert.True(selected.Channel.TryBeginRuntimeDrain(out Task runtimeDrain));
-        Assert.True(selected.Channel.TryBeginRuntimeDrain(out Task replay));
-        Assert.Same(runtimeDrain, replay);
+        RuntimeDrainReceipt receipt = manager.BeginDrain(RuntimeDrainMode.Immediate);
+        Assert.Equal(receipt, manager.BeginDrain(RuntimeDrainMode.Immediate));
+        Assert.False(selected.Channel.TryBeginRuntimeDrain(out _, out _));
         if (cancelFirst)
         {
             cancellation.Cancel();
@@ -386,7 +380,6 @@ public sealed partial class WorkerChannelRegistryTests
         }
 
         Assert.False(sharedDrain.IsCompleted);
-        Assert.False(runtimeDrain.IsCompleted);
         Assert.False(remaining.ResultSource.Task.IsCompleted);
         Assert.False(selected.DisposeStarted.IsCompleted);
         Assert.False(selected.Channel.TryDispatchInvocation(CreateScaleInInvocation(function)));
@@ -400,7 +393,6 @@ public sealed partial class WorkerChannelRegistryTests
         await sharedDrain.WaitAsync(TestTimeout);
         Assert.True(sharedDrain.IsCompletedSuccessfully);
 
-        await runtimeDrain.WaitAsync(TestTimeout);
         await selected.DisposeStarted.WaitAsync(TestTimeout);
         await WaitUntilAsync(() => selected.DisposeCount == 1);
     }
@@ -448,10 +440,10 @@ public sealed partial class WorkerChannelRegistryTests
             Mock.Of<IHostApplicationLifetime>(),
             TimeProvider.System,
             NullLogger<RuntimeDrainManager>.Instance);
-        RuntimeDrainReceipt phased = manager.Accept(RuntimeDrainMode.Phased);
+        RuntimeDrainReceipt phased = manager.BeginDrain(RuntimeDrainMode.Phased);
         clock.Advance(TimeSpan.FromMinutes(30));
-        Assert.Equal(phased, manager.Accept(RuntimeDrainMode.Phased));
-        Assert.Equal(phased.AcceptedAtUtc, manager.Accept(RuntimeDrainMode.Immediate).AcceptedAtUtc);
+        Assert.Equal(phased, manager.BeginDrain(RuntimeDrainMode.Phased));
+        Assert.Equal(phased.AcceptedAtUtc, manager.BeginDrain(RuntimeDrainMode.Immediate).AcceptedAtUtc);
         clock.Advance(TimeSpan.FromMinutes(29));
         Assert.False(invocation.ResultSource.Task.IsCompleted);
         Assert.False(selected.DisposeStarted.IsCompleted);
@@ -480,12 +472,11 @@ public sealed partial class WorkerChannelRegistryTests
         bool completeBeforeDeadline,
         bool scaleInFirst)
     {
-        TimeSpan runtimeDrainGracePeriod = completeBeforeDeadline
-            ? TestTimeout
-            : TimeSpan.FromMilliseconds(100);
+        FakeTimeProvider clock = new();
         RegistryHarness harness = new(
             linkTimeout: TestTimeout,
-            runtimeDrainGracePeriod: runtimeDrainGracePeriod);
+            timeProvider: clock,
+            runtimeDrainGracePeriod: TimeSpan.FromMinutes(1));
         await using WorkerChannelRegistry registry = harness.Registry;
         FunctionMetadata function = CreateFunction("DurableFunction");
         function.Properties[RpcClientScriptHostLifecycleService.FunctionGroupKey] = FunctionGroups.Durable;
@@ -527,7 +518,7 @@ public sealed partial class WorkerChannelRegistryTests
             TimeProvider.System,
             NullLogger<RuntimeDrainManager>.Instance);
 
-        RuntimeDrainReceipt receipt = manager.Accept(
+        RuntimeDrainReceipt receipt = manager.BeginDrain(
             RuntimeDrainMode.Immediate);
 
         Assert.Equal(RuntimeDrainMode.Immediate, receipt.DrainMode);
@@ -561,6 +552,7 @@ public sealed partial class WorkerChannelRegistryTests
         }
         else
         {
+            clock.Advance(TimeSpan.FromMinutes(1));
             TimeoutException timeout = await Assert.ThrowsAsync<TimeoutException>(
                 () => invocation.ResultSource.Task.WaitAsync(TestTimeout));
             Assert.Contains(
@@ -600,8 +592,8 @@ public sealed partial class WorkerChannelRegistryTests
 
         await using RuntimeDrainManager manager = new(
             registry, Mock.Of<IHostApplicationLifetime>(), TimeProvider.System, NullLogger<RuntimeDrainManager>.Instance);
-        RuntimeDrainReceipt receipt = manager.Accept(RuntimeDrainMode.Immediate);
-        Assert.Equal(receipt, manager.Accept(RuntimeDrainMode.Immediate));
+        RuntimeDrainReceipt receipt = manager.BeginDrain(RuntimeDrainMode.Immediate);
+        Assert.Equal(receipt, manager.BeginDrain(RuntimeDrainMode.Immediate));
         Assert.Equal(0, await registry.ScaleInWorkersAsync(FunctionGroups.Durable, false, 0));
         await registry.ActivateAsync([function], new ManagedDependencyOptions(), functionTimeout: null);
         Assert.Equal(1, selected.SetupAttempts);
@@ -653,7 +645,7 @@ public sealed partial class WorkerChannelRegistryTests
 
         await using RuntimeDrainManager manager = new(
             registry, Mock.Of<IHostApplicationLifetime>(), time, NullLogger<RuntimeDrainManager>.Instance);
-        manager.Accept(RuntimeDrainMode.Immediate);
+        manager.BeginDrain(RuntimeDrainMode.Immediate);
         Assert.False(invocation.ResultSource.Task.IsCompleted);
         time.Advance(TimeSpan.FromMinutes(60));
 

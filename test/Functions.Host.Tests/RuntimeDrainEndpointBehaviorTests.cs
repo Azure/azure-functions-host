@@ -28,14 +28,14 @@ public sealed class RuntimeDrainEndpointBehaviorTests
             new(2026, 10, 31, 7, 0, 0, TimeSpan.Zero);
         Mock<IRuntimeDrainManager> manager = new(MockBehavior.Strict);
         manager.SetupSequence(
-                value => value.Accept(RuntimeDrainMode.Phased))
+                value => value.BeginDrain(RuntimeDrainMode.Phased))
             .Returns(new RuntimeDrainReceipt(
                 RuntimeDrainMode.Phased,
                 acceptedAtUtc))
             .Throws(new RuntimeDrainConflictException(
                 "The Runtime is already draining with the Immediate mode."));
         manager.Setup(
-                value => value.Accept(RuntimeDrainMode.Immediate))
+                value => value.BeginDrain(RuntimeDrainMode.Immediate))
             .Returns(new RuntimeDrainReceipt(
                 RuntimeDrainMode.Immediate,
                 acceptedAtUtc));
@@ -93,7 +93,7 @@ public sealed class RuntimeDrainEndpointBehaviorTests
     [InlineData("""{"drainMode":"Phased","DrainMode":"Immediate"}""", "InvalidBody", "request")]
     [InlineData("""{"drainMode":"Phased","drain\u004dode":"Immediate"}""", "InvalidBody", "request")]
     [InlineData("""{"drainMode":"Phased","drainMode":"Immediate"}""", "InvalidBody", "request")]
-    [InlineData("""{"drainMode":null}""", "InvalidBody", "request")]
+    [InlineData("""{"drainMode":null}""", "Required", "drainMode")]
     [InlineData("""{"drainMode":1}""", "InvalidBody", "request")]
     [InlineData("""{"drainMode":true}""", "InvalidBody", "request")]
     [InlineData("""{"drainMode":[]}""", "InvalidBody", "request")]
@@ -134,7 +134,7 @@ public sealed class RuntimeDrainEndpointBehaviorTests
     {
         using CancellationTokenSource timeout = new(TestTimeout);
         Mock<IRuntimeDrainManager> manager = new(MockBehavior.Strict);
-        manager.Setup(value => value.Accept(drainMode))
+        manager.Setup(value => value.BeginDrain(drainMode))
             .Throws(new InvalidOperationException("The Runtime drain previously failed."));
         await using WorkerLinkTestHost host = await WorkerLinkTestHost.StartAsync(
             timeout.Token, Mock.Of<IWorkerChannelRegistry>(), useKestrel: true, drainManager: manager.Object);
@@ -147,7 +147,7 @@ public sealed class RuntimeDrainEndpointBehaviorTests
             Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
         }
 
-        manager.Verify(value => value.Accept(drainMode), Times.Exactly(2));
+        manager.Verify(value => value.BeginDrain(drainMode), Times.Exactly(2));
     }
 
     private static async Task AssertValidationErrorAsync(

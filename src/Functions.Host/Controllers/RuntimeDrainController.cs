@@ -54,7 +54,7 @@ public sealed class RuntimeDrainController : Controller
         cancellationToken.ThrowIfCancellationRequested();
         try
         {
-            RuntimeDrainReceipt receipt = _manager.Accept(drainMode);
+            RuntimeDrainReceipt receipt = _manager.BeginDrain(drainMode);
             return StatusCode(
                 StatusCodes.Status202Accepted,
                 new RuntimeDrainResponse(
@@ -83,22 +83,25 @@ public sealed class RuntimeDrainController : Controller
             return [new(RequestValidationErrorCodes.InvalidBody, "request")];
         }
 
-        if (request.ValidationError is { } validationError)
-        {
-            return [validationError];
-        }
-
-        if (request.DrainMode is not { } requestedMode)
+        if (string.IsNullOrWhiteSpace(request.DrainMode))
         {
             return [new(RequestValidationErrorCodes.Required, "drainMode")];
         }
 
-        if (!Enum.IsDefined(requestedMode))
+        // Accept only the exact mode names; Enum.TryParse would also accept case variants, numbers, and flag lists.
+        RuntimeDrainMode? requestedMode = request.DrainMode switch
+        {
+            nameof(RuntimeDrainMode.Phased) => RuntimeDrainMode.Phased,
+            nameof(RuntimeDrainMode.Immediate) => RuntimeDrainMode.Immediate,
+            _ => null,
+        };
+
+        if (requestedMode is null)
         {
             return [new(RequestValidationErrorCodes.InvalidValue, "drainMode")];
         }
 
-        drainMode = requestedMode;
+        drainMode = requestedMode.Value;
 
         return [];
     }

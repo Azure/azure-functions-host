@@ -58,7 +58,7 @@ public sealed class RpcClientServiceCollectionExtensionsTests
         Mock<IRuntimeDrainWorkerManager> workers = new(MockBehavior.Strict);
         workers.Setup(value => value.CloseAdmission()).Returns(new RuntimeDrainStart(
             ["non-http-1", "non-http-2"], ["http-1"]));
-        workers.Setup(value => value.SelectWorkers(It.IsAny<IReadOnlyList<string>>()));
+        workers.Setup(value => value.BeginDrainingWorkers(It.IsAny<IReadOnlyList<string>>()));
         using IHost host = new HostBuilder()
             .ConfigureServices(services =>
             {
@@ -70,13 +70,13 @@ public sealed class RpcClientServiceCollectionExtensionsTests
         await host.StartAsync();
         RuntimeDrainManager manager = Assert.IsType<RuntimeDrainManager>(
             host.Services.GetRequiredService<IRuntimeDrainManager>());
-        manager.Accept(RuntimeDrainMode.Phased);
+        manager.BeginDrain(RuntimeDrainMode.Phased);
 
         await host.StopAsync();
         await manager.ScheduleCompletion.WaitAsync(TimeSpan.FromSeconds(5));
         time.Advance(TimeSpan.FromMinutes(1));
 
-        workers.Verify(value => value.SelectWorkers(It.IsAny<IReadOnlyList<string>>()), Times.Once);
+        workers.Verify(value => value.BeginDrainingWorkers(It.IsAny<IReadOnlyList<string>>()), Times.Once);
     }
 
     [Fact]

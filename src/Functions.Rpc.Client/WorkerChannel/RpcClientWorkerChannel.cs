@@ -51,6 +51,7 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
     private long? _idleSince;
     private int _ongoingRequests;
     private bool _hasReceivedRequest;
+    private bool _runtimeDrainSelected;
     private volatile bool _draining;
 
     public RpcClientWorkerChannel(
@@ -338,24 +339,31 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
         }
     }
 
-    internal bool TryBeginRuntimeDrain(out Task result)
+    /// <summary>
+    /// Selects this channel for Runtime drain once, joining an existing scale-in or idle-retirement drain when one is active.
+    /// </summary>
+    /// <param name="drainTask">The channel's shared drain task.</param>
+    /// <param name="drainStarted"><see langword="true"/> when this call began the drain and the caller owns its unlink.</param>
+    /// <returns><see langword="false"/> when the channel was already selected, or is terminated without an active drain.</returns>
+    internal bool TryBeginRuntimeDrain(out Task drainTask, out bool drainStarted)
     {
         lock (_lifecycleLock)
         {
-            if (_drainTask is not null)
+            drainStarted = false;
+            if (_runtimeDrainSelected || (_drainTask is null && IsTerminated))
             {
-                result = _drainTask;
-                return true;
-            }
-
-            if (IsTerminated)
-            {
-                result = null;
+                drainTask = null;
                 return false;
             }
 
-            result = BeginDrainLocked();
+            _runtimeDrainSelected = true;
+            if (_drainTask is null)
+            {
+                BeginDrainLocked();
+                drainStarted = true;
+            }
 
+            drainTask = _drainTask;
             return true;
         }
     }

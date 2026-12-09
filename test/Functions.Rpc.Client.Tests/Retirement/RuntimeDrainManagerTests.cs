@@ -21,7 +21,7 @@ public sealed class RuntimeDrainManagerTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task PhasedDrain_UsesFixedScheduleOrEscalatesRemainingWorkers(
+    public async Task PhasedDrain_UsesFixedScheduleOrEscalatesAllWorkers(
         bool escalate)
     {
         RecordingWorkerManager workerManager = new(
@@ -36,10 +36,10 @@ public sealed class RuntimeDrainManagerTests
             timeProvider,
             NullLogger<RuntimeDrainManager>.Instance);
 
-        RuntimeDrainReceipt phased = manager.Accept(RuntimeDrainMode.Phased);
-        RuntimeDrainReceipt replay = manager.Accept(RuntimeDrainMode.Phased);
+        RuntimeDrainReceipt phased = manager.BeginDrain(RuntimeDrainMode.Phased);
+        RuntimeDrainReceipt replay = manager.BeginDrain(RuntimeDrainMode.Phased);
         RuntimeDrainReceipt active = escalate
-            ? manager.Accept(RuntimeDrainMode.Immediate)
+            ? manager.BeginDrain(RuntimeDrainMode.Immediate)
             : phased;
         await workerManager.SelectionCompleted.WaitAsync(TimeSpan.FromSeconds(5));
 
@@ -51,11 +51,11 @@ public sealed class RuntimeDrainManagerTests
             Assert.Equal(
             [
                 ["non-http-1", "non-http-2"],
-                ["non-http-3", "non-http-4", "non-http-5", "non-http-6", "http-1"],
+                ["non-http-1", "non-http-2", "non-http-3", "non-http-4", "non-http-5", "non-http-6", "http-1"],
             ],
             workerManager.Selections);
             Assert.Throws<RuntimeDrainConflictException>(
-                () => manager.Accept(RuntimeDrainMode.Phased));
+                () => manager.BeginDrain(RuntimeDrainMode.Phased));
         }
         else
         {
@@ -85,18 +85,18 @@ public sealed class RuntimeDrainManagerTests
         Mock<IRuntimeDrainWorkerManager> workers = new(MockBehavior.Strict);
         workers.Setup(value => value.CloseAdmission()).Returns(new RuntimeDrainStart(
             ["non-http-1", "non-http-2"], ["http-1"]));
-        workers.Setup(value => value.SelectWorkers(It.IsAny<IReadOnlyList<string>>()));
+        workers.Setup(value => value.BeginDrainingWorkers(It.IsAny<IReadOnlyList<string>>()));
         Mock<ILogger<RuntimeDrainManager>> logger = new();
         logger.Setup(value => value.IsEnabled(It.IsAny<LogLevel>())).Returns(true);
         await using RuntimeDrainManager manager = new(workers.Object, lifetime.Object, time, logger.Object);
-        manager.Accept(RuntimeDrainMode.Phased);
+        manager.BeginDrain(RuntimeDrainMode.Phased);
 
         time.Advance(TimeSpan.FromSeconds(9));
         if (dispose)
         {
             await manager.DisposeAsync();
             await manager.DisposeAsync();
-            Assert.Throws<ObjectDisposedException>(() => manager.Accept(RuntimeDrainMode.Immediate));
+            Assert.Throws<ObjectDisposedException>(() => manager.BeginDrain(RuntimeDrainMode.Immediate));
         }
         else
         {
@@ -107,7 +107,7 @@ public sealed class RuntimeDrainManagerTests
         time.Advance(TimeSpan.FromHours(1));
 
         workers.Verify(value => value.CloseAdmission(), Times.Once);
-        workers.Verify(value => value.SelectWorkers(It.IsAny<IReadOnlyList<string>>()), Times.Once);
+        workers.Verify(value => value.BeginDrainingWorkers(It.IsAny<IReadOnlyList<string>>()), Times.Once);
         logger.Verify(value => value.Log(
             LogLevel.Error, It.IsAny<EventId>(), It.IsAny<It.IsAnyType>(),
             It.IsAny<Exception>(), It.IsAny<Func<It.IsAnyType, Exception, string>>()), Times.Never);
@@ -131,7 +131,7 @@ public sealed class RuntimeDrainManagerTests
             ? new ObjectDisposedException(nameof(WorkerChannelRegistry))
             : new InvalidOperationException("Selection failed.");
         int selectionCount = 0;
-        workers.Setup(value => value.SelectWorkers(It.IsAny<IReadOnlyList<string>>()))
+        workers.Setup(value => value.BeginDrainingWorkers(It.IsAny<IReadOnlyList<string>>()))
             .Callback(() =>
             {
                 if (Interlocked.Increment(ref selectionCount) == 2)
@@ -147,13 +147,13 @@ public sealed class RuntimeDrainManagerTests
         Mock<ILogger<RuntimeDrainManager>> logger = new();
         logger.Setup(value => value.IsEnabled(It.IsAny<LogLevel>())).Returns(true);
         await using RuntimeDrainManager manager = new(workers.Object, lifetime.Object, time, logger.Object);
-        manager.Accept(RuntimeDrainMode.Phased);
+        manager.BeginDrain(RuntimeDrainMode.Phased);
 
         time.Advance(TimeSpan.FromSeconds(10));
         await manager.ScheduleCompletion.WaitAsync(TimeSpan.FromSeconds(5));
         time.Advance(TimeSpan.FromHours(1));
 
-        workers.Verify(value => value.SelectWorkers(It.IsAny<IReadOnlyList<string>>()), Times.Exactly(2));
+        workers.Verify(value => value.BeginDrainingWorkers(It.IsAny<IReadOnlyList<string>>()), Times.Exactly(2));
         logger.Verify(value => value.Log(
             LogLevel.Error, It.Is<EventId>(eventId => eventId.Id == 2), It.IsAny<It.IsAnyType>(),
             failure, It.IsAny<Func<It.IsAnyType, Exception, string>>()),
@@ -177,7 +177,7 @@ public sealed class RuntimeDrainManagerTests
         Mock<IRuntimeDrainWorkerManager> workers = new(MockBehavior.Strict);
         workers.Setup(value => value.CloseAdmission()).Returns(new RuntimeDrainStart(
             ["non-http-1", "non-http-2", "non-http-3", "non-http-4", "non-http-5"], ["http-1"]));
-        workers.Setup(value => value.SelectWorkers(It.IsAny<IReadOnlyList<string>>()))
+        workers.Setup(value => value.BeginDrainingWorkers(It.IsAny<IReadOnlyList<string>>()))
             .Callback<IReadOnlyList<string>>(workerIds =>
             {
                 if (++selectionCount == failOnSelection)
@@ -193,14 +193,14 @@ public sealed class RuntimeDrainManagerTests
 
         if (failOnSelection == 1)
         {
-            Assert.Same(failure, Assert.Throws<InvalidOperationException>(() => manager.Accept(initialMode)));
+            Assert.Same(failure, Assert.Throws<InvalidOperationException>(() => manager.BeginDrain(initialMode)));
         }
         else
         {
-            manager.Accept(initialMode);
+            manager.BeginDrain(initialMode);
             if (escalate)
             {
-                Assert.Same(failure, Assert.Throws<InvalidOperationException>(() => manager.Accept(RuntimeDrainMode.Immediate)));
+                Assert.Same(failure, Assert.Throws<InvalidOperationException>(() => manager.BeginDrain(RuntimeDrainMode.Immediate)));
             }
             else
             {
@@ -212,14 +212,14 @@ public sealed class RuntimeDrainManagerTests
         await Task.WhenAll(Enumerable.Range(0, 16).Select(index => Task.Run(() =>
         {
             RuntimeDrainMode mode = index % 2 == 0 ? RuntimeDrainMode.Phased : RuntimeDrainMode.Immediate;
-            Assert.Same(failure, Assert.Throws<InvalidOperationException>(() => manager.Accept(mode)));
+            Assert.Same(failure, Assert.Throws<InvalidOperationException>(() => manager.BeginDrain(mode)));
         }))).WaitAsync(TimeSpan.FromSeconds(5));
         time.Advance(TimeSpan.FromHours(2));
 
-        Assert.Same(failure, Assert.Throws<InvalidOperationException>(() => manager.Accept(initialMode)));
+        Assert.Same(failure, Assert.Throws<InvalidOperationException>(() => manager.BeginDrain(initialMode)));
         Assert.InRange(selected.Count, 1, 5);
         workers.Verify(value => value.CloseAdmission(), Times.Once);
-        workers.Verify(value => value.SelectWorkers(It.IsAny<IReadOnlyList<string>>()), Times.Exactly(failOnSelection));
+        workers.Verify(value => value.BeginDrainingWorkers(It.IsAny<IReadOnlyList<string>>()), Times.Exactly(failOnSelection));
     }
 
     [Theory]
@@ -248,27 +248,27 @@ public sealed class RuntimeDrainManagerTests
         Mock<IRuntimeDrainWorkerManager> workers = new(MockBehavior.Strict);
         workers.Setup(value => value.CloseAdmission()).Returns(new RuntimeDrainStart(
             ["non-http-1", "non-http-2", "non-http-3"], ["http-1"]));
-        workers.Setup(value => value.SelectWorkers(It.IsAny<IReadOnlyList<string>>()));
+        workers.Setup(value => value.BeginDrainingWorkers(It.IsAny<IReadOnlyList<string>>()));
         await using RuntimeDrainManager manager = new(
             workers.Object, Mock.Of<IHostApplicationLifetime>(), timeProvider.Object, NullLogger<RuntimeDrainManager>.Instance);
 
         if (failOnTimer == 1)
         {
-            Assert.Same(failure, Assert.Throws<InvalidOperationException>(() => manager.Accept(RuntimeDrainMode.Phased)));
+            Assert.Same(failure, Assert.Throws<InvalidOperationException>(() => manager.BeginDrain(RuntimeDrainMode.Phased)));
         }
         else
         {
-            manager.Accept(RuntimeDrainMode.Phased);
+            manager.BeginDrain(RuntimeDrainMode.Phased);
             time.Advance(TimeSpan.FromSeconds(10));
         }
 
         await manager.ScheduleCompletion.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.Same(failure, Assert.Throws<InvalidOperationException>(() => manager.Accept(RuntimeDrainMode.Phased)));
-        Assert.Same(failure, Assert.Throws<InvalidOperationException>(() => manager.Accept(RuntimeDrainMode.Immediate)));
+        Assert.Same(failure, Assert.Throws<InvalidOperationException>(() => manager.BeginDrain(RuntimeDrainMode.Phased)));
+        Assert.Same(failure, Assert.Throws<InvalidOperationException>(() => manager.BeginDrain(RuntimeDrainMode.Immediate)));
         time.Advance(TimeSpan.FromHours(2));
 
         workers.Verify(value => value.CloseAdmission(), Times.Once);
-        workers.Verify(value => value.SelectWorkers(It.IsAny<IReadOnlyList<string>>()), Times.Exactly(failOnTimer));
+        workers.Verify(value => value.BeginDrainingWorkers(It.IsAny<IReadOnlyList<string>>()), Times.Exactly(failOnTimer));
         Assert.Equal(failOnTimer, timerCount);
     }
 
@@ -280,7 +280,7 @@ public sealed class RuntimeDrainManagerTests
         Mock<IRuntimeDrainWorkerManager> workers = new(MockBehavior.Strict);
         workers.Setup(value => value.CloseAdmission()).Returns(new RuntimeDrainStart(
             ["non-http-1", "non-http-2"], ["http-1"]));
-        workers.SetupSequence(value => value.SelectWorkers(It.IsAny<IReadOnlyList<string>>()))
+        workers.SetupSequence(value => value.BeginDrainingWorkers(It.IsAny<IReadOnlyList<string>>()))
             .Pass()
             .Throws(failure);
         Mock<ILogger<RuntimeDrainManager>> logger = new();
@@ -297,15 +297,15 @@ public sealed class RuntimeDrainManagerTests
             });
         await using RuntimeDrainManager manager = new(
             workers.Object, Mock.Of<IHostApplicationLifetime>(), time, logger.Object);
-        manager.Accept(RuntimeDrainMode.Phased);
+        manager.BeginDrain(RuntimeDrainMode.Phased);
 
         Task advance = Task.Run(() => time.Advance(TimeSpan.FromSeconds(10)));
         try
         {
             await logging.Task.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.False(manager.ScheduleCompletion.IsCompleted);
-            Assert.Same(failure, Assert.Throws<InvalidOperationException>(() => manager.Accept(RuntimeDrainMode.Phased)));
-            Assert.Same(failure, Assert.Throws<InvalidOperationException>(() => manager.Accept(RuntimeDrainMode.Immediate)));
+            Assert.Same(failure, Assert.Throws<InvalidOperationException>(() => manager.BeginDrain(RuntimeDrainMode.Phased)));
+            Assert.Same(failure, Assert.Throws<InvalidOperationException>(() => manager.BeginDrain(RuntimeDrainMode.Immediate)));
         }
         finally
         {
@@ -314,7 +314,7 @@ public sealed class RuntimeDrainManagerTests
 
         await advance.WaitAsync(TimeSpan.FromSeconds(5));
         await manager.ScheduleCompletion.WaitAsync(TimeSpan.FromSeconds(5));
-        workers.Verify(value => value.SelectWorkers(It.IsAny<IReadOnlyList<string>>()), Times.Exactly(2));
+        workers.Verify(value => value.BeginDrainingWorkers(It.IsAny<IReadOnlyList<string>>()), Times.Exactly(2));
     }
 
     [Fact]
@@ -335,10 +335,10 @@ public sealed class RuntimeDrainManagerTests
         Mock<IRuntimeDrainWorkerManager> workers = new(MockBehavior.Strict);
         workers.Setup(value => value.CloseAdmission()).Returns(new RuntimeDrainStart(
             ["non-http-1", "non-http-2"], ["http-1"]));
-        workers.Setup(value => value.SelectWorkers(It.IsAny<IReadOnlyList<string>>()));
+        workers.Setup(value => value.BeginDrainingWorkers(It.IsAny<IReadOnlyList<string>>()));
         await using RuntimeDrainManager manager = new(
             workers.Object, Mock.Of<IHostApplicationLifetime>(), time.Object, NullLogger<RuntimeDrainManager>.Instance);
-        manager.Accept(RuntimeDrainMode.Phased);
+        manager.BeginDrain(RuntimeDrainMode.Phased);
 
         Task disposal = manager.DisposeAsync().AsTask();
         try
@@ -346,8 +346,7 @@ public sealed class RuntimeDrainManagerTests
             await callbackEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
             await Task.Run(() =>
             {
-                _ = manager.ScheduleCompletion;
-                Assert.Throws<ObjectDisposedException>(() => manager.Accept(RuntimeDrainMode.Immediate));
+                Assert.Throws<ObjectDisposedException>(() => manager.BeginDrain(RuntimeDrainMode.Immediate));
             }).WaitAsync(TimeSpan.FromSeconds(5));
             Assert.False(disposal.IsCompleted);
         }
@@ -357,7 +356,7 @@ public sealed class RuntimeDrainManagerTests
         }
 
         await disposal.WaitAsync(TimeSpan.FromSeconds(5));
-        workers.Verify(value => value.SelectWorkers(It.IsAny<IReadOnlyList<string>>()), Times.Once);
+        workers.Verify(value => value.BeginDrainingWorkers(It.IsAny<IReadOnlyList<string>>()), Times.Once);
     }
 
     private sealed class RecordingWorkerManager : IRuntimeDrainWorkerManager
@@ -394,7 +393,7 @@ public sealed class RuntimeDrainManagerTests
 
         public RuntimeDrainStart CloseAdmission() => _start;
 
-        public void SelectWorkers(IReadOnlyList<string> workerIds)
+        public void BeginDrainingWorkers(IReadOnlyList<string> workerIds)
         {
             lock (_selectionLock)
             {

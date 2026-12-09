@@ -47,78 +47,62 @@ internal sealed partial class RuntimeDrainManager : IRuntimeDrainManager, IAsync
         _shutdownSource = CancellationTokenSource.CreateLinkedTokenSource(applicationLifetime.ApplicationStopping);
     }
 
-    internal Task ScheduleCompletion
-    {
-        get
-        {
-            lock (_operationLock)
-            {
-                return _scheduleTask;
-            }
-        }
-    }
+    // Assigned once under the operation lock when a phased schedule starts.
+    internal Task ScheduleCompletion => _scheduleTask;
 
-    public RuntimeDrainReceipt Accept(RuntimeDrainMode drainMode)
+    public RuntimeDrainReceipt BeginDrain(RuntimeDrainMode drainMode)
     {
         if (!Enum.IsDefined(drainMode))
         {
-            throw new ArgumentOutOfRangeException(
-                nameof(drainMode),
-                drainMode,
-                "The Runtime drain mode is unsupported.");
+            throw new ArgumentOutOfRangeException(nameof(drainMode), drainMode, "The Runtime drain mode is unsupported.");
         }
 
-        lock (_operationLock)
+        // Phase 1: create the operation once. CloseAdmission is idempotent and runs outside the operation lock.
+        DrainOperation operation = GetOrCreateOperation(drainMode, out bool created);
+        if (created)
         {
-            ObjectDisposedException.ThrowIf(_disposeTask is not null, this);
-            if (_operation is null)
+            // Select the first group before returning: Immediate selects the whole snapshot; Phased starts with its time-zero batch.
+            BeginDrainingWorkers(operation, drainMode is RuntimeDrainMode.Immediate ? operation.AllWorkerIds : operation.PhasedSteps[0].WorkerIds);
+            if (drainMode is RuntimeDrainMode.Phased)
             {
-                RuntimeDrainStart start = _workerManager.CloseAdmission();
-                DrainOperation operation = new(
-                    drainMode,
-                    _timeProvider.GetUtcNow(),
-                    _timeProvider.GetTimestamp(),
-                    start,
-                    _shutdownSource.Token);
-                _operation = operation;
-
-                if (drainMode is RuntimeDrainMode.Immediate)
+                lock (_operationLock)
                 {
-                    SelectAllRemainingLocked(operation);
-                }
-                else
-                {
-                    SelectNonHttpBatchLocked(operation, batchIndex: 0);
-                    if (!operation.SelectionFinalized)
+                    if (_disposeTask is null && operation.PhasedSteps.Count > 1)
                     {
                         _scheduleTask = RunPhasedScheduleAsync(operation);
                     }
-                }
 
-                operation.Failure?.Throw();
-                Log.Accepted(_logger, drainMode, operation.AcceptedAtUtc);
+                    operation.Failure?.Throw();
+                }
+            }
+
+            Log.Accepted(_logger, drainMode, operation.AcceptedAtUtc);
+            return operation.CreateReceipt();
+        }
+
+        // Phase 2: replay, reject, or escalate an existing operation.
+        lock (_operationLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposeTask is not null, this);
+            operation.Failure?.Throw();
+            if (operation.ActiveMode == drainMode)
+            {
                 return operation.CreateReceipt();
             }
 
-            _operation.Failure?.Throw();
-            if (_operation.ActiveMode == drainMode)
+            if (operation.ActiveMode is RuntimeDrainMode.Immediate)
             {
-                return _operation.CreateReceipt();
+                throw new RuntimeDrainConflictException("The Runtime is already draining with the Immediate mode.");
             }
 
-            if (_operation.ActiveMode is RuntimeDrainMode.Immediate)
-            {
-                throw new RuntimeDrainConflictException(
-                    "The Runtime is already draining with the Immediate mode.");
-            }
-
-            _operation.ActiveMode = RuntimeDrainMode.Immediate;
-            _operation.ScheduleCancellation.Cancel();
-            SelectAllRemainingLocked(_operation);
-            Log.Escalated(_logger, _operation.AcceptedAtUtc);
-
-            return _operation.CreateReceipt();
+            operation.ActiveMode = RuntimeDrainMode.Immediate;
+            operation.ScheduleCancellation.Cancel();
         }
+
+        // Selection is idempotent, so escalation selects the whole snapshot.
+        BeginDrainingWorkers(operation, operation.AllWorkerIds);
+        Log.Escalated(_logger, operation.AcceptedAtUtc);
+        return operation.CreateReceipt();
     }
 
     /// <inheritdoc />
@@ -127,6 +111,32 @@ internal sealed partial class RuntimeDrainManager : IRuntimeDrainManager, IAsync
         lock (_operationLock)
         {
             return new(_disposeTask ??= DisposeCoreAsync());
+        }
+    }
+
+    private DrainOperation GetOrCreateOperation(RuntimeDrainMode drainMode, out bool created)
+    {
+        created = false;
+        lock (_operationLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposeTask is not null, this);
+            if (_operation is not null)
+            {
+                return _operation;
+            }
+        }
+
+        RuntimeDrainStart start = _workerManager.CloseAdmission();
+        lock (_operationLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposeTask is not null, this);
+            if (_operation is null)
+            {
+                _operation = new(drainMode, _timeProvider.GetUtcNow(), _timeProvider.GetTimestamp(), start, _shutdownSource.Token);
+                created = true;
+            }
+
+            return _operation;
         }
     }
 
@@ -142,49 +152,25 @@ internal sealed partial class RuntimeDrainManager : IRuntimeDrainManager, IAsync
     {
         try
         {
-            for (int batchIndex = 1; batchIndex < NonHttpBatchOffsets.Length - 1; batchIndex++)
+            foreach ((TimeSpan offset, IReadOnlyList<string> workerIds) in operation.PhasedSteps.Skip(1))
             {
-                await DelayFromStartAsync(
-                    operation,
-                    NonHttpBatchOffsets[batchIndex],
-                    operation.ScheduleCancellation.Token);
+                TimeSpan remaining = offset - _timeProvider.GetElapsedTime(operation.AcceptedTimestamp);
+                if (remaining > TimeSpan.Zero)
+                {
+                    await Task.Delay(remaining, _timeProvider, operation.ScheduleCancellation.Token);
+                }
+
                 lock (_operationLock)
                 {
-                    if (!CanRunPhasedSelectionLocked(operation))
+                    if (operation.ScheduleCancellation.IsCancellationRequested ||
+                        operation.Failure is not null ||
+                        operation.ActiveMode is not RuntimeDrainMode.Phased)
                     {
                         return;
                     }
-
-                    SelectNonHttpBatchLocked(operation, batchIndex);
-                }
-            }
-
-            await DelayFromStartAsync(
-                operation,
-                HttpSelectionOffset,
-                operation.ScheduleCancellation.Token);
-            lock (_operationLock)
-            {
-                if (!CanRunPhasedSelectionLocked(operation))
-                {
-                    return;
                 }
 
-                SelectWorkersLocked(operation, operation.Start.HttpWorkerIds);
-            }
-
-            await DelayFromStartAsync(
-                operation,
-                NonHttpBatchOffsets[^1],
-                operation.ScheduleCancellation.Token);
-            lock (_operationLock)
-            {
-                if (!CanRunPhasedSelectionLocked(operation))
-                {
-                    return;
-                }
-
-                SelectNonHttpBatchLocked(operation, NonHttpBatchOffsets.Length - 1);
+                BeginDrainingWorkers(operation, workerIds);
             }
         }
         catch (OperationCanceledException) when (operation.ScheduleCancellation.IsCancellationRequested)
@@ -197,7 +183,7 @@ internal sealed partial class RuntimeDrainManager : IRuntimeDrainManager, IAsync
         {
             lock (_operationLock)
             {
-                if (operation.ActiveMode is RuntimeDrainMode.Phased && !operation.SelectionFinalized)
+                if (operation.ActiveMode is RuntimeDrainMode.Phased)
                 {
                     operation.Failure ??= ExceptionDispatchInfo.Capture(exception);
                 }
@@ -207,111 +193,65 @@ internal sealed partial class RuntimeDrainManager : IRuntimeDrainManager, IAsync
         }
     }
 
-    private bool CanRunPhasedSelectionLocked(DrainOperation operation)
-        => ReferenceEquals(_operation, operation) &&
-            !operation.ScheduleCancellation.IsCancellationRequested &&
-            operation.Failure is null &&
-            operation.ActiveMode is RuntimeDrainMode.Phased &&
-            !operation.SelectionFinalized;
-
-    private void SelectNonHttpBatchLocked(DrainOperation operation, int batchIndex)
-    {
-        int workerCount = operation.Start.NonHttpWorkerIds.Count;
-        int baseBatchSize = workerCount / NonHttpBatchOffsets.Length;
-        int largerBatchCount = workerCount % NonHttpBatchOffsets.Length;
-        int startIndex =
-            (batchIndex * baseBatchSize) +
-            Math.Min(batchIndex, largerBatchCount);
-        int batchSize =
-            baseBatchSize +
-            (batchIndex < largerBatchCount ? 1 : 0);
-        IReadOnlyList<string> workerIds = operation.Start.NonHttpWorkerIds
-            .Skip(startIndex)
-            .Take(batchSize)
-            .ToArray();
-        SelectWorkersLocked(operation, workerIds);
-    }
-
-    private void SelectAllRemainingLocked(DrainOperation operation)
-    {
-        string[] remainingWorkerIds = operation.AllWorkerIds
-            .Where(workerId => !operation.SelectedWorkerIds.Contains(workerId))
-            .ToArray();
-        SelectWorkersLocked(operation, remainingWorkerIds);
-    }
-
-    private void SelectWorkersLocked(
-        DrainOperation operation,
-        IReadOnlyList<string> workerIds)
+    private void BeginDrainingWorkers(DrainOperation operation, IReadOnlyList<string> workerIds)
     {
         try
         {
-            _workerManager.SelectWorkers(workerIds);
+            _workerManager.BeginDrainingWorkers(workerIds);
         }
         catch (Exception exception)
         {
-            // Selection can partially drain a batch; retries must not repeat it or reset existing deadlines.
-            operation.Failure ??= ExceptionDispatchInfo.Capture(exception);
+            // Selection can partially drain a batch; later requests replay the failure instead of selecting again.
+            lock (_operationLock)
+            {
+                operation.Failure ??= ExceptionDispatchInfo.Capture(exception);
+            }
+
             throw;
         }
-
-        operation.SelectedWorkerIds.UnionWith(workerIds);
-
-        if (operation.SelectedWorkerIds.Count == operation.AllWorkerIds.Count)
-        {
-            operation.SelectionFinalized = true;
-            operation.ScheduleCancellation.Cancel();
-        }
     }
 
-    private async Task DelayFromStartAsync(
-        DrainOperation operation,
-        TimeSpan offset,
-        CancellationToken cancellationToken)
+    // Builds the non-empty phased steps: non-HTTP workers in five batches, with HTTP workers before the last batch.
+    private static List<(TimeSpan Offset, IReadOnlyList<string> WorkerIds)> CreatePhasedSteps(RuntimeDrainStart start)
     {
-        TimeSpan remaining = offset - _timeProvider.GetElapsedTime(
-            operation.AcceptedTimestamp,
-            _timeProvider.GetTimestamp());
-        if (remaining > TimeSpan.Zero)
+        int workerCount = start.NonHttpWorkerIds.Count;
+        int baseBatchSize = workerCount / NonHttpBatchOffsets.Length;
+        int largerBatchCount = workerCount % NonHttpBatchOffsets.Length;
+        List<(TimeSpan Offset, IReadOnlyList<string> WorkerIds)> steps = [];
+        int startIndex = 0;
+        for (int batchIndex = 0; batchIndex < NonHttpBatchOffsets.Length; batchIndex++)
         {
-            await Task.Delay(remaining, _timeProvider, cancellationToken);
+            int batchSize = baseBatchSize + (batchIndex < largerBatchCount ? 1 : 0);
+            steps.Add((NonHttpBatchOffsets[batchIndex], [.. start.NonHttpWorkerIds.Skip(startIndex).Take(batchSize)]));
+            startIndex += batchSize;
         }
+
+        steps.Insert(NonHttpBatchOffsets.Length - 1, (HttpSelectionOffset, start.HttpWorkerIds));
+
+        // The first step always runs at acceptance; later empty steps are skipped.
+        return [steps[0], .. steps.Skip(1).Where(step => step.WorkerIds.Count > 0)];
     }
 
-    private sealed class DrainOperation
+    private sealed class DrainOperation(
+        RuntimeDrainMode activeMode,
+        DateTimeOffset acceptedAtUtc,
+        long acceptedTimestamp,
+        RuntimeDrainStart start,
+        CancellationToken shutdownToken)
     {
-        public DrainOperation(
-            RuntimeDrainMode activeMode,
-            DateTimeOffset acceptedAtUtc,
-            long acceptedTimestamp,
-            RuntimeDrainStart start,
-            CancellationToken shutdownToken)
-        {
-            ActiveMode = activeMode;
-            AcceptedAtUtc = acceptedAtUtc;
-            AcceptedTimestamp = acceptedTimestamp;
-            Start = start;
-            AllWorkerIds = [.. start.NonHttpWorkerIds, .. start.HttpWorkerIds];
-            ScheduleCancellation = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken);
-        }
+        public DateTimeOffset AcceptedAtUtc { get; } = acceptedAtUtc;
 
-        public DateTimeOffset AcceptedAtUtc { get; }
+        public long AcceptedTimestamp { get; } = acceptedTimestamp;
 
-        public long AcceptedTimestamp { get; }
-
-        public RuntimeDrainMode ActiveMode { get; set; }
+        public RuntimeDrainMode ActiveMode { get; set; } = activeMode;
 
         public ExceptionDispatchInfo Failure { get; set; }
 
-        public IReadOnlyList<string> AllWorkerIds { get; }
+        public IReadOnlyList<string> AllWorkerIds { get; } = [.. start.NonHttpWorkerIds, .. start.HttpWorkerIds];
 
-        public CancellationTokenSource ScheduleCancellation { get; }
+        public IReadOnlyList<(TimeSpan Offset, IReadOnlyList<string> WorkerIds)> PhasedSteps { get; } = CreatePhasedSteps(start);
 
-        public HashSet<string> SelectedWorkerIds { get; } = new(StringComparer.Ordinal);
-
-        public bool SelectionFinalized { get; set; }
-
-        public RuntimeDrainStart Start { get; }
+        public CancellationTokenSource ScheduleCancellation { get; } = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken);
 
         public RuntimeDrainReceipt CreateReceipt() => new(ActiveMode, AcceptedAtUtc);
     }

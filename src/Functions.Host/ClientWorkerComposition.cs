@@ -87,7 +87,7 @@ internal sealed class ClientWorkerComposition : IWorkerComposition
         {
             ILogger<SystemTextJsonInputFormatter> logger = loggerFactory.CreateLogger<SystemTextJsonInputFormatter>();
             options.InputFormatters.Insert(0, new WorkerLinkRequestInputFormatter(json.Value, logger));
-            options.InputFormatters.Insert(1, new RuntimeDrainRequestInputFormatter(json.Value, logger));
+            options.InputFormatters.Insert(1, new RuntimeDrainRequestInputFormatter(logger));
         });
         mvcBuilder.AddApplicationPart(typeof(WorkerLinkController).Assembly);
     }

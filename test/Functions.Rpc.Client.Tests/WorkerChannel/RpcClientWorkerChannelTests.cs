@@ -627,23 +627,26 @@ public sealed class RpcClientWorkerChannelTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task TryBeginRuntimeDrain_TerminatedChannelOnlyReturnsAnExistingDrain(bool beginDrainFirst)
+    public async Task TryBeginRuntimeDrain_SelectsOnceAndSkipsTerminatedChannelsWithoutADrain(bool terminateFirst)
     {
         TestDuplexChannel<StreamingMessage> transport = new();
         await using RpcClientWorkerChannel channel = CreateChannel(transport);
-        Task original = null;
-        if (beginDrainFirst)
+        if (terminateFirst)
         {
-            Assert.True(channel.TryBeginRuntimeDrain(out original));
-            Assert.True(channel.TryBeginRuntimeDrain(out Task replay));
-            Assert.Same(original, replay);
+            await channel.DisposeAsync();
+            Assert.False(channel.TryBeginRuntimeDrain(out Task skipped, out bool skippedStarted));
+            Assert.Null(skipped);
+            Assert.False(skippedStarted);
+            return;
         }
 
-        await channel.DisposeAsync();
-        Assert.True(channel.IsTerminated);
-
-        Assert.Equal(beginDrainFirst, channel.TryBeginRuntimeDrain(out Task result));
-        Assert.Same(original, result);
+        Assert.True(channel.TryBeginRuntimeDrain(out Task drain, out bool drainStarted));
+        Assert.NotNull(drain);
+        Assert.True(drainStarted);
+        Assert.False(channel.IsReadyForInvocations);
+        Assert.False(channel.TryBeginRuntimeDrain(out Task replay, out bool replayStarted));
+        Assert.Null(replay);
+        Assert.False(replayStarted);
     }
 
     private RpcClientWorkerChannel CreateChannel(TestDuplexChannel<StreamingMessage> duplexChannel)

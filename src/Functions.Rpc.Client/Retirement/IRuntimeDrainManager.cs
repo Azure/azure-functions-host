@@ -23,5 +23,5 @@ public interface IRuntimeDrainManager
     /// <exception cref="RuntimeDrainConflictException">
     /// Thrown when a Phased request attempts to downgrade an active Immediate drain.
     /// </exception>
-    RuntimeDrainReceipt Accept(RuntimeDrainMode drainMode);
+    RuntimeDrainReceipt BeginDrain(RuntimeDrainMode drainMode);
 }
