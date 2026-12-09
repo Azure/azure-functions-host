@@ -669,9 +669,11 @@ public sealed partial class RpcClientFunctionInvocationDispatcherTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ShutdownAsync_DrainsInitializedChannelsExcludedFromActiveReadiness(bool readinessPending)
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ShutdownAsync_DrainsInitializedChannelsExcludedFromActiveReadiness(bool readinessPending, bool draining)
     {
         await using ClientWorkerChannelTestHarness worker = await ClientWorkerChannelTestHarness.CreateAsync("worker");
         await using ClientWorkerChannelTestHarness otherWorker = await ClientWorkerChannelTestHarness.CreateAsync("other-worker");
@@ -685,6 +687,13 @@ public sealed partial class RpcClientFunctionInvocationDispatcherTests
         ScriptInvocationContext invocation = CreateInvocation(function);
         await dispatcher.InvokeAsync(invocation);
         StreamingMessage request = await worker.ReadRequestAsync(StreamingMessage.ContentOneofCase.InvocationRequest);
+        if (draining)
+        {
+            worker.Channel.StopAcceptingInvocations();
+            Assert.True(worker.Channel.IsDraining);
+            Assert.False(worker.Channel.IsReadyForInvocations);
+        }
+
         TaskCompletionSource<IReadOnlyList<WorkerChannel>> replacementReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!readinessPending)
         {

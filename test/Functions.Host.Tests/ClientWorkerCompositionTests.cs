@@ -180,6 +180,24 @@ public class ClientWorkerCompositionTests
         partManager.PopulateFeature(feature);
 
         Assert.Contains(feature.Controllers, controller => controller == typeof(WorkerLinkController).GetTypeInfo());
+        Assert.Contains(feature.Controllers, controller => controller == typeof(WorkerScaleInController).GetTypeInfo());
+    }
+
+    [Fact]
+    public void StandardWebHost_DoesNotDiscoverWorkerManagementControllers()
+    {
+        using IHost host = new HostBuilder()
+            .ConfigureWebHostDefaults(builder => builder
+                .UseSetting(WebHostDefaults.ApplicationKey, typeof(Startup).Assembly.GetName().Name)
+                .ConfigureServices(services => services.AddWebJobsScriptHost(new ConfigurationBuilder().Build()))
+                .Configure(_ => { }))
+            .Build();
+        ApplicationPartManager parts = host.Services.GetRequiredService<ApplicationPartManager>();
+        ControllerFeature feature = new();
+        parts.PopulateFeature(feature);
+
+        Assert.DoesNotContain(feature.Controllers, controller => controller.Assembly == typeof(WorkerScaleInController).Assembly);
+        Assert.Null(host.Services.GetService<IWorkerChannelRegistry>());
     }
 
     [Fact]
