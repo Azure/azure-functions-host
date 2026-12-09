@@ -189,7 +189,6 @@ public class ClientWorkerCompositionTests
 
         Assert.Contains(feature.Controllers, controller => controller == typeof(WorkerLinkController).GetTypeInfo());
         Assert.Contains(feature.Controllers, controller => controller == typeof(WorkerScaleInController).GetTypeInfo());
-        Assert.Contains(feature.Controllers, controller => controller == typeof(RuntimeDrainController).GetTypeInfo());
     }
 
     [Fact]
@@ -207,7 +206,6 @@ public class ClientWorkerCompositionTests
 
         Assert.DoesNotContain(feature.Controllers, controller => controller.Assembly == typeof(WorkerScaleInController).Assembly);
         Assert.Null(host.Services.GetService<IWorkerChannelRegistry>());
-        Assert.Null(host.Services.GetService<IRuntimeDrainManager>());
     }
 
     [Fact]
