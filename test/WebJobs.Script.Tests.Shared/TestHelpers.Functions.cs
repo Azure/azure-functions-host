@@ -119,7 +119,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
 
             if (lastLogFile != null)
             {
-                string[] logs = File.ReadAllLines(lastLogFile.FullName);
+                string[] logs = await ReadAllLinesSafeAsync(lastLogFile.FullName);
                 return new Collection<string>(logs.ToList());
             }
             else if (throwOnNoLogs)

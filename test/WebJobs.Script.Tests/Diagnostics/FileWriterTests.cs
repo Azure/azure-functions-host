@@ -41,7 +41,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
                 Task.Run(() => WriteLogs(_logFilePath, numLines)));
 
             string logFile = Directory.EnumerateFiles(_logFilePath).Single();
-            string[] fileLines = File.ReadAllLines(logFile);
+            string[] fileLines = TestHelpers.ReadAllLinesShared(logFile);
             Assert.Equal((3 * numLines) + 1, fileLines.Length);
         }
 
@@ -100,13 +100,13 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
 
             // expect the new file to be empty because everything was flushed
             // to the previous file before it was created
-            var fileLines = File.ReadAllLines(files[0].FullName);
+            var fileLines = TestHelpers.ReadAllLinesShared(files[0].FullName);
             Assert.Equal(0, fileLines.Length);
 
             // make sure the new log is written to the new file
             fileWriter.AppendLine("test message");
             fileWriter.Flush();
-            fileLines = File.ReadAllLines(files[0].FullName);
+            fileLines = TestHelpers.ReadAllLinesShared(files[0].FullName);
             Assert.Equal(1, fileLines.Length);
         }
 
@@ -146,7 +146,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
             var files = directory.GetFiles().OrderByDescending(p => p.LastWriteTime).ToArray();
             Assert.Equal(1, files.Length);
 
-            var fileLines = File.ReadAllLines(files.Single().FullName);
+            var fileLines = TestHelpers.ReadAllLinesShared(files.Single().FullName);
             Assert.Equal(5, fileLines.Length);
         }
 
@@ -164,7 +164,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
             var files = directory.GetFiles().OrderByDescending(p => p.LastWriteTime).ToArray();
             Assert.Equal(1, files.Length);
 
-            var fileLines = File.ReadAllLines(files.Single().FullName);
+            var fileLines = TestHelpers.ReadAllLinesShared(files.Single().FullName);
             Assert.Equal(100, fileLines.Length);
         }
 
@@ -178,7 +178,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
             Assert.Equal(1, count);
 
             string logFile = directory.EnumerateFiles().First().FullName;
-            string[] fileLines = File.ReadAllLines(logFile);
+            string[] fileLines = TestHelpers.ReadAllLinesShared(logFile);
             Assert.Equal(3, fileLines.Length);
         }
 
@@ -205,7 +205,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
                 }
 
                 string logFile = directory.EnumerateFiles().First().FullName;
-                string[] fileLines = File.ReadAllLines(logFile);
+                string[] fileLines = TestHelpers.ReadAllLinesShared(logFile);
                 return fileLines.Length;
             }
 
@@ -225,7 +225,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
 
             DirectoryInfo directory = new DirectoryInfo(_logFilePath);
             string logFile = directory.EnumerateFiles().First().FullName;
-            string[] fileLines = File.ReadAllLines(logFile);
+            string[] fileLines = TestHelpers.ReadAllLinesShared(logFile);
             Assert.True(fileLines.Length == ((FileWriter.MaxLogLinesPerFlushInterval * numIterations) + 3));
             Assert.Equal(3, fileLines.Count(p => p.Contains("Log output threshold exceeded.")));
         }
@@ -262,7 +262,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
             // verify that a new log file was created with a different
             // timestamp
             Assert.NotEqual(firstLogFile.Name, secondLogFile.Name);
-            var logLine = File.ReadAllLines(secondLogFile.FullName).Single();
+            var logLine = TestHelpers.ReadAllLinesShared(secondLogFile.FullName).Single();
             Assert.Equal("test trace", logLine);
         }
 
@@ -287,7 +287,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
             logFileStream.Close();
 
             // verify that both lines were written successfully
-            var fileLines = File.ReadAllLines(logFile.FullName);
+            var fileLines = TestHelpers.ReadAllLinesShared(logFile.FullName);
             Assert.Equal(2, fileLines.Length);
             Assert.Collection(fileLines,
                 t => Assert.EndsWith("test trace", t),
