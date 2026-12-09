@@ -459,7 +459,9 @@ internal sealed class WorkerPodStateManager
                 FunctionAppName = assignment.FunctionAppName,
                 FunctionGroupName = assignment.FunctionGroupName,
                 MaxHttpConcurrency = assignment.MaxHttpConcurrency,
-                IsAlwaysReady = assignment.IsAlwaysReady
+                IsAlwaysReady = assignment.IsAlwaysReady,
+                ConfigLastModifiedTime = assignment.ConfigLastModifiedTime,
+                ContentLastModifiedTime = assignment.ContentLastModifiedTime
             };
 
             // The gate and publication share the lifecycle lock so only one identity is reserved.
