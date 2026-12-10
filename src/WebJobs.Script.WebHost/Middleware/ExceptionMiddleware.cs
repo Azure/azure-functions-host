@@ -49,7 +49,8 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Middleware
                 {
                     context.Response.StatusCode = httpException.StatusCode;
                 }
-                else if (ex is WorkerChannelUnavailableException)
+                else if (ex is WorkerChannelUnavailableException
+                    || ex is FunctionInvocationException { InnerException: WorkerChannelUnavailableException })
                 {
                     context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
                 }

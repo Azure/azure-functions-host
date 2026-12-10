@@ -150,7 +150,16 @@ internal sealed partial class RpcClientInvocationScheduler(
     private async ValueTask<(RateLimitLease Lease, long? UnavailableSince)> AcquireHttpAdmissionAsync(
         ScriptInvocationContext context, CancellationTokenSource operation)
     {
-        ValueTask<RateLimitLease> acquisition = _httpAdmission.AcquireAsync(1, operation.Token);
+        ValueTask<RateLimitLease> acquisition;
+        try
+        {
+            acquisition = _httpAdmission.AcquireAsync(1, operation.Token);
+        }
+        catch (ObjectDisposedException) when (_stoppedSource.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(operation.Token);
+        }
+
         if (acquisition.IsCompletedSuccessfully)
         {
             return (acquisition.Result, null);

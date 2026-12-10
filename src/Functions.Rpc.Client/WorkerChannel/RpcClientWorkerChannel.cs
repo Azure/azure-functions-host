@@ -472,7 +472,7 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
                 request.HttpContext.Response.OnCompleted(static state => ((InvocationCompletion)state).OnHttpCompletedAsync(), completion);
             }
 
-            // Admission must be atomic with upstream idle-retirement/scale-in claims, but response setup stays outside the lock.
+            // Admission must be atomic with upstream idle-retirement/scale-in claims.
             lock (_lifecycleLock)
             {
                 accepted = !_draining && !IsTerminated && base.TryPostInvocation(context);
@@ -559,9 +559,9 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
             {
                 await forwardingTask;
             }
-            catch (Exception exception)
+            catch (Exception exception) when (!Utility.IsFatal(exception))
             {
-                LogMessages.ForwardingCleanupFailed(_logger, exception);
+                LogMessages.ForwardingCleanupFailed(_logger, exception, Id, context.ExecutionContext.InvocationId);
             }
         }
     }
@@ -778,6 +778,9 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
 
         [LoggerMessage(1003, LogLevel.Debug, "Worker {WorkerId} disconnected while handling WorkerTerminate.")]
         public static partial void WorkerTerminateConnectionClosed(ILogger logger, Exception exception, string workerId);
+
+        [LoggerMessage(1004, LogLevel.Debug, "HTTP forwarding cleanup failed for worker {WorkerId} while handling invocation {InvocationId}.")]
+        public static partial void ForwardingCleanupFailed(ILogger logger, Exception exception, string workerId, Guid invocationId);
     }
 
     /// <summary>
@@ -856,11 +859,5 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
                 }
             }
         }
-    }
-
-    private static partial class LogMessages
-    {
-        [LoggerMessage(0, LogLevel.Error, "HTTP forwarding failed while cleaning up an invocation that could not be sent.")]
-        public static partial void ForwardingCleanupFailed(ILogger logger, Exception exception);
     }
 }

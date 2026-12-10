@@ -63,6 +63,23 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Middleware
         }
 
         [Fact]
+        public async Task Invoke_HandlesWrappedWorkerChannelUnavailableExceptions()
+        {
+            var inner = new WorkerChannelUnavailableException("No worker became available.");
+            var ex = new FunctionInvocationException("Wrapped worker unavailable.", inner);
+
+            using var host = await GetTestHost(_ => throw ex);
+            var server = host.GetTestServer();
+            var client = server.CreateClient();
+            HttpResponseMessage response = await client.GetAsync(string.Empty);
+
+            Assert.Equal(StatusCodes.Status503ServiceUnavailable, (int)response.StatusCode);
+            Assert.Null(_loggerProvider.GetAllLogMessages().SingleOrDefault(p => p.Category.Contains(nameof(ExceptionMiddleware))));
+
+            await host.StopAsync();
+        }
+
+        [Fact]
         public async Task Invoke_HandlesOtherTimeoutsAsInternalServerError()
         {
             var ex = new TimeoutException("The request timed out.");

@@ -221,9 +221,8 @@ public sealed partial class RpcClientFunctionInvocationDispatcherTests
         Task firstDispatch = dispatcher.InvokeAsync(first);
         Task secondDispatch = dispatcher.InvokeAsync(second);
 
-        await Task.Delay(100);
-        Assert.False(firstDispatch.IsCompleted);
-        Assert.False(secondDispatch.IsCompleted);
+        await Assert.ThrowsAsync<TimeoutException>(() => firstDispatch.WaitAsync(TimeSpan.FromMilliseconds(100)));
+        await Assert.ThrowsAsync<TimeoutException>(() => secondDispatch.WaitAsync(TimeSpan.FromMilliseconds(100)));
         await CompleteInvocationAsync(worker, active);
         await firstDispatch.WaitAsync(TestTimeout);
         await ReadInvocationAsync(worker);

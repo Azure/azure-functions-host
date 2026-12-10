@@ -352,8 +352,7 @@ public sealed partial class RpcClientFunctionInvocationDispatcherTests
         await ReadInvocationAsync(worker);
 
         Task waiting = dispatcher.InvokeAsync(CreateInvocation(function));
-        await Task.Delay(100);
-        Assert.False(waiting.IsCompleted);
+        await Assert.ThrowsAsync<TimeoutException>(() => waiting.WaitAsync(TimeSpan.FromMilliseconds(100)));
         await CompleteInvocationAsync(worker, active);
         await waiting.WaitAsync(TestTimeout);
         await ReadInvocationAsync(worker);
