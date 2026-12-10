@@ -12,6 +12,7 @@ using System.Threading.Tasks;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Azure.WebJobs.Script;
 using Microsoft.Azure.WebJobs.Script.Description;
 using Microsoft.Azure.WebJobs.Script.Grpc.Messages;
@@ -135,6 +136,18 @@ public sealed partial class WorkerChannelRegistryTests
         httpContext.Request.Host = new("runtime");
         httpContext.Items[ScriptConstants.AzureFunctionsHttpTriggerContext] = new object();
         httpContext.Response.Body = responseBody;
+        Mock<IHttpResponseFeature> responseFeature = new();
+        responseFeature.SetupGet(feature => feature.Headers).Returns(new HeaderDictionary());
+        responseFeature.SetupProperty(feature => feature.StatusCode, StatusCodes.Status200OK);
+        Func<object, Task> completeResponse = null;
+        object completionState = null;
+        responseFeature.Setup(feature => feature.OnCompleted(It.IsAny<Func<object, Task>>(), It.IsAny<object>()))
+            .Callback((Func<object, Task> callback, object state) =>
+            {
+                completeResponse = callback;
+                completionState = state;
+            });
+        httpContext.Features.Set(responseFeature.Object);
         ScriptInvocationContext invocation = CreateScaleInInvocation(function);
         invocation.Inputs = [("req", DataType.String, httpContext.Request)];
         Assert.True(selected.Channel.TryDispatchInvocation(invocation));
@@ -176,6 +189,8 @@ public sealed partial class WorkerChannelRegistryTests
         await rpcResponse.WaitAsync(TestTimeout);
         Assert.NotNull(await invocation.ResultSource.Task.WaitAsync(TestTimeout));
         Assert.Equal("started-finished", Encoding.UTF8.GetString(responseBody.ToArray()));
+        Assert.False(selected.Transport.DisposeStarted.IsCompleted);
+        await completeResponse(completionState);
         await selected.Transport.DisposeStarted.WaitAsync(TestTimeout);
         await stateManager.StopAsync(CancellationToken.None);
     }
