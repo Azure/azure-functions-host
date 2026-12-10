@@ -35,7 +35,7 @@ public sealed class RuntimeDrainController : Controller
     /// </summary>
     /// <param name="request">The exact drain mode request.</param>
     /// <param name="cancellationToken">Cancels before irreversible admission closes.</param>
-    /// <returns>An immutable acceptance receipt, validation errors, or a downgrade conflict.</returns>
+    /// <returns>An immutable acceptance receipt, validation errors, a downgrade conflict, or a shutdown rejection.</returns>
     [HttpPost]
     [Route("admin/runtime/drain")]
     [Authorize(Policy = PolicyNames.AdminAuthLevel)]
@@ -69,6 +69,12 @@ public sealed class RuntimeDrainController : Controller
                     new WorkerLinkError(
                         ErrorCodes.DrainConflict,
                         exception.Message)));
+        }
+        catch (WorkerLinkException exception) when (exception.Reason is WorkerLinkFailureReason.RuntimeStopping)
+        {
+            return StatusCode(
+                StatusCodes.Status503ServiceUnavailable,
+                new WorkerLinkErrorResponse(new WorkerLinkError(ErrorCodes.RuntimeStopping, exception.Message)));
         }
     }
 
@@ -109,5 +115,6 @@ public sealed class RuntimeDrainController : Controller
     private static class ErrorCodes
     {
         public const string DrainConflict = nameof(DrainConflict);
+        public const string RuntimeStopping = nameof(RuntimeStopping);
     }
 }

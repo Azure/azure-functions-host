@@ -18,6 +18,27 @@ namespace Azure.Functions.Rpc.Client.Tests;
 
 public sealed class RuntimeDrainManagerTests
 {
+    [Fact]
+    public async Task BeginDrain_WhenShutdownHasStarted_RejectsBeforeClosingAdmission()
+    {
+        FakeTimeProvider time = new();
+        using CancellationTokenSource stopping = new();
+        stopping.Cancel();
+        Mock<IHostApplicationLifetime> lifetime = new();
+        lifetime.SetupGet(value => value.ApplicationStopping).Returns(stopping.Token);
+        Mock<IRuntimeDrainWorkerManager> workers = new(MockBehavior.Strict);
+        workers.Setup(value => value.CloseAdmission()).Returns(new RuntimeDrainStart([], ["http-worker"]));
+        workers.Setup(value => value.BeginDrainingWorkers(It.IsAny<IReadOnlyList<string>>()));
+        await using RuntimeDrainManager manager = new(
+            workers.Object, lifetime.Object, time, NullLogger<RuntimeDrainManager>.Instance);
+
+        WorkerLinkException exception = Assert.Throws<WorkerLinkException>(() => manager.BeginDrain(RuntimeDrainMode.Phased));
+
+        Assert.Equal(WorkerLinkFailureReason.RuntimeStopping, exception.Reason);
+        workers.Verify(value => value.CloseAdmission(), Times.Never);
+        workers.Verify(value => value.BeginDrainingWorkers(It.IsAny<IReadOnlyList<string>>()), Times.Never);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -89,7 +110,7 @@ public sealed class RuntimeDrainManagerTests
         Mock<ILogger<RuntimeDrainManager>> logger = new();
         logger.Setup(value => value.IsEnabled(It.IsAny<LogLevel>())).Returns(true);
         await using RuntimeDrainManager manager = new(workers.Object, lifetime.Object, time, logger.Object);
-        manager.BeginDrain(RuntimeDrainMode.Phased);
+        RuntimeDrainReceipt accepted = manager.BeginDrain(RuntimeDrainMode.Phased);
 
         time.Advance(TimeSpan.FromSeconds(9));
         if (dispose)
@@ -104,6 +125,11 @@ public sealed class RuntimeDrainManagerTests
         }
 
         await manager.ScheduleCompletion.WaitAsync(TimeSpan.FromSeconds(5));
+        if (!dispose)
+        {
+            Assert.Equal(accepted, manager.BeginDrain(RuntimeDrainMode.Phased));
+        }
+
         time.Advance(TimeSpan.FromHours(1));
 
         workers.Verify(value => value.CloseAdmission(), Times.Once);

@@ -26,6 +26,8 @@ The request binds to a nullable drain-mode enum through a type-scoped System.Tex
 
 The first accepted request returns `202 Accepted` with the selected mode and acceptance time. Equivalent replays return the original acceptance time. A phased drain can be escalated to immediate, but an immediate drain cannot be downgraded.
 
+A request to start a new drain after root Host shutdown has begun returns `503 Service Unavailable` with error code `RuntimeStopping`, without closing Worker-Link admission.
+
 If worker selection or phased scheduling fails unexpectedly, the operation retains the original failure. Subsequent requests surface that failure through the Host's existing error handling instead of returning `202`, including retries after a failed initial selection or escalation. They do not restart selection, reopen admission, change the frozen worker set, or reset already selected workers' deadlines. This does not apply to ordinary invocation failures, which remain part of the shared worker drain lifecycle.
 
 ## Process-local behavior

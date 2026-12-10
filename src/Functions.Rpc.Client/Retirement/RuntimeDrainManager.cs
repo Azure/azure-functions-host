@@ -72,6 +72,11 @@ internal sealed partial class RuntimeDrainManager : IRuntimeDrainManager, IAsync
             }
             else
             {
+                if (_shutdownSource.IsCancellationRequested)
+                {
+                    throw new WorkerLinkException(WorkerLinkFailureReason.RuntimeStopping, "The runtime is stopping.");
+                }
+
                 RuntimeDrainStart start = _workerManager.CloseAdmission();
                 operation = new(drainMode, _timeProvider.GetUtcNow(), _timeProvider.GetTimestamp(), start, _shutdownSource.Token);
                 _operation = operation;

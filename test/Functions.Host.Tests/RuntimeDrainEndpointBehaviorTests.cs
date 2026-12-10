@@ -66,6 +66,24 @@ public sealed class RuntimeDrainEndpointBehaviorTests
                 .GetString());
     }
 
+    [Fact]
+    public async Task Post_WhenManagerReportsRuntimeStopping_Returns503()
+    {
+        using CancellationTokenSource timeout = new(TestTimeout);
+        Mock<IRuntimeDrainManager> manager = new(MockBehavior.Strict);
+        manager.Setup(value => value.BeginDrain(RuntimeDrainMode.Phased))
+            .Throws(new WorkerLinkException(WorkerLinkFailureReason.RuntimeStopping, "The runtime is stopping."));
+        await using WorkerLinkTestHost host = await WorkerLinkTestHost.StartAsync(
+            timeout.Token, Mock.Of<IWorkerChannelRegistry>(), drainManager: manager.Object);
+
+        using HttpResponseMessage response = await host.PostDrainAsync("""{"drainMode":"Phased"}""", timeout.Token);
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        using JsonDocument document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(timeout.Token));
+        Assert.Equal("RuntimeStopping", document.RootElement.GetProperty("error").GetProperty("code").GetString());
+        manager.Verify(value => value.BeginDrain(RuntimeDrainMode.Phased), Times.Once);
+    }
+
     [Theory]
     [InlineData("", "InvalidBody", "request")]
     [InlineData("null", "InvalidBody", "request")]

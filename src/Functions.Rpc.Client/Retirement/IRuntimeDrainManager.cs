@@ -23,5 +23,8 @@ public interface IRuntimeDrainManager
     /// <exception cref="RuntimeDrainConflictException">
     /// Thrown when a Phased request attempts to downgrade an active Immediate drain.
     /// </exception>
+    /// <exception cref="WorkerLinkException">
+    /// Thrown with <see cref="WorkerLinkFailureReason.RuntimeStopping"/> when shutdown has started before a new drain is accepted.
+    /// </exception>
     RuntimeDrainReceipt BeginDrain(RuntimeDrainMode drainMode);
 }
