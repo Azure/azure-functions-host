@@ -397,6 +397,48 @@ public sealed partial class WorkerChannelRegistryTests
         await WaitUntilAsync(() => selected.DisposeCount == 1);
     }
 
+    [Fact]
+    public async Task RuntimeDrain_DeadlinesUseTheFirstWorkerSelectionTime()
+    {
+        SelectionAdvancingTimeProvider clock = new();
+        RegistryHarness harness = new(linkTimeout: TestTimeout, timeProvider: clock,
+            runtimeDrainGracePeriod: TimeSpan.FromMinutes(1));
+        await using WorkerChannelRegistry registry = harness.Registry;
+        FunctionMetadata function = CreateFunction("DurableFunction");
+        ChannelControl first = CreateClassifiedWorker("first");
+        ChannelControl second = CreateClassifiedWorker("second");
+        await LinkAndReadyWorkersAsync(harness, registry, function, first, second);
+
+        ScriptInvocationContext firstInvocation = CreateScaleInInvocation(function);
+        ScriptInvocationContext secondInvocation = CreateScaleInInvocation(function);
+        Assert.True(first.Channel.TryDispatchInvocation(firstInvocation));
+        Assert.True(second.Channel.TryDispatchInvocation(secondInvocation));
+        await first.ReadRequestAsync(StreamingMessage.ContentOneofCase.InvocationRequest);
+        await second.ReadRequestAsync(StreamingMessage.ContentOneofCase.InvocationRequest);
+
+        IRuntimeDrainWorkerManager workers = registry;
+        RuntimeDrainStart start = workers.CloseAdmission();
+        Assert.Equal([first.Id, second.Id], start.NonHttpWorkerIds);
+        clock.AdvanceBetweenSelections(TimeSpan.FromSeconds(90));
+        workers.BeginDrainingWorkers(start.NonHttpWorkerIds);
+
+        // The first worker's deadline has passed before the batch finishes selecting; it should expire immediately.
+
+        await WaitUntilAsync(() => firstInvocation.ResultSource.Task.IsCompleted);
+        TimeoutException firstFailure = await Assert.ThrowsAsync<TimeoutException>(
+            () => firstInvocation.ResultSource.Task);
+        Assert.False(secondInvocation.ResultSource.Task.IsCompleted);
+
+        Assert.Contains(first.Id, firstFailure.Message, StringComparison.Ordinal);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await WaitUntilAsync(() => secondInvocation.ResultSource.Task.IsCompleted);
+        TimeoutException secondFailure = await Assert.ThrowsAsync<TimeoutException>(
+            () => secondInvocation.ResultSource.Task);
+        Assert.Contains(second.Id, secondFailure.Message, StringComparison.Ordinal);
+        await first.DisposeStarted.WaitAsync(TestTimeout);
+        await second.DisposeStarted.WaitAsync(TestTimeout);
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
@@ -518,8 +560,7 @@ public sealed partial class WorkerChannelRegistryTests
             TimeProvider.System,
             NullLogger<RuntimeDrainManager>.Instance);
 
-        RuntimeDrainReceipt receipt = manager.BeginDrain(
-            RuntimeDrainMode.Immediate);
+        RuntimeDrainReceipt receipt = manager.BeginDrain(RuntimeDrainMode.Immediate);
 
         Assert.Equal(RuntimeDrainMode.Immediate, receipt.DrainMode);
         Assert.False(
@@ -655,5 +696,53 @@ public sealed partial class WorkerChannelRegistryTests
         await registry.DisposeAsync();
         Assert.Equal(1, selected.DisposeCount);
         Assert.Equal(1, Interlocked.CompareExchange(ref unlinkOutcomes, 0, 0));
+    }
+
+    private sealed class SelectionAdvancingTimeProvider : TimeProvider
+    {
+        private readonly FakeTimeProvider _clock = new();
+        private readonly Lock _lock = new();
+        private TimeSpan _advanceAmount;
+        private bool _armed;
+        private int _timestampReads;
+
+        public override long TimestampFrequency => _clock.TimestampFrequency;
+
+        public override DateTimeOffset GetUtcNow() => _clock.GetUtcNow();
+
+        public override long GetTimestamp()
+        {
+            TimeSpan advanceAmount = TimeSpan.Zero;
+            lock (_lock)
+            {
+                if (_armed && ++_timestampReads == 2)
+                {
+                    advanceAmount = _advanceAmount;
+                    _armed = false;
+                }
+            }
+
+            if (advanceAmount > TimeSpan.Zero)
+            {
+                _clock.Advance(advanceAmount);
+            }
+
+            return _clock.GetTimestamp();
+        }
+
+        public void Advance(TimeSpan amount) => _clock.Advance(amount);
+
+        public void AdvanceBetweenSelections(TimeSpan amount)
+        {
+            lock (_lock)
+            {
+                _advanceAmount = amount;
+                _timestampReads = 0;
+                _armed = true;
+            }
+        }
+
+        public override ITimer CreateTimer(TimerCallback callback, object state, TimeSpan dueTime, TimeSpan period) =>
+            _clock.CreateTimer(callback, state, dueTime, period);
     }
 }

@@ -57,52 +57,51 @@ internal sealed partial class RuntimeDrainManager : IRuntimeDrainManager, IAsync
             throw new ArgumentOutOfRangeException(nameof(drainMode), drainMode, "The Runtime drain mode is unsupported.");
         }
 
-        // Phase 1: create the operation once. CloseAdmission is idempotent and runs outside the operation lock.
-        DrainOperation operation = GetOrCreateOperation(drainMode, out bool created);
-        if (created)
-        {
-            // Select the first group before returning: Immediate selects the whole snapshot; Phased starts with its time-zero batch.
-            BeginDrainingWorkers(operation, drainMode is RuntimeDrainMode.Immediate ? operation.AllWorkerIds : operation.PhasedSteps[0].WorkerIds);
-            if (drainMode is RuntimeDrainMode.Phased)
-            {
-                lock (_operationLock)
-                {
-                    if (_disposeTask is null && operation.PhasedSteps.Count > 1)
-                    {
-                        _scheduleTask = RunPhasedScheduleAsync(operation);
-                    }
-
-                    operation.Failure?.Throw();
-                }
-            }
-
-            Log.Accepted(_logger, drainMode, operation.AcceptedAtUtc);
-            return operation.CreateReceipt();
-        }
-
-        // Phase 2: replay, reject, or escalate an existing operation.
+        DrainOperation operation;
+        RuntimeDrainReceipt receipt;
+        bool created = false;
+        bool escalated = false;
+        // Selection is synchronous and irreversible; serialize it with the mode and failure state.
         lock (_operationLock)
         {
             ObjectDisposedException.ThrowIf(_disposeTask is not null, this);
-            operation.Failure?.Throw();
-            if (operation.ActiveMode == drainMode)
+            if (_operation is not null)
             {
-                return operation.CreateReceipt();
+                operation = _operation;
+                receipt = ResolveExistingOperationLocked(operation, drainMode, out escalated);
             }
-
-            if (operation.ActiveMode is RuntimeDrainMode.Immediate)
+            else
             {
-                throw new RuntimeDrainConflictException("The Runtime is already draining with the Immediate mode.");
-            }
+                RuntimeDrainStart start = _workerManager.CloseAdmission();
+                operation = new(drainMode, _timeProvider.GetUtcNow(), _timeProvider.GetTimestamp(), start, _shutdownSource.Token);
+                _operation = operation;
+                created = true;
 
-            operation.ActiveMode = RuntimeDrainMode.Immediate;
-            operation.ScheduleCancellation.Cancel();
+                // Immediate selects the whole snapshot; Phased starts with its time-zero batch.
+                IReadOnlyList<string> workerIds = drainMode is RuntimeDrainMode.Immediate
+                    ? operation.AllWorkerIds
+                    : operation.PhasedSteps[0].WorkerIds;
+                BeginDrainingWorkersLocked(operation, workerIds);
+                if (drainMode is RuntimeDrainMode.Phased && operation.PhasedSteps.Count > 1)
+                {
+                    _scheduleTask = RunPhasedScheduleAsync(operation);
+                    operation.Failure?.Throw();
+                }
+
+                receipt = operation.CreateReceipt();
+            }
         }
 
-        // Selection is idempotent, so escalation selects the whole snapshot.
-        BeginDrainingWorkers(operation, operation.AllWorkerIds);
-        Log.Escalated(_logger, operation.AcceptedAtUtc);
-        return operation.CreateReceipt();
+        if (created)
+        {
+            Log.Accepted(_logger, drainMode, operation.AcceptedAtUtc);
+        }
+        else if (escalated)
+        {
+            Log.Escalated(_logger, operation.AcceptedAtUtc);
+        }
+
+        return receipt;
     }
 
     /// <inheritdoc />
@@ -110,40 +109,35 @@ internal sealed partial class RuntimeDrainManager : IRuntimeDrainManager, IAsync
     {
         lock (_operationLock)
         {
-            return new(_disposeTask ??= DisposeCoreAsync());
+            return new(_disposeTask ??= DisposeCoreAsync(_scheduleTask));
         }
     }
 
-    private DrainOperation GetOrCreateOperation(RuntimeDrainMode drainMode, out bool created)
+    private RuntimeDrainReceipt ResolveExistingOperationLocked(DrainOperation operation, RuntimeDrainMode drainMode, out bool escalated)
     {
-        created = false;
-        lock (_operationLock)
+        escalated = false;
+        operation.Failure?.Throw();
+        if (operation.ActiveMode == drainMode)
         {
-            ObjectDisposedException.ThrowIf(_disposeTask is not null, this);
-            if (_operation is not null)
-            {
-                return _operation;
-            }
+            return operation.CreateReceipt();
         }
 
-        RuntimeDrainStart start = _workerManager.CloseAdmission();
-        lock (_operationLock)
+        if (operation.ActiveMode is RuntimeDrainMode.Immediate)
         {
-            ObjectDisposedException.ThrowIf(_disposeTask is not null, this);
-            if (_operation is null)
-            {
-                _operation = new(drainMode, _timeProvider.GetUtcNow(), _timeProvider.GetTimestamp(), start, _shutdownSource.Token);
-                created = true;
-            }
-
-            return _operation;
+            throw new RuntimeDrainConflictException("The Runtime is already draining with the Immediate mode.");
         }
+
+        operation.ActiveMode = RuntimeDrainMode.Immediate;
+        operation.ScheduleCancellation.Cancel();
+        BeginDrainingWorkersLocked(operation, operation.AllWorkerIds);
+        escalated = true;
+        return operation.CreateReceipt();
     }
 
-    private async Task DisposeCoreAsync()
+    private async Task DisposeCoreAsync(Task scheduleTask)
     {
         await _shutdownSource.CancelAsync().ConfigureAwait(false);
-        await _scheduleTask.ConfigureAwait(false);
+        await scheduleTask.ConfigureAwait(false);
         _operation?.ScheduleCancellation.Dispose();
         _shutdownSource.Dispose();
     }
@@ -160,6 +154,9 @@ internal sealed partial class RuntimeDrainManager : IRuntimeDrainManager, IAsync
                     await Task.Delay(remaining, _timeProvider, operation.ScheduleCancellation.Token);
                 }
 
+                // Keep due batches from selecting workers inline when their delay has already elapsed.
+                await Task.Yield();
+
                 lock (_operationLock)
                 {
                     if (operation.ScheduleCancellation.IsCancellationRequested ||
@@ -168,9 +165,9 @@ internal sealed partial class RuntimeDrainManager : IRuntimeDrainManager, IAsync
                     {
                         return;
                     }
-                }
 
-                BeginDrainingWorkers(operation, workerIds);
+                    BeginDrainingWorkersLocked(operation, workerIds);
+                }
             }
         }
         catch (OperationCanceledException) when (operation.ScheduleCancellation.IsCancellationRequested)
@@ -189,11 +186,13 @@ internal sealed partial class RuntimeDrainManager : IRuntimeDrainManager, IAsync
                 }
             }
 
+            // Defer logging so a synchronous scheduling failure never logs under the operation lock.
+            await Task.Yield();
             Log.ScheduleFailed(_logger, exception);
         }
     }
 
-    private void BeginDrainingWorkers(DrainOperation operation, IReadOnlyList<string> workerIds)
+    private void BeginDrainingWorkersLocked(DrainOperation operation, IReadOnlyList<string> workerIds)
     {
         try
         {
@@ -202,11 +201,7 @@ internal sealed partial class RuntimeDrainManager : IRuntimeDrainManager, IAsync
         catch (Exception exception)
         {
             // Selection can partially drain a batch; later requests replay the failure instead of selecting again.
-            lock (_operationLock)
-            {
-                operation.Failure ??= ExceptionDispatchInfo.Capture(exception);
-            }
-
+            operation.Failure ??= ExceptionDispatchInfo.Capture(exception);
             throw;
         }
     }
@@ -243,8 +238,10 @@ internal sealed partial class RuntimeDrainManager : IRuntimeDrainManager, IAsync
 
         public long AcceptedTimestamp { get; } = acceptedTimestamp;
 
+        // Phased selects workers in batches. Escalation sets Immediate before selecting all remaining workers.
         public RuntimeDrainMode ActiveMode { get; set; } = activeMode;
 
+        // The first selection or scheduling failure is replayed without retrying a potentially partial selection.
         public ExceptionDispatchInfo Failure { get; set; }
 
         public IReadOnlyList<string> AllWorkerIds { get; } = [.. start.NonHttpWorkerIds, .. start.HttpWorkerIds];

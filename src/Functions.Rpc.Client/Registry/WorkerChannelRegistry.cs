@@ -294,7 +294,7 @@ internal sealed partial class WorkerChannelRegistry :
     {
         ArgumentNullException.ThrowIfNull(workerIds);
 
-        List<(string WorkerId, RpcClientWorkerChannel Channel, Task DrainTask, bool DrainStarted)> selections = [];
+        List<(string WorkerId, RpcClientWorkerChannel Channel, Task DrainTask, bool DrainStarted, long SelectedTimestamp)> selections = [];
         lock (_stateLock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -310,7 +310,8 @@ internal sealed partial class WorkerChannelRegistry :
                     slot.Channel is { } channel &&
                     channel.TryBeginRuntimeDrain(out Task drainTask, out bool drainStarted))
                 {
-                    selections.Add((workerId, channel, drainTask, drainStarted));
+                    long selectedTimestamp = _timeProvider.GetTimestamp();
+                    selections.Add((workerId, channel, drainTask, drainStarted, selectedTimestamp));
                 }
             }
 
@@ -325,7 +326,7 @@ internal sealed partial class WorkerChannelRegistry :
         // because scale-in and idle retirement already own the unlink of drains they began.
         foreach (var selection in selections)
         {
-            _ = EnforceRuntimeDeadlineAsync(selection.WorkerId, selection.Channel, selection.DrainTask);
+            _ = EnforceRuntimeDeadlineAsync(selection.WorkerId, selection.Channel, selection.DrainTask, selection.SelectedTimestamp);
             if (selection.DrainStarted)
             {
                 _ = ObserveDrainAndUnlinkAsync(selection.WorkerId, selection.Channel, selection.DrainTask, runtimeDrain: true);
@@ -335,6 +336,9 @@ internal sealed partial class WorkerChannelRegistry :
 
     private async Task ObserveDrainAndUnlinkAsync(string workerId, RpcClientWorkerChannel channel, Task drainTask, bool runtimeDrain = false)
     {
+        // Keep immediate drain completion and cleanup off the synchronous selection call stack.
+        await Task.Yield();
+
         try
         {
             await DrainAndUnlinkAsync(workerId, channel, drainTask, runtimeDrain);
@@ -348,11 +352,16 @@ internal sealed partial class WorkerChannelRegistry :
         }
     }
 
-    private async Task EnforceRuntimeDeadlineAsync(string workerId, RpcClientWorkerChannel channel, Task drainTask)
+    private async Task EnforceRuntimeDeadlineAsync(string workerId, RpcClientWorkerChannel channel, Task drainTask, long selectedTimestamp)
     {
+        // Keep an already-expired deadline from shutting down the channel on the synchronous selection call stack.
+        await Task.Yield();
+
         try
         {
-            await drainTask.WaitAsync(_runtimeDrainGracePeriod, _timeProvider, _shutdownSource.Token);
+            TimeSpan remaining = _runtimeDrainGracePeriod - _timeProvider.GetElapsedTime(selectedTimestamp);
+            await drainTask.WaitAsync(
+                remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero, _timeProvider, _shutdownSource.Token);
         }
         catch (TimeoutException)
         {

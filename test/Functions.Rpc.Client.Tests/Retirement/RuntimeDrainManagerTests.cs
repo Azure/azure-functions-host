@@ -216,10 +216,122 @@ public sealed class RuntimeDrainManagerTests
         }))).WaitAsync(TimeSpan.FromSeconds(5));
         time.Advance(TimeSpan.FromHours(2));
 
-        Assert.Same(failure, Assert.Throws<InvalidOperationException>(() => manager.BeginDrain(initialMode)));
+        InvalidOperationException finalFailure = Assert.Throws<InvalidOperationException>(
+            () => manager.BeginDrain(initialMode));
+        Assert.Same(failure, finalFailure);
         Assert.InRange(selected.Count, 1, 5);
         workers.Verify(value => value.CloseAdmission(), Times.Once);
         workers.Verify(value => value.BeginDrainingWorkers(It.IsAny<IReadOnlyList<string>>()), Times.Exactly(failOnSelection));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConcurrentReplayDuringInitialSelection_WaitsForSelectionResult(bool failSelection)
+    {
+        FakeTimeProvider time = new();
+        InvalidOperationException failure = new("Initial selection failed.");
+        TaskCompletionSource selectionEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource replayStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using ManualResetEventSlim finishSelection = new();
+        Mock<IRuntimeDrainWorkerManager> workers = new(MockBehavior.Strict);
+        workers.Setup(value => value.CloseAdmission()).Returns(new RuntimeDrainStart(["non-http-1"], ["http-1"]));
+        workers.Setup(value => value.BeginDrainingWorkers(It.IsAny<IReadOnlyList<string>>()))
+            .Callback(() =>
+            {
+                selectionEntered.TrySetResult();
+                Assert.True(finishSelection.Wait(TimeSpan.FromSeconds(5)));
+                if (failSelection)
+                {
+                    throw failure;
+                }
+            });
+        await using RuntimeDrainManager manager = new(
+            workers.Object, Mock.Of<IHostApplicationLifetime>(), time, NullLogger<RuntimeDrainManager>.Instance);
+
+        Task<RuntimeDrainReceipt> initial = Task.Run(() => manager.BeginDrain(RuntimeDrainMode.Phased));
+        await selectionEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Task<RuntimeDrainReceipt> replay = Task.Run(() =>
+        {
+            replayStarted.TrySetResult();
+            return manager.BeginDrain(RuntimeDrainMode.Phased);
+        });
+        await replayStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        finishSelection.Set();
+
+        if (failSelection)
+        {
+            Assert.Same(failure, await Assert.ThrowsAsync<InvalidOperationException>(() => initial));
+            Assert.Same(failure, await Assert.ThrowsAsync<InvalidOperationException>(() => replay));
+        }
+        else
+        {
+            RuntimeDrainReceipt initialReceipt = await initial.WaitAsync(TimeSpan.FromSeconds(5));
+            RuntimeDrainReceipt replayReceipt = await replay.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(initialReceipt, replayReceipt);
+        }
+
+        workers.Verify(value => value.CloseAdmission(), Times.Once);
+        workers.Verify(value => value.BeginDrainingWorkers(It.IsAny<IReadOnlyList<string>>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConcurrentImmediateReplayDuringEscalation_WaitsForSelectionResult(bool failSelection)
+    {
+        FakeTimeProvider time = new();
+        InvalidOperationException failure = new("Immediate selection failed.");
+        TaskCompletionSource escalationEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource replayStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using ManualResetEventSlim finishEscalation = new();
+        int selectionCount = 0;
+        Mock<IRuntimeDrainWorkerManager> workers = new(MockBehavior.Strict);
+        workers.Setup(value => value.CloseAdmission()).Returns(new RuntimeDrainStart(
+            ["non-http-1", "non-http-2", "non-http-3", "non-http-4", "non-http-5"], ["http-1"]));
+        workers.Setup(value => value.BeginDrainingWorkers(It.IsAny<IReadOnlyList<string>>()))
+            .Callback(() =>
+            {
+                if (Interlocked.Increment(ref selectionCount) == 2)
+                {
+                    escalationEntered.TrySetResult();
+                    Assert.True(finishEscalation.Wait(TimeSpan.FromSeconds(5)));
+                    if (failSelection)
+                    {
+                        throw failure;
+                    }
+                }
+            });
+        await using RuntimeDrainManager manager = new(
+            workers.Object, Mock.Of<IHostApplicationLifetime>(), time, NullLogger<RuntimeDrainManager>.Instance);
+        RuntimeDrainReceipt phased = manager.BeginDrain(RuntimeDrainMode.Phased);
+
+        Task<RuntimeDrainReceipt> escalation = Task.Run(() => manager.BeginDrain(RuntimeDrainMode.Immediate));
+        await escalationEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Task<RuntimeDrainReceipt> replay = Task.Run(() =>
+        {
+            replayStarted.TrySetResult();
+            return manager.BeginDrain(RuntimeDrainMode.Immediate);
+        });
+        await replayStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        finishEscalation.Set();
+
+        if (failSelection)
+        {
+            Assert.Same(failure, await Assert.ThrowsAsync<InvalidOperationException>(() => escalation));
+            Assert.Same(failure, await Assert.ThrowsAsync<InvalidOperationException>(() => replay));
+        }
+        else
+        {
+            RuntimeDrainReceipt escalationReceipt = await escalation.WaitAsync(TimeSpan.FromSeconds(5));
+            RuntimeDrainReceipt replayReceipt = await replay.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(RuntimeDrainMode.Immediate, escalationReceipt.DrainMode);
+            Assert.Equal(phased.AcceptedAtUtc, escalationReceipt.AcceptedAtUtc);
+            Assert.Equal(escalationReceipt, replayReceipt);
+        }
+
+        workers.Verify(value => value.CloseAdmission(), Times.Once);
+        workers.Verify(value => value.BeginDrainingWorkers(It.IsAny<IReadOnlyList<string>>()), Times.Exactly(2));
     }
 
     [Theory]
@@ -230,6 +342,7 @@ public sealed class RuntimeDrainManagerTests
         FakeTimeProvider time = new();
         InvalidOperationException failure = new("Scheduling failed.");
         int timerCount = 0;
+        TaskCompletionSource firstTimerStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         Mock<TimeProvider> timeProvider = new();
         timeProvider.Setup(value => value.GetUtcNow()).Returns(time.GetUtcNow);
         timeProvider.Setup(value => value.GetTimestamp()).Returns(time.GetTimestamp);
@@ -238,7 +351,9 @@ public sealed class RuntimeDrainManagerTests
                 It.IsAny<TimerCallback>(), It.IsAny<object>(), It.IsAny<TimeSpan>(), It.IsAny<TimeSpan>()))
             .Returns<TimerCallback, object, TimeSpan, TimeSpan>((callback, state, dueTime, period) =>
             {
-                if (++timerCount == failOnTimer)
+                int currentTimer = ++timerCount;
+                firstTimerStarted.TrySetResult();
+                if (currentTimer == failOnTimer)
                 {
                     throw failure;
                 }
@@ -259,6 +374,7 @@ public sealed class RuntimeDrainManagerTests
         else
         {
             manager.BeginDrain(RuntimeDrainMode.Phased);
+            await firstTimerStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
             time.Advance(TimeSpan.FromSeconds(10));
         }
 
@@ -323,6 +439,7 @@ public sealed class RuntimeDrainManagerTests
         TaskCompletionSource callbackEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         using ManualResetEventSlim finishCallback = new();
         Mock<ITimer> timer = new();
+        TaskCompletionSource timerCreated = new(TaskCreationOptions.RunContinuationsAsynchronously);
         timer.Setup(value => value.Dispose()).Callback(() =>
         {
             callbackEntered.TrySetResult();
@@ -331,6 +448,7 @@ public sealed class RuntimeDrainManagerTests
         Mock<TimeProvider> time = new() { CallBase = true };
         time.Setup(value => value.CreateTimer(
                 It.IsAny<TimerCallback>(), It.IsAny<object>(), It.IsAny<TimeSpan>(), It.IsAny<TimeSpan>()))
+            .Callback<TimerCallback, object, TimeSpan, TimeSpan>((_, _, _, _) => timerCreated.TrySetResult())
             .Returns(timer.Object);
         Mock<IRuntimeDrainWorkerManager> workers = new(MockBehavior.Strict);
         workers.Setup(value => value.CloseAdmission()).Returns(new RuntimeDrainStart(
@@ -339,15 +457,14 @@ public sealed class RuntimeDrainManagerTests
         await using RuntimeDrainManager manager = new(
             workers.Object, Mock.Of<IHostApplicationLifetime>(), time.Object, NullLogger<RuntimeDrainManager>.Instance);
         manager.BeginDrain(RuntimeDrainMode.Phased);
+        await timerCreated.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
         Task disposal = manager.DisposeAsync().AsTask();
         try
         {
             await callbackEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            await Task.Run(() =>
-            {
-                Assert.Throws<ObjectDisposedException>(() => manager.BeginDrain(RuntimeDrainMode.Immediate));
-            }).WaitAsync(TimeSpan.FromSeconds(5));
+            await Task.Run(() => Assert.Throws<ObjectDisposedException>(() => manager.BeginDrain(RuntimeDrainMode.Immediate)))
+                .WaitAsync(TimeSpan.FromSeconds(5));
             Assert.False(disposal.IsCompleted);
         }
         finally

@@ -27,18 +27,11 @@ public sealed class RuntimeDrainEndpointBehaviorTests
         DateTimeOffset acceptedAtUtc =
             new(2026, 10, 31, 7, 0, 0, TimeSpan.Zero);
         Mock<IRuntimeDrainManager> manager = new(MockBehavior.Strict);
-        manager.SetupSequence(
-                value => value.BeginDrain(RuntimeDrainMode.Phased))
-            .Returns(new RuntimeDrainReceipt(
-                RuntimeDrainMode.Phased,
-                acceptedAtUtc))
-            .Throws(new RuntimeDrainConflictException(
-                "The Runtime is already draining with the Immediate mode."));
-        manager.Setup(
-                value => value.BeginDrain(RuntimeDrainMode.Immediate))
-            .Returns(new RuntimeDrainReceipt(
-                RuntimeDrainMode.Immediate,
-                acceptedAtUtc));
+        manager.SetupSequence(value => value.BeginDrain(RuntimeDrainMode.Phased))
+            .Returns(new RuntimeDrainReceipt(RuntimeDrainMode.Phased, acceptedAtUtc))
+            .Throws(new RuntimeDrainConflictException("The Runtime is already draining with the Immediate mode."));
+        manager.Setup(value => value.BeginDrain(RuntimeDrainMode.Immediate))
+            .Returns(new RuntimeDrainReceipt(RuntimeDrainMode.Immediate, acceptedAtUtc));
         await using WorkerLinkTestHost host =
             await WorkerLinkTestHost.StartAsync(
                 timeout.Token,
