@@ -120,6 +120,7 @@ internal static partial class WorkerProxyApplication
         builder.Services.AddSingleton<TokenServiceProxyService>();
         builder.Services.AddSingleton<TokenServiceProxyMiddleware>();
         builder.Services.AddSingleton<WorkerPodStateManager>();
+        builder.Services.AddHostedService<NeverLinkedTimeoutService>();
         builder.Services.ConfigureHttpJsonOptions(options =>
             options.SerializerOptions.TypeInfoResolverChain.Insert(0, WorkerProxyJsonContext.Default));
         builder.Services.AddSingleton<WorkerProxyEndpointConfiguration>();
