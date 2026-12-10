@@ -224,6 +224,7 @@ Simulation routes live under `/simulate`, so they are never confused with the re
 
 > [!NOTE]
 > In `project-placeholder-manual`, nothing is assigned or linked until you send the requests. Wait until every resource is **Running** in the dashboard, then send the numbered requests (1 to 4) in the order they appear in the file. If assign returns `503`, the sample worker has not connected yet; retry it before moving on. The requests marked *Optional* can be sent at any time.
+> This profile sets `WorkerProxy:NeverLinkedTimeout=00:00:00` for manual debugging, so the proxy does not self-remove while you step through assignment and link. Override `ComputeSeparation__NeverLinkedTimeout` (or `ComputeSeparation__SecondWorker__NeverLinkedTimeout`) to re-enable timeout behavior.
 
 ### Add a second worker after startup
 

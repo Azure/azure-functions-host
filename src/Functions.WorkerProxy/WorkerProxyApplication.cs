@@ -110,6 +110,9 @@ internal static partial class WorkerProxyApplication
         builder.Logging.AddFilter<OpenTelemetryLoggerProvider>(
             WorkerProxyLogExporter.AssignmentCategory,
             LogLevel.Information);
+        builder.Logging.AddFilter<OpenTelemetryLoggerProvider>(
+            WorkerProxyLogExporter.PodStateManagerCategory,
+            LogLevel.Information);
         builder.Services.AddSingleton<TimeProvider>(TimeProvider.System);
         builder.Services.AddSingleton<IValidateOptions<TokenServiceProxyWorkerOptions>, TokenServiceProxyOptionsValidator<TokenServiceProxyWorkerOptions>>();
         builder.Services.AddSingleton<IValidateOptions<TokenServiceProxyWorkerOptions>, TokenServiceProxyWorkerOptionsValidator>();

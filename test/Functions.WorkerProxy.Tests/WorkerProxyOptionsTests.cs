@@ -46,7 +46,7 @@ public class WorkerProxyOptionsTests
     }
 
     [Theory]
-    [InlineData(nameof(WorkerProxyOptions.NeverLinkedTimeout), "00:00:00")]
+    [InlineData(nameof(WorkerProxyOptions.NeverLinkedTimeout), "-00:00:01")]
     [InlineData(nameof(WorkerProxyOptions.NeverLinkedTimeout), "50.00:00:00")]
     [InlineData(nameof(WorkerProxyOptions.ManagementPort), "-1")]
     [InlineData(nameof(WorkerProxyOptions.RuntimeGrpcPort), "65536")]
@@ -85,6 +85,14 @@ public class WorkerProxyOptionsTests
         Assert.Equal(0, options.RuntimeGrpcPort);
         Assert.Equal(0, options.WorkerGrpcPort);
         Assert.Equal(0, options.HttpPort);
+    }
+
+    [Fact]
+    public void Options_AllowDisabledNeverLinkedTimeout()
+    {
+        WorkerProxyOptions options = GetOptions("--WorkerProxy:NeverLinkedTimeout", "00:00:00");
+
+        Assert.Equal(TimeSpan.Zero, options.NeverLinkedTimeout);
     }
 
     private static WorkerProxyOptions GetOptions(params string[] args)

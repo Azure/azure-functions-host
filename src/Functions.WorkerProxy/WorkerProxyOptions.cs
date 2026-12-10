@@ -26,6 +26,7 @@ internal sealed class WorkerProxyOptions
 
     /// <summary>
     /// Gets or sets the fixed lifetime for completing the first accepted Runtime Link.
+    /// Set to <see cref="TimeSpan.Zero"/> to disable never-linked cleanup for local/manual flows.
     /// </summary>
     public TimeSpan NeverLinkedTimeout { get; set; } = TimeSpan.FromMinutes(5);
 

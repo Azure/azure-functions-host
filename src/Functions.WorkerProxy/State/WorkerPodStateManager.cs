@@ -5,6 +5,8 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
 namespace Azure.Functions.WorkerProxy.State;
@@ -19,19 +21,22 @@ namespace Azure.Functions.WorkerProxy.State;
 /// All state decisions and snapshot replacements share one lock, including assignment racing with termination.
 /// Readers can retain a snapshot after releasing the lock because subsequent transitions replace rather than mutate it.
 /// </remarks>
-internal sealed class WorkerPodStateManager
+internal sealed partial class WorkerPodStateManager
 {
     private static readonly TimeSpan PollTimeout = TimeSpan.FromSeconds(60);
     private readonly Lock _stateLock = new();
     private readonly HashSet<TaskCompletionSource<WorkerPodState>> _waiters = [];
     private readonly TaskCompletionSource<WorkerAssignment> _assigned = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TimeProvider _timeProvider;
+    private readonly ILogger<WorkerPodStateManager> _logger;
     private readonly TimeSpan _neverLinkedTimeout;
     private readonly long _startupTimestamp;
-    private readonly TaskCompletionSource _runtimeLinkAccepted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource _neverLinkedSettled = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private WorkerPodState _state;
     private WorkerAssignment? _assignment;
     private NeverLinkedOutcome _neverLinkedOutcome;
+    private bool _neverLinkedRemovalLogPending;
+    private TimeSpan _neverLinkedRemovalElapsed;
     private bool _applicationStopping;
 
     // High-water mark for accepted or terminated sessions, including sessions that never had a worker.
@@ -45,17 +50,35 @@ internal sealed class WorkerPodStateManager
     /// <param name="options">The worker proxy configuration containing the pod identity and never-linked timeout.</param>
     /// <param name="timeProvider">The clock used for startup time, the never-linked deadline, and state-poll deadlines.</param>
     public WorkerPodStateManager(IOptions<WorkerProxyOptions> options, TimeProvider timeProvider)
+        : this(options, timeProvider, NullLogger<WorkerPodStateManager>.Instance)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="WorkerPodStateManager"/> class.
+    /// </summary>
+    /// <param name="options">The worker proxy configuration containing the pod identity and never-linked timeout.</param>
+    /// <param name="timeProvider">The clock used for startup time, the never-linked deadline, and state-poll deadlines.</param>
+    /// <param name="logger">The logger used for deadline transition diagnostics.</param>
+    public WorkerPodStateManager(IOptions<WorkerProxyOptions> options, TimeProvider timeProvider, ILogger<WorkerPodStateManager> logger)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(timeProvider);
+        ArgumentNullException.ThrowIfNull(logger);
 
         string podName = options.Value.PodName;
         ArgumentException.ThrowIfNullOrWhiteSpace(podName);
 
         _timeProvider = timeProvider;
+        _logger = logger;
         _neverLinkedTimeout = options.Value.NeverLinkedTimeout;
         _startupTimestamp = timeProvider.GetTimestamp();
         _state = WorkerPodState.CreateUnassigned(podName, timeProvider.GetUtcNow());
+        if (_neverLinkedTimeout == TimeSpan.Zero)
+        {
+            _neverLinkedOutcome = NeverLinkedOutcome.RuntimeLinkAccepted;
+            _neverLinkedSettled.TrySetResult();
+        }
     }
 
     private enum NeverLinkedOutcome
@@ -282,6 +305,11 @@ internal sealed class WorkerPodStateManager
 
         lock (_stateLock)
         {
+            if (_applicationStopping)
+            {
+                return false;
+            }
+
             if (sessionId < _lastSessionId ||
                 _state.AssignmentState is WorkerAssignmentState.Failed or WorkerAssignmentState.Terminated ||
                 _state.RemovalRequested)
@@ -296,16 +324,21 @@ internal sealed class WorkerPodStateManager
                 return false;
             }
 
-            if (_neverLinkedOutcome == NeverLinkedOutcome.Pending &&
+            if (_neverLinkedTimeout > TimeSpan.Zero &&
+                _neverLinkedOutcome == NeverLinkedOutcome.Pending &&
                 _timeProvider.GetElapsedTime(_startupTimestamp) >= _neverLinkedTimeout)
             {
-                SelectRemovalRequestedLocked();
+                _neverLinkedRemovalLogPending = TrySelectRemovalRequestedLocked();
+                if (_neverLinkedRemovalLogPending)
+                {
+                    _neverLinkedRemovalElapsed = _timeProvider.GetElapsedTime(_startupTimestamp);
+                }
             }
 
             if (_neverLinkedOutcome == NeverLinkedOutcome.Pending)
             {
                 _neverLinkedOutcome = NeverLinkedOutcome.RuntimeLinkAccepted;
-                _runtimeLinkAccepted.TrySetResult();
+                _neverLinkedSettled.TrySetResult();
             }
 
             if (_neverLinkedOutcome != NeverLinkedOutcome.RuntimeLinkAccepted)
@@ -323,7 +356,6 @@ internal sealed class WorkerPodStateManager
                 Revision = checked(_state.Revision + 1),
                 RuntimeIdentity = identity
             });
-
             return true;
         }
     }
@@ -421,6 +453,12 @@ internal sealed class WorkerPodStateManager
                 // Preserve assignment identity so equivalent retries report termination and different assignments still conflict.
                 AssignmentState = assignmentState
             });
+            if (_state.RemovalRequested && _neverLinkedOutcome == NeverLinkedOutcome.Pending)
+            {
+                _neverLinkedOutcome = NeverLinkedOutcome.RemovalRequested;
+                _neverLinkedSettled.TrySetResult();
+            }
+
             return true;
         }
     }
@@ -439,6 +477,12 @@ internal sealed class WorkerPodStateManager
 
             _assignment = null;
             _assignmentClaimed = 0;
+            if (_neverLinkedOutcome == NeverLinkedOutcome.Pending)
+            {
+                _neverLinkedOutcome = NeverLinkedOutcome.RemovalRequested;
+                _neverLinkedSettled.TrySetResult();
+            }
+
             UpdateStateAndNotifyWaitersLocked(_state with
             {
                 Revision = checked(_state.Revision + 1),
@@ -525,29 +569,64 @@ internal sealed class WorkerPodStateManager
     /// </summary>
     public async Task WatchNeverLinkedAsync(CancellationToken cancellationToken)
     {
+        if (_neverLinkedTimeout == TimeSpan.Zero)
+        {
+            return;
+        }
+
         while (true)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            TimeSpan remaining;
+            TimeSpan remaining = default;
+            bool deadlineExpired = false;
+            bool returnNow = false;
+            bool waitForSettlement = false;
+            TimeSpan deadlineElapsed = default;
             lock (_stateLock)
             {
-                if (_neverLinkedOutcome != NeverLinkedOutcome.Pending)
+                if (_applicationStopping || _neverLinkedOutcome != NeverLinkedOutcome.Pending)
                 {
-                    return;
+                    deadlineExpired = TryConsumeNeverLinkedRemovalLogPendingLocked(out deadlineElapsed);
+                    returnNow = true;
                 }
-
-                remaining = _neverLinkedTimeout - _timeProvider.GetElapsedTime(_startupTimestamp);
-                if (remaining <= TimeSpan.Zero)
+                else
                 {
-                    SelectRemovalRequestedLocked();
-                    return;
+                    remaining = _neverLinkedTimeout - _timeProvider.GetElapsedTime(_startupTimestamp);
+                    if (remaining <= TimeSpan.Zero)
+                    {
+                        deadlineExpired = TrySelectRemovalRequestedLocked();
+                        if (deadlineExpired)
+                        {
+                            deadlineElapsed = _timeProvider.GetElapsedTime(_startupTimestamp);
+                        }
+
+                        returnNow = true;
+                    }
+                    else
+                    {
+                        waitForSettlement = true;
+                    }
                 }
             }
 
+            if (deadlineExpired)
+            {
+                Log.NeverLinkedDeadlineExpired(_logger, _neverLinkedTimeout, deadlineElapsed);
+            }
+
+            if (returnNow)
+            {
+                return;
+            }
+
+            if (!waitForSettlement)
+            {
+                continue;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
             try
             {
-                await _runtimeLinkAccepted.Task.WaitAsync(remaining, _timeProvider, cancellationToken).ConfigureAwait(false);
-                return;
+                await _neverLinkedSettled.Task.WaitAsync(remaining, _timeProvider, cancellationToken).ConfigureAwait(false);
             }
             catch (TimeoutException)
             {
@@ -556,14 +635,20 @@ internal sealed class WorkerPodStateManager
         }
     }
 
-    private void SelectRemovalRequestedLocked()
+    private bool TrySelectRemovalRequestedLocked()
     {
+        if (_applicationStopping)
+        {
+            return false;
+        }
+
         if (_neverLinkedOutcome == NeverLinkedOutcome.Pending)
         {
             _neverLinkedOutcome = NeverLinkedOutcome.RemovalRequested;
+            _neverLinkedSettled.TrySetResult();
             if (_state.RemovalRequested)
             {
-                return;
+                return false;
             }
 
             UpdateStateAndNotifyWaitersLocked(_state with
@@ -572,7 +657,25 @@ internal sealed class WorkerPodStateManager
                 RemovalRequested = true,
                 MaxHttpConcurrency = 0
             });
+
+            return true;
         }
+
+        return false;
+    }
+
+    private bool TryConsumeNeverLinkedRemovalLogPendingLocked(out TimeSpan elapsed)
+    {
+        elapsed = default;
+        if (!_neverLinkedRemovalLogPending)
+        {
+            return false;
+        }
+
+        elapsed = _neverLinkedRemovalElapsed;
+        _neverLinkedRemovalLogPending = false;
+        _neverLinkedRemovalElapsed = default;
+        return true;
     }
 
     /// <summary>
@@ -607,5 +710,11 @@ internal sealed class WorkerPodStateManager
         }
 
         _waiters.Clear();
+    }
+
+    private static partial class Log
+    {
+        [LoggerMessage(0, LogLevel.Warning, "Never-linked deadline expired after {timeout} (elapsed {elapsed}); publishing pod removal.", EventName = "NeverLinkedDeadlineExpired")]
+        public static partial void NeverLinkedDeadlineExpired(ILogger logger, TimeSpan timeout, TimeSpan elapsed);
     }
 }

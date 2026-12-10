@@ -13,7 +13,7 @@ This deadline does not wait for the customer Worker connection, `StartStream`,
 ## Behavior
 
 - WorkerProxy starts one non-resetting deadline when its pod state is created, five minutes by default.
-- `WorkerProxy:NeverLinkedTimeout` can override the duration before startup.
+- `WorkerProxy:NeverLinkedTimeout` can override the duration before startup. `00:00:00` disables the watchdog.
 - The first accepted Runtime-facing FunctionRpc stream completes the deadline permanently.
 - Expiry publishes sticky `RemovalRequested` through `POST /admin/infra/instanceState`.
 - Removal closes new Runtime and Worker FunctionRpc admission, withdraws worker readiness, and blocks HTTP
@@ -27,8 +27,9 @@ This deadline does not wait for the customer Worker connection, `StartStream`,
 The deadline uses `TimeProvider`'s monotonic timestamp. Configuration reload, worker activity, and
 assignment do not reset or complete it.
 
-Removal does not cancel already attached streams or an HTTP request already being forwarded. Those
-operations end when their existing transport ends or Legion deletes the pod.
+Removal does not cancel already attached streams or an HTTP request already being forwarded. An already attached
+worker that sends its first `StartStream` after expiry is rejected by pod-state admission and faults at relay
+validation. Other in-flight operations end when their existing transport ends or Legion deletes the pod.
 
 ## Rollout dependency
 

@@ -188,12 +188,18 @@ public partial class FunctionRpcRelayTests
 
         await WaitForLogAsync(() => eventGenerator.ProxyRecords.Count(record =>
             string.Equals(record.EventName, "AttachmentRejected", StringComparison.Ordinal)) == 2, timeout.Token);
+        await WaitForLogAsync(() => eventGenerator.ProxyRecords.Count(record =>
+            string.Equals(record.EventName, "NeverLinkedDeadlineExpired", StringComparison.Ordinal)) == 1, timeout.Token);
         Assert.All(eventGenerator.ProxyRecords.Where(record =>
             string.Equals(record.EventName, "AttachmentRejected", StringComparison.Ordinal)), record =>
         {
             Assert.Equal(LogLevel.Warning, record.Level);
             Assert.Contains(nameof(FunctionRpcRelayAttachmentFailure.PodStateRejected), record.Message, StringComparison.Ordinal);
         });
+        CapturedProxyLog timeoutRecord = Assert.Single(eventGenerator.ProxyRecords, record =>
+            string.Equals(record.EventName, "NeverLinkedDeadlineExpired", StringComparison.Ordinal));
+        Assert.Equal(LogLevel.Warning, timeoutRecord.Level);
+        Assert.Equal(WorkerProxyLogExporter.PodStateManagerCategory, timeoutRecord.Source);
         Assert.Equal(
             WorkerStatus.RemovalRequested,
             (await ReadManagementStateAsync(management, timeout.Token)).Status);
@@ -309,12 +315,15 @@ public partial class FunctionRpcRelayTests
         FunctionRpcRelay relay = factory.Services.GetRequiredService<FunctionRpcRelay>();
         using CancellationTokenSource timeout = new(TestTimeout);
         using HttpClient management = factory.CreateWorkerProxyClient();
-        await clock.WaitForTimerAsync(timeout.Token);
+        ControlledTimeProvider.ManualTimer timer = await clock.WaitForTimerAsync(timeout.Token);
+        Assert.Equal(TimeSpan.FromMinutes(5), timer.DueTime);
+        Assert.Equal(Timeout.InfiniteTimeSpan, timer.Period);
         WorkerOriginState initial = await ReadManagementStateAsync(management, timeout.Token);
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
 
         await runtime.WriteAsync(CreateMessage("runtime-link"), timeout.Token);
         await WaitForAttachmentAsync(relay, FunctionRpcRelaySide.Runtime, timeout.Token);
+        await clock.WaitForTimerDisposedAsync(timeout.Token);
         clock.Advance(TimeSpan.FromMinutes(30));
         await clock.FireTimerAsync(timeout.Token);
 
@@ -322,14 +331,111 @@ public partial class FunctionRpcRelayTests
         Assert.False(factory.Services.GetRequiredService<WorkerPodStateManager>().State.RemovalRequested);
     }
 
+    [Fact]
+    public async Task NeverLinkedDeadline_WatcherUsesRemainingTimeFromStartup()
+    {
+        ControlledTimeProvider clock = new();
+        using CancellationTokenSource timeout = new(TestTimeout);
+        WorkerPodStateManager manager = new(
+            Options.Create(new WorkerProxyOptions
+            {
+                PodName = "test-pod",
+                NeverLinkedTimeout = TimeSpan.FromMinutes(5)
+            }),
+            clock);
+
+        clock.Advance(TimeSpan.FromMinutes(2));
+        Task watch = manager.WatchNeverLinkedAsync(timeout.Token);
+        ControlledTimeProvider.ManualTimer timer = await clock.WaitForTimerAsync(timeout.Token);
+        Assert.Equal(TimeSpan.FromMinutes(3), timer.DueTime);
+        Assert.Equal(Timeout.InfiniteTimeSpan, timer.Period);
+        await timeout.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => watch.WaitAsync(TestTimeout));
+    }
+
+    [Fact]
+    public async Task NeverLinkedDeadline_Disabled_AllowsStandaloneForwardingAndLateRuntimeLink()
+    {
+        ControlledTimeProvider clock = new();
+        using CancellationTokenSource timeout = new(TestTimeout);
+        await using WebApplication workerApp = await WorkerHttpForwardingTests.StartWorkerAsync(context =>
+        {
+            context.Response.StatusCode = StatusCodes.Status202Accepted;
+            return Task.CompletedTask;
+        });
+        await using WorkerProxyWebApplicationFactory factory =
+            CreateTimeoutFactory(clock, WorkerHttpForwardingTests.GetAddress(workerApp), neverLinkedTimeout: "00:00:00");
+        FunctionRpcRelay relay = factory.Services.GetRequiredService<FunctionRpcRelay>();
+        WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
+        using HttpClient forwarding = factory.CreateHttpForwardingClient();
+
+        await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
+        await worker.WriteAsync(CreateStartStream(), timeout.Token);
+        await WaitForWorkerReadyAsync(manager, timeout.Token);
+
+        clock.Advance(TimeSpan.FromHours(1));
+        using HttpResponseMessage response = await forwarding.GetAsync("/after-old-deadline", timeout.Token);
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        Assert.False(manager.State.RemovalRequested);
+
+        await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
+        await runtime.WriteAsync(CreateMessage("late-runtime"), timeout.Token);
+        await WaitForAttachmentAsync(relay, FunctionRpcRelaySide.Runtime, timeout.Token);
+        Assert.False(manager.State.RemovalRequested);
+    }
+
+    [Fact]
+    public async Task NeverLinkedDeadline_ExistingRemovalDoesNotEmitDeadlineEvent()
+    {
+        ControlledTimeProvider clock = new();
+        CapturingEventGenerator eventGenerator = new();
+        await using WorkerProxyWebApplicationFactory factory = CreateTimeoutFactory(clock, eventGenerator: eventGenerator);
+        WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
+        using CancellationTokenSource timeout = new(TestTimeout);
+
+        WorkerAssignment assignment = CreateWorkerAssignment(functionGroupName: "http", maxHttpConcurrency: 10);
+        Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(assignment));
+        Assert.True(manager.OnWorkerAttached(1));
+        Assert.True(manager.OnWorkerStartStream(1, "worker"));
+        Assert.True(manager.OnSessionTerminated(1, workerStreamFailed: true));
+        await clock.WaitForTimerDisposedAsync(timeout.Token);
+
+        Assert.DoesNotContain(eventGenerator.ProxyRecords, record =>
+            string.Equals(record.EventName, "NeverLinkedDeadlineExpired", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task NeverLinkedDeadline_WorkerAttachedButLateStartStreamIsRejected()
+    {
+        ControlledTimeProvider clock = new();
+        await using WorkerProxyWebApplicationFactory factory = CreateTimeoutFactory(clock);
+        FunctionRpcRelay relay = factory.Services.GetRequiredService<FunctionRpcRelay>();
+        WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
+        using CancellationTokenSource timeout = new(TestTimeout);
+        await clock.WaitForTimerAsync(timeout.Token);
+
+        await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
+        await WaitForAttachmentAsync(relay, FunctionRpcRelaySide.Worker, timeout.Token);
+
+        clock.Advance(TimeSpan.FromMinutes(5));
+        await clock.FireTimerAsync(timeout.Token);
+        await WaitForRemovalAsync(manager, timeout.Token);
+
+        GrpcRpcException rejection = await worker.WriteAndReadRejectionAsync(
+            CreateStartStream("late-start-stream"),
+            timeout.Token);
+        Assert.Equal(StatusCode.Unavailable, rejection.StatusCode);
+    }
+
     private static WorkerProxyWebApplicationFactory CreateTimeoutFactory(
         ControlledTimeProvider clock,
         Uri? workerHttpEndpoint = null,
-        CapturingEventGenerator? eventGenerator = null)
+        CapturingEventGenerator? eventGenerator = null,
+        string neverLinkedTimeout = "00:05:00")
     {
         Dictionary<string, string?> configuration = new()
         {
-            [$"{WorkerProxyOptions.SectionName}:{nameof(WorkerProxyOptions.NeverLinkedTimeout)}"] = "00:05:00"
+            [$"{WorkerProxyOptions.SectionName}:{nameof(WorkerProxyOptions.NeverLinkedTimeout)}"] = neverLinkedTimeout
         };
         if (workerHttpEndpoint is not null)
         {
@@ -340,7 +446,10 @@ public partial class FunctionRpcRelayTests
         return new(configuration, services =>
         {
             services.Replace(ServiceDescriptor.Singleton<WorkerPodStateManager>(provider =>
-                new(provider.GetRequiredService<IOptions<WorkerProxyOptions>>(), clock)));
+                new(
+                    provider.GetRequiredService<IOptions<WorkerProxyOptions>>(),
+                    clock,
+                    provider.GetRequiredService<ILogger<WorkerPodStateManager>>())));
             if (eventGenerator is not null)
             {
                 services.Replace(ServiceDescriptor.Singleton<IWorkerSystemEventGenerator>(eventGenerator));
@@ -380,14 +489,14 @@ public partial class FunctionRpcRelayTests
             TimeSpan period)
         {
             ArgumentNullException.ThrowIfNull(callback);
-            ManualTimer timer = new(callback, state);
+            ManualTimer timer = new(callback, state, dueTime, period);
             _timerCreated.TrySetResult(timer);
             return timer;
         }
 
         public void Advance(TimeSpan amount) => Interlocked.Add(ref _elapsedTicks, amount.Ticks);
 
-        public Task WaitForTimerAsync(CancellationToken cancellationToken) =>
+        public Task<ManualTimer> WaitForTimerAsync(CancellationToken cancellationToken) =>
             _timerCreated.Task.WaitAsync(cancellationToken);
 
         public async Task FireTimerAsync(CancellationToken cancellationToken)
@@ -396,13 +505,41 @@ public partial class FunctionRpcRelayTests
             timer.Fire();
         }
 
-        private sealed class ManualTimer(TimerCallback callback, object? state) : ITimer
+        public async Task WaitForTimerDisposedAsync(CancellationToken cancellationToken)
+        {
+            ManualTimer timer = await _timerCreated.Task.WaitAsync(cancellationToken);
+            await timer.Disposed.Task.WaitAsync(cancellationToken);
+        }
+
+        public sealed class ManualTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) : ITimer
         {
             private long _disposed;
 
-            public bool Change(TimeSpan dueTime, TimeSpan period) => Interlocked.Read(ref _disposed) == 0;
+            public TaskCompletionSource Disposed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-            public void Dispose() => Interlocked.Exchange(ref _disposed, 1);
+            public TimeSpan DueTime { get; private set; } = dueTime;
+
+            public TimeSpan Period { get; private set; } = period;
+
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                if (Interlocked.Read(ref _disposed) != 0)
+                {
+                    return false;
+                }
+
+                DueTime = dueTime;
+                Period = period;
+                return true;
+            }
+
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                {
+                    Disposed.TrySetResult();
+                }
+            }
 
             public ValueTask DisposeAsync()
             {
