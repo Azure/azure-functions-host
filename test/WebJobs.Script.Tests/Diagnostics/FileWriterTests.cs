@@ -217,11 +217,14 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
         {
             int numLogs = 10000;
             int numIterations = 3;
+            var writeTasks = new List<Task>();
             for (int i = 0; i < numIterations; i++)
             {
-                Task ignore = Task.Run(() => WriteLogs(_logFilePath, numLogs));
+                writeTasks.Add(Task.Run(() => WriteLogs(_logFilePath, numLogs)));
                 await Task.Delay(1000);
             }
+
+            await Task.WhenAll(writeTasks);
 
             DirectoryInfo directory = new DirectoryInfo(_logFilePath);
             string logFile = directory.EnumerateFiles().First().FullName;

@@ -341,26 +341,19 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
         private static async Task<string[]> ReadAllLinesSafeAsync(string logFile)
         {
             // Log files are briefly opened exclusively when FileWriter creates them,
-            // so retry a few times on IOException.
-
-            int count = 0;
-            bool success = false;
-            string[] logs = null;
-
-            while (!success && count++ < 3)
+            // so retry a few times on IOException before surfacing the failure.
+            const int maxAttempts = 3;
+            for (int attempt = 1; ; attempt++)
             {
                 try
                 {
-                    logs = ReadAllLinesShared(logFile);
-                    success = true;
+                    return ReadAllLinesShared(logFile);
                 }
-                catch (IOException)
+                catch (IOException) when (attempt < maxAttempts)
                 {
                     await Task.Delay(500);
                 }
             }
-
-            return logs;
         }
 
         public static async Task<string> ReadStreamToEnd(Stream stream)
