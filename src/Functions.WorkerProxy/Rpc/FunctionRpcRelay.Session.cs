@@ -389,6 +389,12 @@ internal sealed partial class FunctionRpcRelay
 
                     if (!stateManager.OnWorkerStartStream(id, startStream.WorkerId, applicationStopping))
                     {
+                        if (applicationStopping.IsCancellationRequested ||
+                            Interlocked.CompareExchange(ref _shutdownRequested, 0, 0) != 0)
+                        {
+                            return null;
+                        }
+
                         throw new InvalidDataException("The worker StartStream arrived after worker admission closed.");
                     }
 

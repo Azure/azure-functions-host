@@ -31,7 +31,7 @@ flowchart TD
 |---|---|
 | Unassigned pod with no Worker or a pre-`StartStream` failure | The handler can be replaced. |
 | Established Worker EOF, cancellation, read failure, or write failure | `RemovalRequested` becomes sticky. |
-| Runtime-facing stream failure | The W2 base continues to request removal; this PR does not change it. |
+| Runtime-facing stream failure | W2's sticky removal transition is unchanged. Its checkpoint now reports unhealthy and returns immediately when unchanged; the health-attribution correction is handled separately by [#12168](https://github.com/Azure/azure-functions-host/pull/12168). |
 | Planned WorkerProxy shutdown | No sticky loss-driven removal flag is set; an assigned session's existing terminal projection can still report `RemovalRequested`. |
 
 After removal, Worker readiness is withdrawn, HTTP forwarding returns 503, and new Runtime and Worker EventStreams return the existing gRPC `Unavailable` response. An equivalent retry of an existing assignment returns `WorkerTerminated`; a first assignment after an unassigned established Worker is lost returns `WorkerNotReady`. The management endpoint stays available and repeatedly publishes the same unhealthy `RemovalRequested` state.

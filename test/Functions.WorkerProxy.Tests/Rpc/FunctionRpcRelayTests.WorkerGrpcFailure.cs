@@ -269,11 +269,13 @@ public partial class FunctionRpcRelayTests
         FunctionRpcRelay relay = factory.Services.GetRequiredService<FunctionRpcRelay>();
         WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
         IHostApplicationLifetime lifetime = factory.Services.GetRequiredService<IHostApplicationLifetime>();
+        using HttpClient management = factory.CreateWorkerProxyClient();
         using CancellationTokenSource timeout = new(TestTimeout);
         await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
         using CancellationTokenRegistration registration = lifetime.ApplicationStopped.Register(() => stopped.TrySetResult());
 
         await WaitForAttachmentAsync(relay, FunctionRpcRelaySide.Worker, timeout.Token);
+        await AssignWorkerAsync(management, timeout.Token);
         lifetime.StopApplication();
         try
         {
@@ -285,6 +287,8 @@ public partial class FunctionRpcRelayTests
             Assert.Equal(StatusCode.Unavailable, await worker.WaitForTerminationAsync(timeout.Token));
             Assert.False(manager.State.IsWorkerReady);
             Assert.Null(manager.State.WorkerId);
+            Assert.Equal(WorkerAssignmentState.Terminated, manager.State.AssignmentState);
+            Assert.False(WorkerOriginState.FromState(manager.State).IsUnhealthy);
         }
         finally
         {
