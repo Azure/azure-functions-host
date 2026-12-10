@@ -219,7 +219,7 @@ public partial class FunctionRpcRelayTests
             Assert.Equal(WorkerStatus.RemovalRequested, terminated.Status);
             Assert.Equal(WorkerLinkState.Unlinked, terminated.Link.State);
             Assert.Null(terminated.Link.Runtime);
-            Assert.False(terminated.IsUnhealthy);
+            Assert.True(terminated.IsUnhealthy);
             await AssertReadinessAsync(management, "/admin/worker/ready", HttpStatusCode.ServiceUnavailable, timeout.Token);
             await AssertReadinessAsync(management, "/admin/instance/ready", HttpStatusCode.OK, timeout.Token);
             using HttpResponseMessage terminalReplay = await PutManagementJsonAsync(
@@ -332,7 +332,7 @@ public partial class FunctionRpcRelayTests
         Assert.Equal(WorkerStatus.RemovalRequested, checkpoint.Status);
         Assert.Equal(WorkerLinkState.Unlinked, checkpoint.Link.State);
         Assert.Null(checkpoint.Link.Runtime);
-        Assert.False(checkpoint.IsUnhealthy);
+        Assert.True(checkpoint.IsUnhealthy);
 
         await using RelayClient replacement = CreateClient(
             factory.GetFunctionRpcAddress(FunctionRpcRelaySide.Runtime), timeout.Token, CreateRuntimeIdentityHeaders("valid"));
@@ -759,10 +759,10 @@ public partial class FunctionRpcRelayTests
         Assert.Equal(
             runtimeCloses ? WorkerAssignmentState.Unassigned : WorkerAssignmentState.Terminated,
             manager.State.AssignmentState);
-        Assert.Equal(runtimeCloses, manager.State.RemovalRequested);
+        Assert.True(manager.State.RemovalRequested);
         Assert.Equal(WorkerStatus.RemovalRequested, terminated.Status);
         Assert.Equal(new WorkerLink(WorkerLinkState.Unlinked), terminated.Link);
-        Assert.False(terminated.IsUnhealthy);
+        Assert.True(terminated.IsUnhealthy);
     }
 
     private static async Task<HttpResponseMessage> PutManagementJsonAsync(

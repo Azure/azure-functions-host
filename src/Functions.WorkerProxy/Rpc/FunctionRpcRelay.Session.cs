@@ -30,6 +30,7 @@ internal sealed partial class FunctionRpcRelay
         ILogger logger,
         IWorkerCapabilityFinalizer capabilityFinalizer,
         WorkerPodStateManager stateManager,
+        CancellationToken applicationStopping,
         TokenServiceProxyService? tokenServiceProxy)
     {
         private const string FunctionGroupNameCapability = "FunctionGroupName";
@@ -386,7 +387,17 @@ internal sealed partial class FunctionRpcRelay
                         throw new InvalidDataException("The first worker message must be StartStream with a nonempty worker ID.");
                     }
 
-                    stateManager.OnWorkerStartStream(id, startStream.WorkerId);
+                    if (!stateManager.OnWorkerStartStream(id, startStream.WorkerId, applicationStopping))
+                    {
+                        if (applicationStopping.IsCancellationRequested ||
+                            Interlocked.CompareExchange(ref _shutdownRequested, 0, 0) != 0)
+                        {
+                            return null;
+                        }
+
+                        throw new InvalidDataException("The worker StartStream arrived after worker admission closed.");
+                    }
+
                     _workerId = startStream.WorkerId;
                 }
 
@@ -710,11 +721,17 @@ internal sealed partial class FunctionRpcRelay
                     return false;
                 }
 
-                bool runtimePeerTerminated = Interlocked.CompareExchange(ref _shutdownRequested, 0, 0) == 0 &&
+                bool peerTerminated = terminalState.Reason is FunctionRpcRelayTerminationReason.PeerClosed
+                    or FunctionRpcRelayTerminationReason.Canceled
+                    or FunctionRpcRelayTerminationReason.Faulted;
+                bool shutdownRequested = applicationStopping.IsCancellationRequested ||
+                    Interlocked.CompareExchange(ref _shutdownRequested, 0, 0) != 0;
+                bool runtimePeerTerminated = !shutdownRequested &&
                     terminalState.Side == FunctionRpcRelaySide.Runtime &&
-                    terminalState.Reason is FunctionRpcRelayTerminationReason.PeerClosed
-                        or FunctionRpcRelayTerminationReason.Canceled
-                        or FunctionRpcRelayTerminationReason.Faulted;
+                    peerTerminated;
+                bool workerStreamFailed = !shutdownRequested &&
+                    terminalState.Side == FunctionRpcRelaySide.Worker &&
+                    peerTerminated;
                 // Withdraw readiness before completing stream tasks or starting potentially slow teardown/logging.
                 if (runtimePeerTerminated)
                 {
@@ -728,7 +745,7 @@ internal sealed partial class FunctionRpcRelay
                         Side: FunctionRpcRelaySide.Worker,
                         Exception: InvalidDataException
                     };
-                    stateManager.OnSessionTerminated(id, assignmentFailed);
+                    stateManager.OnSessionTerminated(id, assignmentFailed, workerStreamFailed);
                 }
 
                 _terminalState = terminalState;
