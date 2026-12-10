@@ -32,9 +32,13 @@ namespace Azure.Functions.Rpc.Client;
 /// context, and retains terminal identities. Initialized channels remain available for metadata bootstrap before a
 /// ScriptHost function set is known; only ready channels are available for invocation dispatch.
 /// </remarks>
-internal sealed partial class WorkerChannelRegistry : IWorkerChannelRegistry, IHostConfigurationSourceProvider
+internal sealed partial class WorkerChannelRegistry :
+    IWorkerChannelRegistry,
+    IHostConfigurationSourceProvider,
+    IRuntimeDrainWorkerManager
 {
     private static readonly TimeSpan DefaultLinkTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan RuntimeDrainGracePeriod = TimeSpan.FromMinutes(60);
     private static readonly TimeSpan IdleWorkerDisposalTimeout = TimeSpan.FromSeconds(10);
 
     private readonly IRpcClientWorkerChannelFactory _channelFactory;
@@ -44,6 +48,7 @@ internal sealed partial class WorkerChannelRegistry : IWorkerChannelRegistry, IH
     private readonly ILogger<WorkerChannelRegistry> _logger;
     private readonly Dictionary<string, WorkerSlot> _linkAttempts = new(StringComparer.Ordinal);
     private readonly TimeSpan _linkTimeout;
+    private readonly TimeSpan _runtimeDrainGracePeriod;
     private readonly bool _registryOwnedAttempt;
     private readonly TimeProvider _timeProvider;
     private readonly HashSet<Task> _monitorTasks = [];
@@ -61,6 +66,7 @@ internal sealed partial class WorkerChannelRegistry : IWorkerChannelRegistry, IH
     private Task _disposeTask;
     private bool _disposed;
     private TaskCompletionSource _registryChanged = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private RuntimeDrainStart _drainStart;
     private TaskCompletionSource _initializedChannelAvailable = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     // Setup writers hold _stateLock; ready-channel readers observe this published signal without taking that lock.
@@ -88,7 +94,8 @@ internal sealed partial class WorkerChannelRegistry : IWorkerChannelRegistry, IH
         IWorkerHostConfigurationParser workerHostConfigurationParser,
         bool registryOwnedAttempt = false,
         TimeProvider timeProvider = null,
-        IWorkerInvocationTracker invocationTracker = null)
+        IWorkerInvocationTracker invocationTracker = null,
+        TimeSpan? runtimeDrainGracePeriod = null)
     {
         _duplexChannelFactory = duplexChannelFactory ?? throw new ArgumentNullException(nameof(duplexChannelFactory));
         _channelFactory = channelFactory ?? throw new ArgumentNullException(nameof(channelFactory));
@@ -100,6 +107,10 @@ internal sealed partial class WorkerChannelRegistry : IWorkerChannelRegistry, IH
         _workerHostConfigurationParser = workerHostConfigurationParser ?? throw new ArgumentNullException(nameof(workerHostConfigurationParser));
         _registryOwnedAttempt = registryOwnedAttempt;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _runtimeDrainGracePeriod = runtimeDrainGracePeriod ?? RuntimeDrainGracePeriod;
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(
+            _runtimeDrainGracePeriod,
+            TimeSpan.Zero);
     }
 
     private enum LinkStage
@@ -146,6 +157,13 @@ internal sealed partial class WorkerChannelRegistry : IWorkerChannelRegistry, IH
                 return CompleteLinkAsync(existing.LinkTask.WaitAsync(_linkTimeout, _timeProvider, cancellationToken), isNewLink: false);
             }
 
+            if (_drainStart is not null)
+            {
+                throw new WorkerLinkException(
+                    WorkerLinkFailureReason.RuntimeStopping,
+                    "The Runtime has permanently closed Worker-Link admission.");
+            }
+
             linkCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
             slot = new() { Endpoint = grpcEndpoint, RuntimeIdentity = runtimeIdentity, LinkTask = linkCompletion.Task };
             _slots.Add(workerId, slot);
@@ -188,12 +206,12 @@ internal sealed partial class WorkerChannelRegistry : IWorkerChannelRegistry, IH
             throw new ArgumentException("HTTP on-demand scale-in is unsupported.", nameof(isAlwaysReady));
         }
 
-        List<(string WorkerId, RpcClientWorkerChannel Channel, Task DrainTask)> selections = [];
+        List<(string WorkerId, RpcClientWorkerChannel Channel, Task InvocationDrain)> selections = [];
         lock (_stateLock)
         {
             cancellationToken.ThrowIfCancellationRequested();
             ObjectDisposedException.ThrowIf(_disposed, this);
-            List<(string WorkerId, RpcClientWorkerChannel Channel)> candidates = [];
+            List<(string WorkerId, WorkerSlot Slot, RpcClientWorkerChannel Channel)> candidates = [];
             foreach ((string workerId, WorkerSlot slot) in _slots)
             {
                 if (_activeSetupContext is null ||
@@ -205,21 +223,21 @@ internal sealed partial class WorkerChannelRegistry : IWorkerChannelRegistry, IH
                     continue;
                 }
 
-                candidates.Add(new(workerId, channel));
+                candidates.Add(new(workerId, slot, channel));
             }
 
             int matchingWorkerCount = candidates.Count;
 
-            foreach ((string workerId, RpcClientWorkerChannel channel) in candidates)
+            foreach ((string workerId, WorkerSlot slot, RpcClientWorkerChannel channel) in candidates)
             {
                 if (matchingWorkerCount <= desiredWorkerCount)
                 {
                     break;
                 }
 
-                if (channel.TryBeginScaleIn(functionGroup, isAlwaysReady, out Task drainTask))
+                if (channel.TryBeginScaleIn(functionGroup, isAlwaysReady, out Task invocationDrain))
                 {
-                    selections.Add(new(workerId, channel, drainTask));
+                    selections.Add(new(workerId, channel, invocationDrain));
                 }
 
                 matchingWorkerCount--;
@@ -232,19 +250,98 @@ internal sealed partial class WorkerChannelRegistry : IWorkerChannelRegistry, IH
             }
         }
 
-        foreach ((string workerId, RpcClientWorkerChannel channel, Task drainTask) in selections)
+        foreach (var selection in selections)
         {
-            _ = ObserveDrainAndUnlinkAsync(workerId, channel, drainTask);
+            _ = ObserveDrainAndUnlinkAsync(selection.WorkerId, selection.Channel, selection.InvocationDrain);
         }
 
         return Task.FromResult(selections.Count);
     }
 
-    private async Task ObserveDrainAndUnlinkAsync(string workerId, RpcClientWorkerChannel channel, Task drainTask)
+    /// <inheritdoc />
+    RuntimeDrainStart IRuntimeDrainWorkerManager.CloseAdmission()
     {
+        lock (_stateLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_drainStart is not null)
+            {
+                return _drainStart;
+            }
+
+            List<string> nonHttpWorkerIds = [];
+            List<string> httpWorkerIds = [];
+            foreach ((string workerId, WorkerSlot slot) in _slots)
+            {
+                if (slot.Channel is not { IsTerminated: false } channel)
+                {
+                    continue;
+                }
+
+                (channel.IsHttpFunctionGroup ? httpWorkerIds : nonHttpWorkerIds).Add(workerId);
+            }
+
+            nonHttpWorkerIds.Sort(StringComparer.Ordinal);
+            httpWorkerIds.Sort(StringComparer.Ordinal);
+            _drainStart = new(nonHttpWorkerIds.AsReadOnly(), httpWorkerIds.AsReadOnly());
+
+            return _drainStart;
+        }
+    }
+
+    /// <inheritdoc />
+    void IRuntimeDrainWorkerManager.BeginDrainingWorkers(IReadOnlyList<string> workerIds)
+    {
+        ArgumentNullException.ThrowIfNull(workerIds);
+
+        List<(string WorkerId, RpcClientWorkerChannel Channel, Task DrainTask, bool DrainStarted, long SelectedTimestamp)> selections = [];
+        lock (_stateLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_drainStart is null)
+            {
+                throw new InvalidOperationException("The Runtime drain admission fence is open.");
+            }
+
+            foreach (string workerId in workerIds)
+            {
+                ArgumentException.ThrowIfNullOrWhiteSpace(workerId);
+                if (_slots.TryGetValue(workerId, out WorkerSlot slot) &&
+                    slot.Channel is { } channel &&
+                    channel.TryBeginRuntimeDrain(out Task drainTask, out bool drainStarted))
+                {
+                    long selectedTimestamp = _timeProvider.GetTimestamp();
+                    selections.Add((workerId, channel, drainTask, drainStarted, selectedTimestamp));
+                }
+            }
+
+            if (selections.Count > 0)
+            {
+                SignalReadyChannelsLocked();
+                SignalRegistryChangeLocked();
+            }
+        }
+
+        // Every selected worker gains the Runtime deadline; only newly started drains need an unlink observer
+        // because scale-in and idle retirement already own the unlink of drains they began.
+        foreach (var selection in selections)
+        {
+            _ = EnforceRuntimeDeadlineAsync(selection.WorkerId, selection.Channel, selection.DrainTask, selection.SelectedTimestamp);
+            if (selection.DrainStarted)
+            {
+                _ = ObserveDrainAndUnlinkAsync(selection.WorkerId, selection.Channel, selection.DrainTask, runtimeDrain: true);
+            }
+        }
+    }
+
+    private async Task ObserveDrainAndUnlinkAsync(string workerId, RpcClientWorkerChannel channel, Task drainTask, bool runtimeDrain = false)
+    {
+        // Keep immediate drain completion and cleanup off the synchronous selection call stack.
+        await Task.Yield();
+
         try
         {
-            await DrainAndUnlinkAsync(workerId, channel, drainTask);
+            await DrainAndUnlinkAsync(workerId, channel, drainTask, runtimeDrain);
         }
         catch (OperationCanceledException) when (_shutdownSource.IsCancellationRequested)
         {
@@ -255,7 +352,31 @@ internal sealed partial class WorkerChannelRegistry : IWorkerChannelRegistry, IH
         }
     }
 
-    private async Task<bool> DrainAndUnlinkAsync(string workerId, RpcClientWorkerChannel channel, Task drainTask)
+    private async Task EnforceRuntimeDeadlineAsync(string workerId, RpcClientWorkerChannel channel, Task drainTask, long selectedTimestamp)
+    {
+        // Keep an already-expired deadline from shutting down the channel on the synchronous selection call stack.
+        await Task.Yield();
+
+        try
+        {
+            TimeSpan remaining = _runtimeDrainGracePeriod - _timeProvider.GetElapsedTime(selectedTimestamp);
+            await drainTask.WaitAsync(
+                remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero, _timeProvider, _shutdownSource.Token);
+        }
+        catch (TimeoutException)
+        {
+            channel.ExpireRuntimeDrain(new TimeoutException($"Worker '{workerId}' exceeded the Runtime drain grace period."));
+        }
+        catch (OperationCanceledException) when (_shutdownSource.IsCancellationRequested)
+        {
+        }
+        catch (Exception exception)
+        {
+            Log.ScaleInDrainFailed(_logger, exception, workerId);
+        }
+    }
+
+    private async Task<bool> DrainAndUnlinkAsync(string workerId, RpcClientWorkerChannel channel, Task drainTask, bool runtimeDrain = false)
     {
         TaskCompletionSource cleanupCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_stateLock)
@@ -303,7 +424,15 @@ internal sealed partial class WorkerChannelRegistry : IWorkerChannelRegistry, IH
 
             await detached.TerminateWorkerAsync().ConfigureAwait(false);
             await detached.DisposeAsync();
-            Log.ScaleInDrainCompleted(_logger, workerId);
+            if (runtimeDrain)
+            {
+                Log.RuntimeDrainCompleted(_logger, workerId);
+            }
+            else
+            {
+                Log.ScaleInDrainCompleted(_logger, workerId);
+            }
+
             return true;
         }
         catch (OperationCanceledException) when (_shutdownSource.IsCancellationRequested)
@@ -995,6 +1124,13 @@ internal sealed partial class WorkerChannelRegistry : IWorkerChannelRegistry, IH
         lock (_stateLock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_drainStart is not null)
+            {
+                throw new WorkerLinkException(
+                    WorkerLinkFailureReason.RuntimeStopping,
+                    "The Runtime closed Worker-Link admission while this link was initializing.");
+            }
+
             // Setup can hold this lock past the link deadline or transport lifetime.
             cancellationToken.ThrowIfCancellationRequested();
             if (!_slots.TryGetValue(workerId, out WorkerSlot currentSlot) || !ReferenceEquals(currentSlot, slot) ||
@@ -1286,11 +1422,14 @@ internal sealed partial class WorkerChannelRegistry : IWorkerChannelRegistry, IH
         [LoggerMessage(12, LogLevel.Information, "Worker {WorkerId} completed scale-in drain and closed its Runtime link.")]
         public static partial void ScaleInDrainCompleted(ILogger logger, string workerId);
 
-        [LoggerMessage(10, LogLevel.Error, "Worker {WorkerId} failed while completing scale-in drain.")]
+        [LoggerMessage(13, LogLevel.Information, "Worker {WorkerId} completed Runtime drain and closed its Runtime link.")]
+        public static partial void RuntimeDrainCompleted(ILogger logger, string workerId);
+
+        [LoggerMessage(10, LogLevel.Error, "Worker {WorkerId} failed while completing drain.")]
         public static partial void ScaleInDrainFailed(ILogger logger, Exception exception, string workerId);
 
         [LoggerMessage(11, LogLevel.Information,
-            "Worker {WorkerId} completed scale-in drain, but its Runtime link was already detached or shutdown prevented a new unlink.")]
+            "Worker {WorkerId} completed drain, but its Runtime link was already detached or shutdown prevented a new unlink.")]
         public static partial void ScaleInDrainAlreadyDetached(ILogger logger, string workerId);
 
         [LoggerMessage(6, LogLevel.Information, "FunctionRpc link for worker {WorkerId} started.")]

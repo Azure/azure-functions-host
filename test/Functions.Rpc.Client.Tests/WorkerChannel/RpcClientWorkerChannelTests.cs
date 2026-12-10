@@ -624,6 +624,31 @@ public sealed class RpcClientWorkerChannelTests
         Assert.Equal(1, duplexChannel.DisposeCount);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TryBeginRuntimeDrain_SelectsOnceAndSkipsTerminatedChannelsWithoutADrain(bool terminateFirst)
+    {
+        TestDuplexChannel<StreamingMessage> transport = new();
+        await using RpcClientWorkerChannel channel = CreateChannel(transport);
+        if (terminateFirst)
+        {
+            await channel.DisposeAsync();
+            Assert.False(channel.TryBeginRuntimeDrain(out Task skipped, out bool skippedStarted));
+            Assert.Null(skipped);
+            Assert.False(skippedStarted);
+            return;
+        }
+
+        Assert.True(channel.TryBeginRuntimeDrain(out Task drain, out bool drainStarted));
+        Assert.NotNull(drain);
+        Assert.True(drainStarted);
+        Assert.False(channel.IsReadyForInvocations);
+        Assert.False(channel.TryBeginRuntimeDrain(out Task replay, out bool replayStarted));
+        Assert.Null(replay);
+        Assert.False(replayStarted);
+    }
+
     private RpcClientWorkerChannel CreateChannel(TestDuplexChannel<StreamingMessage> duplexChannel)
         => _factory.Create(WorkerId, duplexChannel);
 

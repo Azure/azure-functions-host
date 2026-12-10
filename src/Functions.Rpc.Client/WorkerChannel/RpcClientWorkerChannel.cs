@@ -45,11 +45,13 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
     private readonly Lock _lifecycleLock = new();
     private readonly ILogger _logger;
     private readonly TaskCompletionSource _startCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private Task _drainTask;
     private LifecycleState _lifecycleState;
     private TimeProvider _activityTimeProvider = TimeProvider.System;
     private long? _idleSince;
     private int _ongoingRequests;
     private bool _hasReceivedRequest;
+    private bool _runtimeDrainSelected;
     private volatile bool _draining;
 
     public RpcClientWorkerChannel(
@@ -233,7 +235,7 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
                 return false;
             }
 
-            drainTask = BeginScaleInLocked();
+            drainTask = BeginDrainLocked();
             return true;
         }
     }
@@ -261,17 +263,18 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
                 return false;
             }
 
-            drainTask = BeginScaleInLocked();
+            drainTask = BeginDrainLocked();
             return true;
         }
     }
 
-    private Task BeginScaleInLocked()
+    private Task BeginDrainLocked()
     {
         _draining = true;
         Task drainTask = DrainInvocationsAsync();
         Task notificationTask = NotifyWorkerProxyDrainingAsync();
-        return Task.WhenAll(drainTask, notificationTask);
+        _drainTask = Task.WhenAll(drainTask, notificationTask);
+        return _drainTask;
     }
 
     internal async Task TerminateWorkerAsync()
@@ -334,6 +337,46 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
         {
             _draining = true;
         }
+    }
+
+    /// <summary>
+    /// Selects this channel for Runtime drain once, joining an existing scale-in or idle-retirement drain when one is active.
+    /// </summary>
+    /// <param name="drainTask">The channel's shared drain task.</param>
+    /// <param name="drainStarted"><see langword="true"/> when this call began the drain and the caller owns its unlink.</param>
+    /// <returns><see langword="false"/> when the channel was already selected, or is terminated without an active drain.</returns>
+    internal bool TryBeginRuntimeDrain(out Task drainTask, out bool drainStarted)
+    {
+        lock (_lifecycleLock)
+        {
+            drainStarted = false;
+            if (_runtimeDrainSelected || (_drainTask is null && IsTerminated))
+            {
+                drainTask = null;
+                return false;
+            }
+
+            _runtimeDrainSelected = true;
+            if (_drainTask is null)
+            {
+                BeginDrainLocked();
+                drainStarted = true;
+            }
+
+            drainTask = _drainTask;
+            return true;
+        }
+    }
+
+    internal void ExpireRuntimeDrain(Exception exception)
+    {
+        ArgumentNullException.ThrowIfNull(exception);
+        lock (_lifecycleLock)
+        {
+            _draining = true;
+        }
+
+        Shutdown(exception);
     }
 
     /// <summary>
