@@ -250,6 +250,49 @@ public partial class FunctionRpcRelayTests
         }
     }
 
+    [Fact]
+    public async Task WorkerGrpc_StartStreamAfterApplicationStoppingDoesNotBecomeReady()
+    {
+        TaskCompletionSource stoppingEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource releaseStopping = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Mock<IHostedLifecycleService> stoppingService = new();
+        stoppingService.Setup(service => service.StoppingAsync(It.IsAny<CancellationToken>()))
+            .Returns(async (CancellationToken cancellationToken) =>
+            {
+                stoppingEntered.TrySetResult();
+                await releaseStopping.Task.WaitAsync(cancellationToken);
+            });
+        // Keep relay shutdown behind this gate so StartStream arrives after ApplicationStopping but before StoppingAsync.
+        await using WorkerProxyWebApplicationFactory factory = new(
+            configureServices: services => services.AddSingleton<IHostedService>(stoppingService.Object));
+        FunctionRpcRelay relay = factory.Services.GetRequiredService<FunctionRpcRelay>();
+        WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
+        IHostApplicationLifetime lifetime = factory.Services.GetRequiredService<IHostApplicationLifetime>();
+        using CancellationTokenSource timeout = new(TestTimeout);
+        await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
+        using CancellationTokenRegistration registration = lifetime.ApplicationStopped.Register(() => stopped.TrySetResult());
+
+        await WaitForAttachmentAsync(relay, FunctionRpcRelaySide.Worker, timeout.Token);
+        lifetime.StopApplication();
+        try
+        {
+            await stoppingEntered.Task.WaitAsync(timeout.Token);
+            Assert.True(lifetime.ApplicationStopping.IsCancellationRequested);
+
+            await worker.WriteAsync(CreateStartStream(), timeout.Token);
+
+            Assert.Equal(StatusCode.Unavailable, await worker.WaitForTerminationAsync(timeout.Token));
+            Assert.False(manager.State.IsWorkerReady);
+            Assert.Null(manager.State.WorkerId);
+        }
+        finally
+        {
+            releaseStopping.TrySetResult();
+            await stopped.Task.WaitAsync(timeout.Token);
+        }
+    }
+
     private static async Task AssertPreEstablishmentTerminalOutcomeAllowsReplacementAsync(string trigger)
     {
         await using WorkerProxyWebApplicationFactory factory = CreateFactory();

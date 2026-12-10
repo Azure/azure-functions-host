@@ -29,7 +29,7 @@ flowchart TD
 
 | Scenario | Result |
 |---|---|
-| No Worker or pre-`StartStream` failure | The handler can be replaced. |
+| Unassigned pod with no Worker or a pre-`StartStream` failure | The handler can be replaced. |
 | Established Worker EOF, cancellation, read failure, or write failure | `RemovalRequested` becomes sticky. |
 | Runtime-facing stream failure | The W2 base continues to request removal; this PR does not change it. |
 | Planned WorkerProxy shutdown | No sticky loss-driven removal flag is set; an assigned session's existing terminal projection can still report `RemovalRequested`. |

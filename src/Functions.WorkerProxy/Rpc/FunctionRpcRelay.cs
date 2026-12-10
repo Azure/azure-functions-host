@@ -35,6 +35,8 @@ internal sealed partial class FunctionRpcRelay(
     private readonly IWorkerCapabilityFinalizer _capabilityFinalizer = capabilityFinalizer ?? throw new ArgumentNullException(nameof(capabilityFinalizer));
     private readonly WorkerPodStateManager _stateManager = stateManager ?? throw new ArgumentNullException(nameof(stateManager));
     private readonly CancellationToken _applicationStopping = applicationLifetime.ApplicationStopping;
+    private readonly CancellationTokenRegistration _applicationStoppingRegistration =
+        applicationLifetime.ApplicationStopping.Register(stateManager.OnApplicationStopping);
 
     // Teardown continues independently of each caller's wait token; every StopAsync and DisposeAsync joins this completion.
     private readonly TaskCompletionSource<bool> _stopCompletionSource = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -230,7 +232,14 @@ internal sealed partial class FunctionRpcRelay(
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
-        await StopAsync(CancellationToken.None);
+        try
+        {
+            await StopAsync(CancellationToken.None);
+        }
+        finally
+        {
+            _applicationStoppingRegistration.Dispose();
+        }
     }
 
     private async Task<FunctionRpcRelayTerminalState> RunAttachmentAsync(FunctionRpcRelaySession session, FunctionRpcRelaySide side,

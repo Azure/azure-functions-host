@@ -387,7 +387,7 @@ internal sealed partial class FunctionRpcRelay
                         throw new InvalidDataException("The first worker message must be StartStream with a nonempty worker ID.");
                     }
 
-                    if (!stateManager.OnWorkerStartStream(id, startStream.WorkerId))
+                    if (!stateManager.OnWorkerStartStream(id, startStream.WorkerId, applicationStopping))
                     {
                         throw new InvalidDataException("The worker StartStream arrived after worker admission closed.");
                     }

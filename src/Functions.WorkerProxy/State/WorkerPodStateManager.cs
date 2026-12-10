@@ -197,14 +197,15 @@ internal sealed class WorkerPodStateManager
     /// The relay must validate the first message's type before calling this method.
     /// This manager validates the worker ID but does not parse FunctionRpc messages.
     /// </remarks>
-    public bool OnWorkerStartStream(long sessionId, string workerId)
+    public bool OnWorkerStartStream(long sessionId, string workerId, CancellationToken applicationStopping = default)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sessionId);
         ArgumentException.ThrowIfNullOrWhiteSpace(workerId);
 
         lock (_stateLock)
         {
-            if (_state.SessionId != sessionId || !_state.IsWorkerAttached || _state.RemovalRequested)
+            if (_applicationStopping || applicationStopping.IsCancellationRequested ||
+                _state.SessionId != sessionId || !_state.IsWorkerAttached || _state.RemovalRequested)
             {
                 return false;
             }
