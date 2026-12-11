@@ -70,16 +70,16 @@ internal sealed class FunctionRpcRelayService(
             throw new GrpcRpcException(new Status(statusCode, exception.Message));
         }
 
-        context.Status = terminalState switch
+        context.Status = terminalState.Reason switch
         {
-            { IsExpectedWorkerClose: true } when side == FunctionRpcRelaySide.Runtime => Status.DefaultSuccess,
-            { Reason: FunctionRpcRelayTerminationReason.PeerClosed } =>
+            _ when side == FunctionRpcRelaySide.Runtime && terminalState.IsExpectedWorkerClose => Status.DefaultSuccess,
+            FunctionRpcRelayTerminationReason.PeerClosed =>
                 new Status(StatusCode.Unavailable, "A FunctionRpc relay peer closed its stream."),
-            { Reason: FunctionRpcRelayTerminationReason.Canceled } =>
+            FunctionRpcRelayTerminationReason.Canceled =>
                 new Status(StatusCode.Cancelled, "The FunctionRpc relay session was canceled."),
-            { Reason: FunctionRpcRelayTerminationReason.Faulted } =>
+            FunctionRpcRelayTerminationReason.Faulted =>
                 new Status(StatusCode.Unavailable, "A FunctionRpc relay stream operation failed."),
-            { Reason: FunctionRpcRelayTerminationReason.Shutdown } =>
+            FunctionRpcRelayTerminationReason.Shutdown =>
                 new Status(StatusCode.Unavailable, "The FunctionRpc relay is shutting down."),
             _ => new Status(StatusCode.Unknown, "The FunctionRpc relay session terminated.")
         };

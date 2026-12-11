@@ -18,7 +18,7 @@ internal sealed record FunctionRpcRelayTerminalState(long SessionId, FunctionRpc
     FunctionRpcRelaySide? Side, Exception? Exception)
 {
     /// <summary>
-    /// Gets whether the Worker closed its call after a successful terminate write during drain.
+    /// Gets whether the Runtime call can close cleanly after a successful WorkerTerminate write during drain.
     /// </summary>
     public bool IsExpectedWorkerClose { get; init; }
 }

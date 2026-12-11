@@ -175,7 +175,7 @@ internal sealed partial class FunctionRpcRelay
         /// <param name="requestStream">The messages produced by this peer.</param>
         /// <param name="responseStream">The messages consumed by this peer.</param>
         /// <param name="cancellationToken">The gRPC call cancellation token.</param>
-        /// <returns>A task that returns the first terminal state recorded for the session.</returns>
+        /// <returns>A task that returns the session's terminal state, with expected close marked only for the Runtime.</returns>
         public async Task<FunctionRpcRelayTerminalState> RunAsync(FunctionRpcRelaySide side, IAsyncStreamReader<StreamingMessage> requestStream,
             IServerStreamWriter<StreamingMessage> responseStream, CancellationToken cancellationToken)
         {
@@ -205,34 +205,69 @@ internal sealed partial class FunctionRpcRelay
                 : ProcessWorkerMessagesAsync(workerInbound.Reader, destination, linkedSource.Token);
             Task writeTask = WriteOutboundAsync(side, source, responseStream, runtimeWrites, readTask, linkedSource.Token);
             Task firstCompletedTask = processTask is null
-                ? await Task.WhenAny(readTask, writeTask)
+                ? await Task.WhenAny(readTask, writeTask, _completion.Task)
                 : await Task.WhenAny(readTask, processTask, writeTask);
             if (!_completion.Task.IsCompleted)
             {
                 FunctionRpcRelayTerminalState terminalState = await ClassifyCompletionAsync(side, firstCompletedTask, cancellationToken);
-                if (side == FunctionRpcRelaySide.Worker &&
-                    (ReferenceEquals(firstCompletedTask, readTask) || cancellationToken.IsCancellationRequested) &&
-                    terminalState.Reason is FunctionRpcRelayTerminationReason.PeerClosed or FunctionRpcRelayTerminationReason.Canceled)
+                // Kestrel can surface a canceled Worker read as an IOException.
+                bool workerCallEnded = side == FunctionRpcRelaySide.Worker && terminalState.Reason switch
                 {
-                    terminalState = await ClassifyWorkerTerminationAsync(terminalState);
-                }
-
-                TryTerminate(terminalState);
+                    FunctionRpcRelayTerminationReason.PeerClosed => ReferenceEquals(firstCompletedTask, readTask),
+                    FunctionRpcRelayTerminationReason.Canceled => cancellationToken.IsCancellationRequested &&
+                        (terminalState.Exception is OperationCanceledException ||
+                         (ReferenceEquals(firstCompletedTask, readTask) && terminalState.Exception is IOException)),
+                    _ => false
+                };
+                TryTerminate(terminalState, workerCallEnded);
             }
 
+            FunctionRpcRelayTerminalState result = await _completion.Task;
+            Task<bool>? terminationWrite = _workerTerminateWrite?.Task;
+            Task<bool>? expectedRuntimeClose =
+                side == FunctionRpcRelaySide.Runtime && terminationWrite is not null
+                    ? FinishRuntimeCloseAsync(terminationWrite, cancellationToken)
+                    : null;
+
             workerInbound?.Writer.TryComplete();
+            if (side == FunctionRpcRelaySide.Worker && terminationWrite is { IsCompleted: false })
+            {
+                // Preserve the write already in flight; the Runtime deadline or proxy shutdown can still cancel it.
+                await terminationWrite;
+            }
+
             await linkedSource.CancelAsync();
-            // Reads can remain blocked until the transport releases them, so observe that task
-            // out of band. The write must finish before gRPC writes trailers to the same response.
+            // Reads can remain blocked until the transport releases them. Finish writing before gRPC sends trailers.
             _ = ObserveStreamOperationAfterTerminationAsync(side, "read", readTask, linkedSource.Token);
             if (processTask is not null)
             {
                 _ = ObserveStreamOperationAfterTerminationAsync(side, "process", processTask, linkedSource.Token);
             }
-
             await ObserveStreamOperationAfterTerminationAsync(side, "write", writeTask, linkedSource.Token);
 
-            return await _completion.Task;
+            return expectedRuntimeClose is not null && await expectedRuntimeClose
+                ? result with { IsExpectedWorkerClose = true }
+                : result;
+        }
+
+        private async Task<bool> FinishRuntimeCloseAsync(Task<bool> write, CancellationToken cancellationToken)
+        {
+            using CancellationTokenSource deadline =
+                CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, applicationStopping);
+            try
+            {
+                return await write.WaitAsync(deadline.Token) && !deadline.IsCancellationRequested &&
+                    Volatile.Read(ref _shutdownRequested) == 0;
+            }
+            catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+            {
+            }
+            finally
+            {
+                _terminationSource.Cancel();
+            }
+
+            return false;
         }
 
         /// <summary>
@@ -276,7 +311,12 @@ internal sealed partial class FunctionRpcRelay
         public void RequestShutdown()
         {
             MarkShutdownRequested();
-            TryTerminate(new FunctionRpcRelayTerminalState(id, FunctionRpcRelayTerminationReason.Shutdown, Side: null, Exception: null));
+            if (!TryTerminate(new FunctionRpcRelayTerminalState(id, FunctionRpcRelayTerminationReason.Shutdown, Side: null, Exception: null),
+                workerCallEnded: false) && _completion.Task.IsCompletedSuccessfully &&
+                _workerTerminateWrite?.Task is { IsCompleted: false })
+            {
+                _terminationSource.Cancel();
+            }
         }
 
         private static Channel<StreamingMessage> CreateChannel(bool singleWriter = true)
@@ -628,7 +668,8 @@ internal sealed partial class FunctionRpcRelay
                     }
 
                     // This is the only task that writes this response stream.
-                    if (side == FunctionRpcRelaySide.Worker && message.WorkerTerminate is not null)
+                    bool workerTerminate = side == FunctionRpcRelaySide.Worker && message.WorkerTerminate is not null;
+                    if (workerTerminate)
                     {
                         await ForwardWorkerTerminateAsync(message, responseStream, readTask, cancellationToken);
                     }
@@ -644,6 +685,10 @@ internal sealed partial class FunctionRpcRelay
                     }
 
                     LogProtocolMessage(message, forwarded: true);
+                    if (workerTerminate && _completion.Task.IsCompleted)
+                    {
+                        break;
+                    }
                 }
             }
             catch (Exception exception) when (side is FunctionRpcRelaySide.Runtime)
@@ -652,7 +697,7 @@ internal sealed partial class FunctionRpcRelay
                 FunctionRpcRelayTerminationReason reason = exception is OperationCanceledException || cancellationToken.IsCancellationRequested
                     ? FunctionRpcRelayTerminationReason.Canceled
                     : FunctionRpcRelayTerminationReason.Faulted;
-                TryTerminate(new FunctionRpcRelayTerminalState(id, reason, side, exception));
+                TryTerminate(new FunctionRpcRelayTerminalState(id, reason, side, exception), workerCallEnded: false);
                 throw;
             }
             finally
@@ -694,25 +739,6 @@ internal sealed partial class FunctionRpcRelay
             {
                 forwarding?.TrySetResult(forwarded);
             }
-        }
-
-        private async Task<FunctionRpcRelayTerminalState> ClassifyWorkerTerminationAsync(
-            FunctionRpcRelayTerminalState terminalState)
-        {
-            Task<bool>? forwarding;
-            lock (_stateLock)
-            {
-                forwarding = _workerTerminateWrite?.Task;
-            }
-
-            // The Worker can close before the write continuation resumes. A Host close still wins during that wait.
-            if (forwarding is not null && await Task.WhenAny(forwarding, _completion.Task) == forwarding &&
-                await forwarding)
-            {
-                terminalState = terminalState with { IsExpectedWorkerClose = true };
-            }
-
-            return terminalState;
         }
 
         private void PublishRuntimeInitializationResult(StreamingMessage message)
@@ -862,7 +888,7 @@ internal sealed partial class FunctionRpcRelay
             }
         }
 
-        private bool TryTerminate(FunctionRpcRelayTerminalState terminalState)
+        private bool TryTerminate(FunctionRpcRelayTerminalState terminalState, bool workerCallEnded)
         {
             lock (_stateLock)
             {
@@ -877,11 +903,6 @@ internal sealed partial class FunctionRpcRelay
                     or FunctionRpcRelayTerminationReason.Faulted;
                 bool shutdownRequested = applicationStopping.IsCancellationRequested ||
                     Volatile.Read(ref _shutdownRequested) != 0;
-                if (shutdownRequested && terminalState.IsExpectedWorkerClose)
-                {
-                    terminalState = terminalState with { IsExpectedWorkerClose = false };
-                }
-
                 bool runtimePeerTerminated = !shutdownRequested &&
                     terminalState.Side == FunctionRpcRelaySide.Runtime &&
                     peerTerminated;
@@ -907,6 +928,11 @@ internal sealed partial class FunctionRpcRelay
                 }
 
                 _terminalState = terminalState;
+                if (shutdownRequested || !workerCallEnded)
+                {
+                    _workerTerminateWrite = null;
+                }
+
                 _completion.SetResult(terminalState);
                 _startStream.TrySetCanceled();
             }
@@ -932,7 +958,10 @@ internal sealed partial class FunctionRpcRelay
 
             try
             {
-                _terminationSource.Cancel();
+                if (_workerTerminateWrite?.Task.IsCompleted is not false)
+                {
+                    _terminationSource.Cancel();
+                }
             }
             finally
             {
