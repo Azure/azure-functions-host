@@ -7,6 +7,7 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using WebJobs.Script.Tests;
 using Xunit;
 
 namespace Microsoft.Azure.WebJobs.Script.Tests
@@ -180,6 +181,55 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
             string logFile = directory.EnumerateFiles().First().FullName;
             string[] fileLines = File.ReadAllLines(logFile);
             Assert.Equal(3, fileLines.Length);
+        }
+
+        [Fact]
+        public async Task Flush_ConcurrentAppends_PreservesEveryLineExactlyOnce()
+        {
+            const int appenderCount = 4;
+            const int linesPerAppender = 50;
+            const int flusherCount = 2;
+            using var logDirectory = new TempDirectory();
+            using var start = new Barrier(appenderCount + flusherCount);
+            using var appendersFinished = new CountdownEvent(appenderCount);
+            using var fileWriter = new FileWriter(logDirectory.Path, flushIntervalMs: 60000);
+            fileWriter.SetLogFile();
+
+            var appenders = Enumerable.Range(0, appenderCount).Select(appender => Task.Factory.StartNew(() =>
+            {
+                try
+                {
+                    start.SignalAndWait();
+                    for (int i = 0; i < linesPerAppender; i++)
+                    {
+                        fileWriter.AppendLine($"{appender}-{i}");
+                    }
+                }
+                finally
+                {
+                    appendersFinished.Signal();
+                }
+            }, TaskCreationOptions.LongRunning)).ToArray();
+
+            var flushers = Enumerable.Range(0, flusherCount).Select(_ => Task.Factory.StartNew(() =>
+            {
+                start.SignalAndWait();
+                do
+                {
+                    fileWriter.Flush();
+                }
+                while (!appendersFinished.IsSet);
+            }, TaskCreationOptions.LongRunning)).ToArray();
+
+            await Task.WhenAll(appenders.Concat(flushers));
+            fileWriter.Dispose();
+
+            string[] expected = Enumerable.Range(0, appenderCount)
+                .SelectMany(appender => Enumerable.Range(0, linesPerAppender).Select(i => $"{appender}-{i}"))
+                .OrderBy(line => line, StringComparer.Ordinal).ToArray();
+            string logFile = Directory.EnumerateFiles(logDirectory.Path).Single();
+            string[] actual = File.ReadAllLines(logFile).OrderBy(line => line, StringComparer.Ordinal).ToArray();
+            Assert.Equal(expected, actual);
         }
 
         [Fact]
