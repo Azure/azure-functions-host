@@ -4,12 +4,16 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Azure.WebJobs.Script;
 using Microsoft.Azure.WebJobs.Script.Description;
 using Microsoft.Azure.WebJobs.Script.Grpc;
+using Microsoft.Azure.WebJobs.Script.Grpc.Messages;
+using Microsoft.Azure.WebJobs.Script.Metrics;
 using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
 using Xunit;
 
 namespace Azure.Functions.Rpc.Client.Tests;
@@ -51,6 +55,178 @@ public sealed partial class RpcClientFunctionInvocationDispatcherTests
     }
 
     [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task InvokeAsync_PreCanceledHttpInvocationHonorsWorkerCancellationPolicy(bool handlesCancellation, bool sendCanceled)
+    {
+        await using ClientWorkerChannelTestHarness worker = await ClientWorkerChannelTestHarness.CreateAsync(
+            "worker", functionGroupName: "http", maxHttpConcurrency: "1", handlesInvocationCancel: handlesCancellation);
+        FunctionMetadata function = CreateHttpGroupFunction();
+        await PrepareReadyChannelAsync(worker, function);
+        PublishReady(worker.Channel);
+        worker.Channel.JobHostOptions.Value.SendCanceledInvocationsToWorker = sendCanceled;
+        using RpcClientFunctionInvocationDispatcher dispatcher = CreateDispatcher();
+        await dispatcher.InitializeAsync([function]);
+        ScriptInvocationContext invocation = CreateInvocation(function, new CancellationToken(canceled: true));
+
+        await dispatcher.InvokeAsync(invocation).WaitAsync(TestTimeout);
+
+        if (handlesCancellation && sendCanceled)
+        {
+            string invocationId = invocation.ExecutionContext.InvocationId.ToString();
+            Assert.Equal(invocationId, (await ReadInvocationAsync(worker)).InvocationId);
+            StreamingMessage cancel = await worker.ReadRequestAsync(StreamingMessage.ContentOneofCase.InvocationCancel);
+            Assert.Equal(invocationId, cancel.InvocationCancel.InvocationId);
+            await CompleteInvocationAsync(worker, invocation);
+            await invocation.ResultSource.Task.WaitAsync(TestTimeout);
+        }
+        else
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => invocation.ResultSource.Task.WaitAsync(TestTimeout));
+            Assert.False(worker.Transport.Requests.TryPeek(out _));
+        }
+    }
+
+    [Fact]
+    public async Task InvokeAsync_PreCanceledHttpInvocationDoesNotWaitForCapacity()
+    {
+        await using ClientWorkerChannelTestHarness worker = await ClientWorkerChannelTestHarness.CreateAsync(
+            "worker", functionGroupName: "http", maxHttpConcurrency: "1", handlesInvocationCancel: true);
+        FunctionMetadata function = CreateHttpGroupFunction();
+        await PrepareReadyChannelAsync(worker, function);
+        PublishReady(worker.Channel);
+        worker.Channel.JobHostOptions.Value.SendCanceledInvocationsToWorker = true;
+        using RpcClientFunctionInvocationDispatcher dispatcher = CreateDispatcher();
+        await dispatcher.InitializeAsync([function]);
+        ScriptInvocationContext active = CreateInvocation(function);
+        await dispatcher.InvokeAsync(active);
+        await ReadInvocationAsync(worker);
+        ScriptInvocationContext next = CreateInvocation(function);
+        ScriptInvocationContext canceled = CreateInvocation(function, new CancellationToken(canceled: true));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => dispatcher.InvokeAsync(canceled).WaitAsync(TestTimeout));
+        Assert.False(worker.Transport.Requests.TryPeek(out _));
+
+        await CompleteInvocationAsync(worker, active);
+        await dispatcher.InvokeAsync(next).WaitAsync(TestTimeout);
+        Assert.Equal(next.ExecutionContext.InvocationId.ToString(), (await ReadInvocationAsync(worker)).InvocationId);
+        await CompleteInvocationAsync(worker, next);
+    }
+
+    [Fact]
+    public async Task InvokeAsync_PreCanceledHttpInvocationDoesNotBypassHeldFifoTurn()
+    {
+        await using ClientWorkerChannelTestHarness worker = await ClientWorkerChannelTestHarness.CreateAsync(
+            "worker", functionGroupName: "http", maxHttpConcurrency: "1", handlesInvocationCancel: true);
+        FunctionMetadata function = CreateHttpGroupFunction();
+        await PrepareReadyChannelAsync(worker, function);
+        PublishReady(worker.Channel);
+        worker.Channel.JobHostOptions.Value.SendCanceledInvocationsToWorker = true;
+        using RpcClientFunctionInvocationDispatcher dispatcher = CreateDispatcher();
+        await dispatcher.InitializeAsync([function]);
+        TaskCompletionSource sampling = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        int samples = 0;
+        _registry.Setup(registry => registry.GetReadyChannelsAsync()).Returns(() =>
+        {
+            if (Interlocked.Increment(ref samples) == 1)
+            {
+                sampling.SetResult();
+                resume.Task.WaitAsync(TestTimeout).GetAwaiter().GetResult();
+            }
+
+            return new ValueTask<IReadOnlyList<WorkerChannel>>([worker.Channel]);
+        });
+        ScriptInvocationContext earlier = CreateInvocation(function);
+        Task earlierDispatch = Task.Run(() => dispatcher.InvokeAsync(earlier));
+
+        try
+        {
+            await sampling.Task.WaitAsync(TestTimeout);
+            Assert.True(worker.Channel.GetCapacityAvailableAsync().IsCompletedSuccessfully);
+            ScriptInvocationContext canceled = CreateInvocation(function, new CancellationToken(canceled: true));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => dispatcher.InvokeAsync(canceled).WaitAsync(TestTimeout));
+            Assert.False(worker.Transport.Requests.TryPeek(out _));
+        }
+        finally
+        {
+            resume.SetResult();
+        }
+
+        await earlierDispatch.WaitAsync(TestTimeout);
+        Assert.Equal(earlier.ExecutionContext.InvocationId.ToString(), (await ReadInvocationAsync(worker)).InvocationId);
+        await CompleteInvocationAsync(worker, earlier);
+    }
+
+    [Fact]
+    public async Task ShutdownAsync_PreCanceledHttpInvocationCannotPostAfterDrainSnapshot()
+    {
+        await using ClientWorkerChannelTestHarness worker = await ClientWorkerChannelTestHarness.CreateAsync(
+            "worker", functionGroupName: "http", maxHttpConcurrency: "1", handlesInvocationCancel: true);
+        FunctionMetadata function = CreateHttpGroupFunction();
+        await PrepareReadyChannelAsync(worker, function);
+        PublishReady(worker.Channel);
+        worker.Channel.JobHostOptions.Value.SendCanceledInvocationsToWorker = true;
+        TaskCompletionSource beforePost = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Mock<IWorkerInvocationTracker> tracker = new();
+        tracker.Setup(value => value.TryDispatchInvocation(It.IsAny<string>(), "worker", It.IsAny<Func<bool>>()))
+            .Returns((string invocationId, string workerId, Func<bool> dispatch) =>
+            {
+                beforePost.SetResult();
+                resume.Task.WaitAsync(TestTimeout).GetAwaiter().GetResult();
+                return dispatch();
+            });
+        using RpcClientFunctionInvocationDispatcher dispatcher = CreateDispatcher(invocationTracker: tracker.Object);
+        await dispatcher.InitializeAsync([function]);
+        ScriptInvocationContext invocation = CreateInvocation(function, new CancellationToken(canceled: true));
+        Task pending = Task.Run(() => dispatcher.InvokeAsync(invocation));
+
+        try
+        {
+            await beforePost.Task.WaitAsync(TestTimeout);
+            await dispatcher.ShutdownAsync().WaitAsync(TestTimeout);
+        }
+        finally
+        {
+            resume.SetResult();
+        }
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TestTimeout));
+        Assert.False(worker.Transport.Requests.TryPeek(out _));
+    }
+
+    [Fact]
+    public async Task WaitForCapacityChangeAsync_CancellationDetachesFromPendingSignals()
+    {
+        Task registryChanged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously).Task;
+        using CancellationTokenSource cancellation = new();
+        (Task wait, WeakReference<Task> capacityAvailable) = StartCapacityWait(registryChanged, cancellation.Token);
+        Assert.False(wait.IsCompleted);
+
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => wait.WaitAsync(TestTimeout));
+
+        // An abandoned WhenAny would still be rooted through the registry task and keep the capacity task alive.
+        // WhenAny can publish its winner before it removes the losing continuations.
+        Assert.True(SpinWait.SpinUntil(() =>
+        {
+            GC.Collect();
+            return !capacityAvailable.TryGetTarget(out _);
+        }, TestTimeout), "The pending registry signal still roots the capacity signal after cancellation.");
+        Assert.False(registryChanged.IsCompleted);
+        GC.KeepAlive(registryChanged);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (Task Wait, WeakReference<Task> CapacityAvailable) StartCapacityWait(Task registryChanged, CancellationToken cancellationToken)
+    {
+        Task capacityAvailable = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously).Task;
+        return (RpcClientInvocationScheduler.WaitForCapacityChangeAsync([registryChanged, capacityAvailable], cancellationToken), new(capacityAvailable));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task InvokeAsync_CanceledHttpWaiterDoesNotBlockNextTurn(bool cancelHead)
@@ -71,10 +247,15 @@ public sealed partial class RpcClientFunctionInvocationDispatcherTests
         Task secondDispatch = dispatcher.InvokeAsync(second);
         ScriptInvocationContext last = CreateInvocation(function);
         Task lastDispatch = dispatcher.InvokeAsync(last);
+        Task capacityAvailable = worker.Channel.GetCapacityAvailableAsync();
+        Task registryChanged = _registry.Object.GetChangeTask();
 
         cancellation.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
             () => (cancelHead ? firstDispatch : secondDispatch).WaitAsync(TestTimeout));
+        Assert.Same(capacityAvailable, worker.Channel.GetCapacityAvailableAsync());
+        Assert.False(capacityAvailable.IsCompleted);
+        Assert.False(registryChanged.IsCompleted);
         Assert.False(worker.Transport.Requests.TryPeek(out _));
         await CompleteInvocationAsync(worker, active);
         await (cancelHead ? secondDispatch : firstDispatch).WaitAsync(TestTimeout);

@@ -51,7 +51,8 @@ internal sealed partial class RpcClientInvocationScheduler(
         QueueLimit = int.MaxValue,
     });
 
-    private int _stopped;
+    private readonly Lock _admissionLock = new();
+    private bool _stopped;
 
     /// <summary>
     /// Admits a validated invocation to its matching worker group. The owning dispatcher checks its public lifecycle first.
@@ -87,9 +88,14 @@ internal sealed partial class RpcClientInvocationScheduler(
     /// </summary>
     internal void Stop()
     {
-        if (Interlocked.Exchange(ref _stopped, 1) != 0)
+        lock (_admissionLock)
         {
-            return;
+            if (_stopped)
+            {
+                return;
+            }
+
+            _stopped = true;
         }
 
         try
@@ -113,9 +119,10 @@ internal sealed partial class RpcClientInvocationScheduler(
     /// </summary>
     private async Task InvokeHttpInOrderAsync(ScriptInvocationContext context, string functionGroup)
     {
+        bool alreadyCanceled = context.CancellationToken.IsCancellationRequested;
         using CancellationTokenSource operation =
             CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken, _stoppedSource.Token);
-        (RateLimitLease lease, long? unavailableSince) = await AcquireHttpAdmissionAsync(context, operation);
+        (RateLimitLease lease, long? unavailableSince) = await AcquireHttpAdmissionAsync(context, operation, alreadyCanceled);
         using RateLimitLease turn = lease;
         if (!turn.IsAcquired)
         {
@@ -123,13 +130,15 @@ internal sealed partial class RpcClientInvocationScheduler(
             throw new InvalidOperationException("The HTTP invocation admission queue is unavailable.");
         }
 
-        operation.Token.ThrowIfCancellationRequested();
+        // The channel owns the policy for sending an already-canceled invocation if dispatch need not wait.
+        CancellationToken dispatchToken = alreadyCanceled ? _stoppedSource.Token : operation.Token;
+        dispatchToken.ThrowIfCancellationRequested();
         Task changed = _channelRegistry.GetChangeTask();
         ValueTask<IReadOnlyList<WorkerChannel>> ready = _channelRegistry.GetReadyChannelsAsync();
         if (ready.IsCompletedSuccessfully)
         {
             IReadOnlyList<WorkerChannel> snapshot = ready.Result;
-            if (TryDispatchInvocation(context, functionGroup, snapshot, operation.Token, out _))
+            if (TryDispatchInvocation(context, functionGroup, snapshot, dispatchToken, out _))
             {
                 return;
             }
@@ -137,6 +146,7 @@ internal sealed partial class RpcClientInvocationScheduler(
             ready = new(snapshot);
         }
 
+        operation.Token.ThrowIfCancellationRequested();
         await WaitForChannelAsync(context, functionGroup, ready, changed, operation.Token, unavailableSince);
     }
 
@@ -146,13 +156,19 @@ internal sealed partial class RpcClientInvocationScheduler(
     /// </summary>
     /// <param name="context">The invocation waiting for its admission turn.</param>
     /// <param name="operation">The cancellation scope shared by FIFO queueing and subsequent channel waiting.</param>
+    /// <param name="alreadyCanceled">True if the invocation may try immediate dispatch but must not queue.</param>
     /// <returns>The caller-owned turn and any matching-worker absence timestamp carried into channel waiting.</returns>
     private async ValueTask<(RateLimitLease Lease, long? UnavailableSince)> AcquireHttpAdmissionAsync(
-        ScriptInvocationContext context, CancellationTokenSource operation)
+        ScriptInvocationContext context, CancellationTokenSource operation, bool alreadyCanceled)
     {
         ValueTask<RateLimitLease> acquisition;
         try
         {
+            if (alreadyCanceled)
+            {
+                return (_httpAdmission.AttemptAcquire(1), null);
+            }
+
             acquisition = _httpAdmission.AcquireAsync(1, operation.Token);
         }
         catch (ObjectDisposedException) when (_stoppedSource.IsCancellationRequested)
@@ -295,9 +311,24 @@ internal sealed partial class RpcClientInvocationScheduler(
 
             string invocationId = context.ExecutionContext.InvocationId.ToString();
             bool full = false;
+
+            bool TryAcceptInvocation()
+            {
+                // Stop must observe the post before shutdown can snapshot accepted work.
+                lock (_admissionLock)
+                {
+                    if (_stopped)
+                    {
+                        throw new OperationCanceledException(_stoppedSource.Token);
+                    }
+
+                    return channel.TryAcceptInvocation(context, out full);
+                }
+            }
+
             bool accepted = _invocationTracker is null
-                ? channel.TryAcceptInvocation(context, out full)
-                : _invocationTracker.TryDispatchInvocation(invocationId, channel.Id, () => channel.TryAcceptInvocation(context, out full));
+                ? TryAcceptInvocation()
+                : _invocationTracker.TryDispatchInvocation(invocationId, channel.Id, TryAcceptInvocation);
             atCapacity = full;
             if (!accepted)
             {
@@ -445,7 +476,7 @@ internal sealed partial class RpcClientInvocationScheduler(
                         }
                     }
 
-                    await Task.WhenAny(changes).WaitAsync(cancellationToken);
+                    await WaitForCapacityChangeAsync(changes, cancellationToken);
                 }
                 else
                 {
@@ -461,6 +492,17 @@ internal sealed partial class RpcClientInvocationScheduler(
         {
             throw MissingWorkerTimeout(context, functionGroup);
         }
+    }
+
+    internal static async Task WaitForCapacityChangeAsync(List<Task> changes, CancellationToken cancellationToken)
+    {
+        // Complete the race itself so WhenAny detaches from still-pending shared notifications.
+        TaskCompletionSource canceled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using CancellationTokenRegistration registration =
+            cancellationToken.UnsafeRegister(static state => ((TaskCompletionSource)state).TrySetResult(), canceled);
+        changes.Add(canceled.Task);
+        await Task.WhenAny(changes);
+        cancellationToken.ThrowIfCancellationRequested();
     }
 
     /// <summary>

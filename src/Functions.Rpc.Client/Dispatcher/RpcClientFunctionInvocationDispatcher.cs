@@ -174,13 +174,13 @@ internal sealed partial class RpcClientFunctionInvocationDispatcher : IRpcClient
     /// </summary>
     public void PreShutdown()
     {
-        if (_disposed || _stopping)
+        if (!_disposed && !_stopping)
         {
-            return;
+            _stopping = true;
+            State = FunctionInvocationDispatcherState.Disposing;
         }
 
-        _stopping = true;
-        State = FunctionInvocationDispatcherState.Disposing;
+        // A concurrent caller may have set the dispatcher state without closing scheduler admission yet.
         _scheduler.Stop();
     }
 
