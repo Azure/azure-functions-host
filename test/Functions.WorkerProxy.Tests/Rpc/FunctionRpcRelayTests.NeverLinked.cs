@@ -397,6 +397,7 @@ public partial class FunctionRpcRelayTests
         Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(assignment));
         Assert.True(manager.OnWorkerAttached(1));
         Assert.True(manager.OnWorkerStartStream(1, "worker"));
+        await clock.WaitForTimerAsync(timeout.Token);
         Assert.True(manager.OnSessionTerminated(1, workerStreamFailed: true));
         await clock.WaitForTimerDisposedAsync(timeout.Token);
 
