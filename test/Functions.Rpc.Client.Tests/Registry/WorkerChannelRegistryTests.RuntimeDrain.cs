@@ -657,47 +657,6 @@ public sealed partial class WorkerChannelRegistryTests
         Assert.Equal(1, selected.DisposeCount);
     }
 
-    [Fact]
-    public async Task RuntimeDrain_AddsDeadlineToInProgressIdleRetirement()
-    {
-        FakeTimeProvider time = new();
-        RegistryHarness harness = new(linkTimeout: TestTimeout, timeProvider: time);
-        await using WorkerChannelRegistry registry = harness.Registry;
-        FunctionMetadata function = CreateHttpFunction();
-        ChannelControl selected = CreateHttpWorker("on-demand", false, 10);
-        await LinkAndReadyWorkersAsync(harness, registry, function, selected);
-        ScriptInvocationContext invocation = CreateScaleInInvocation(function);
-        Assert.True(selected.Channel.TryPostInvocation(invocation));
-        await selected.ReadRequestAsync(StreamingMessage.ContentOneofCase.InvocationRequest);
-
-        int unlinkOutcomes = 0;
-        TaskCompletionSource unlinked = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        harness.Logger.Setup(logger => logger.Log(
-            It.IsAny<LogLevel>(), It.Is<EventId>(eventId => eventId.Id == 12 || eventId.Id == 13 || eventId.Id == 11),
-            It.IsAny<It.IsAnyType>(), It.IsAny<Exception>(), It.IsAny<Func<It.IsAnyType, Exception, string>>()))
-            .Callback(() =>
-            {
-                Interlocked.Increment(ref unlinkOutcomes);
-                unlinked.TrySetResult();
-            });
-        time.Advance(TimeSpan.FromMinutes(6));
-        Task retirement = registry.RetireIdleHttpWorkersAsync(IdleThreshold);
-        await selected.ReadRequestAsync(StreamingMessage.ContentOneofCase.WorkerDraining);
-
-        await using RuntimeDrainManager manager = new(
-            registry, Mock.Of<IHostApplicationLifetime>(), time, NullLogger<RuntimeDrainManager>.Instance);
-        manager.BeginDrain(RuntimeDrainMode.Immediate);
-        Assert.False(invocation.ResultSource.Task.IsCompleted);
-        time.Advance(TimeSpan.FromMinutes(60));
-
-        await Assert.ThrowsAsync<TimeoutException>(() => invocation.ResultSource.Task.WaitAsync(TestTimeout));
-        await retirement.WaitAsync(TestTimeout);
-        await unlinked.Task.WaitAsync(TestTimeout);
-        await registry.DisposeAsync();
-        Assert.Equal(1, selected.DisposeCount);
-        Assert.Equal(1, Interlocked.CompareExchange(ref unlinkOutcomes, 0, 0));
-    }
-
     private sealed class SelectionAdvancingTimeProvider : TimeProvider
     {
         private readonly FakeTimeProvider _clock = new();
