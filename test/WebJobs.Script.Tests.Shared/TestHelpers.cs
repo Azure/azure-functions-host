@@ -321,8 +321,9 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
             return new DirectoryInfo(path);
         }
 
-        // FileWriter holds log files open for write (sharing only Read) while flushing,
-        // so readers must allow ReadWrite sharing to avoid racing with timer-based flushes.
+        /// <summary>
+        /// Reads a log file during concurrent appends. The result may not include an in-progress flush.
+        /// </summary>
         public static string[] ReadAllLinesShared(string path)
         {
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
@@ -340,14 +341,13 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
 
         private static async Task<string[]> ReadAllLinesSafeAsync(string logFile)
         {
-            // Log files are briefly opened exclusively when FileWriter creates them,
-            // so retry a few times on IOException before surfacing the failure.
+            // Don't share the write handle: callers expect the current flush to finish before they read.
             const int maxAttempts = 3;
             for (int attempt = 1; ; attempt++)
             {
                 try
                 {
-                    return ReadAllLinesShared(logFile);
+                    return File.ReadAllLines(logFile);
                 }
                 catch (IOException) when (attempt < maxAttempts)
                 {
