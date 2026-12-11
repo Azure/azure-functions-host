@@ -23,6 +23,9 @@ public sealed class WorkerLinkEndpointIntegrationTests
 {
     private const string WorkerId = "worker-pod-abc123";
     private static readonly Uri Endpoint = new("http://worker-proxy:50053");
+    private static readonly WorkerLinkRuntimeIdentity RuntimeIdentity =
+        new("functions", "runtime-pod", new("test-app", 42, "test-stamp"));
+
     private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(30);
     private readonly Mock<IWorkerChannelRegistry> _registry = new(MockBehavior.Strict);
 
@@ -49,7 +52,7 @@ public sealed class WorkerLinkEndpointIntegrationTests
         using var timeout = new CancellationTokenSource(TestTimeout);
         TaskCompletionSource invoked = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource<WorkerLinkResult> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        _registry.Setup(value => value.LinkAsync(WorkerId, Endpoint, null, It.IsAny<CancellationToken>()))
+        _registry.Setup(value => value.LinkAsync(WorkerId, Endpoint, RuntimeIdentity, It.IsAny<CancellationToken>()))
             .Returns((string _, Uri _, WorkerLinkRuntimeIdentity? _, CancellationToken token) =>
             {
                 invoked.TrySetResult();
@@ -121,22 +124,30 @@ public sealed class WorkerLinkEndpointIntegrationTests
         _registry.VerifyNoOtherCalls();
     }
 
-    [Fact]
-    public async Task Put_NullRuntimeIdentity_LinksWithoutIdentity()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Put_MissingOrNullRuntimeIdentity_ReturnsRequiredWithoutCallingRegistry(bool explicitNull)
     {
-        string request = JsonSerializer.Serialize(new
-        {
-            workerGrpcEndpoint = Endpoint.AbsoluteUri,
-            runtimeIdentity = (object?)null,
-        });
+        string request = explicitNull
+            ? JsonSerializer.Serialize(new
+            {
+                workerGrpcEndpoint = Endpoint.AbsoluteUri,
+                runtimeIdentity = (object?)null,
+            })
+            : JsonSerializer.Serialize(new
+            {
+                workerGrpcEndpoint = Endpoint.AbsoluteUri,
+            });
         using var timeout = new CancellationTokenSource(TestTimeout);
-        SetupLink();
         await using WorkerLinkTestHost host = await WorkerLinkTestHost.StartAsync(timeout.Token, _registry.Object);
 
         using HttpResponseMessage response = await host.PutAsync(request, timeout.Token);
 
-        await AssertLinkResponseAsync(response, HttpStatusCode.Created, timeout.Token);
-        VerifyLink();
+        JsonElement error = Assert.Single(await ReadValidationErrorsAsync(response, timeout.Token));
+        Assert.Equal("Required", error.GetProperty("code").GetString());
+        Assert.Equal("runtimeIdentity", error.GetProperty("target").GetString());
+        _registry.VerifyNoOtherCalls();
     }
 
     [Fact]
@@ -146,7 +157,7 @@ public sealed class WorkerLinkEndpointIntegrationTests
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
         TaskCompletionSource<CancellationToken> invoked = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource<WorkerLinkResult> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        _registry.Setup(value => value.LinkAsync(WorkerId, Endpoint, null, It.IsAny<CancellationToken>()))
+        _registry.Setup(value => value.LinkAsync(WorkerId, Endpoint, RuntimeIdentity, It.IsAny<CancellationToken>()))
             .Returns((string _, Uri _, WorkerLinkRuntimeIdentity? _, CancellationToken token) =>
             {
                 invoked.TrySetResult(token);
@@ -176,7 +187,12 @@ public sealed class WorkerLinkEndpointIntegrationTests
         using var timeout = new CancellationTokenSource(TestTimeout);
         SetupLink();
         await using WorkerLinkTestHost host = await WorkerLinkTestHost.StartAsync(timeout.Token, _registry.Object);
-        string json = JsonSerializer.Serialize(new { workerGrpcEndpoint = Endpoint.AbsoluteUri, workerHttpEndpoint = httpEndpoint });
+        string json = JsonSerializer.Serialize(new
+        {
+            workerGrpcEndpoint = Endpoint.AbsoluteUri,
+            workerHttpEndpoint = httpEndpoint,
+            runtimeIdentity = RuntimeIdentity
+        });
 
         using HttpResponseMessage response = await host.PutAsync(json, timeout.Token);
 
@@ -215,16 +231,16 @@ public sealed class WorkerLinkEndpointIntegrationTests
     }
 
     [Fact]
-    public async Task Put_EmptyObject_ReturnsRequiredGrpcEndpointError()
+    public async Task Put_EmptyObject_ReturnsRequiredEndpointAndIdentityErrors()
     {
         using var timeout = new CancellationTokenSource(TestTimeout);
         await using WorkerLinkTestHost host = await WorkerLinkTestHost.StartAsync(timeout.Token, _registry.Object);
 
         using HttpResponseMessage response = await host.PutAsync("{}", timeout.Token);
-        JsonElement error = Assert.Single(await ReadValidationErrorsAsync(response, timeout.Token));
-
-        Assert.Equal("Required", error.GetProperty("code").GetString());
-        Assert.Equal("workerGrpcEndpoint", error.GetProperty("target").GetString());
+        JsonElement[] errors = await ReadValidationErrorsAsync(response, timeout.Token);
+        Assert.Equal(["workerGrpcEndpoint", "runtimeIdentity"],
+            errors.Select(error => error.GetProperty("target").GetString()));
+        Assert.All(errors, error => Assert.Equal("Required", error.GetProperty("code").GetString()));
         _registry.VerifyNoOtherCalls();
     }
 
@@ -233,9 +249,12 @@ public sealed class WorkerLinkEndpointIntegrationTests
     {
         using var timeout = new CancellationTokenSource(TestTimeout);
         await using WorkerLinkTestHost host = await WorkerLinkTestHost.StartAsync(timeout.Token, _registry.Object);
-        const string json = """
-            {"workerGrpcEndpoint":"relative/grpc","workerHttpEndpoint":"relative/http"}
-            """;
+        string json = JsonSerializer.Serialize(new
+        {
+            workerGrpcEndpoint = "relative/grpc",
+            workerHttpEndpoint = "relative/http",
+            runtimeIdentity = RuntimeIdentity
+        });
 
         using HttpResponseMessage response = await host.PutAsync(json, timeout.Token);
         JsonElement[] errors = await ReadValidationErrorsAsync(response, timeout.Token);
@@ -286,8 +305,10 @@ public sealed class WorkerLinkEndpointIntegrationTests
         using var timeout = new CancellationTokenSource(TestTimeout);
         SetupLink();
         await using WorkerLinkTestHost host = await WorkerLinkTestHost.StartAsync(timeout.Token, _registry.Object);
+        string runtimeIdentityJson = JsonSerializer.Serialize(
+            RuntimeIdentity, new JsonSerializerOptions(JsonSerializerDefaults.Web));
         string json = $$"""
-            {"workerGrpcEndpoint":"{{Endpoint.AbsoluteUri}}","{{propertyName}}":{{identityJson}}}
+            {"workerGrpcEndpoint":"{{Endpoint.AbsoluteUri}}","runtimeIdentity":{{runtimeIdentityJson}},"{{propertyName}}":{{identityJson}}}
             """;
 
         using HttpResponseMessage response = await host.PutAsync(json, timeout.Token);
@@ -300,13 +321,14 @@ public sealed class WorkerLinkEndpointIntegrationTests
     public async Task Put_BodyWorkerId_DoesNotBypassEndpointConflict()
     {
         using var timeout = new CancellationTokenSource(TestTimeout);
-        _registry.Setup(value => value.LinkAsync(WorkerId, Endpoint, null, It.IsAny<CancellationToken>()))
+        _registry.Setup(value => value.LinkAsync(WorkerId, Endpoint, RuntimeIdentity, It.IsAny<CancellationToken>()))
             .ThrowsAsync(new WorkerLinkException(WorkerLinkFailureReason.Conflict, "Endpoint conflict."));
         await using WorkerLinkTestHost host = await WorkerLinkTestHost.StartAsync(timeout.Token, _registry.Object);
         string json = JsonSerializer.Serialize(new
         {
             workerId = "another-worker",
             workerGrpcEndpoint = Endpoint.AbsoluteUri,
+            runtimeIdentity = RuntimeIdentity,
         });
 
         using HttpResponseMessage response = await host.PutAsync(json, timeout.Token);
@@ -428,7 +450,7 @@ public sealed class WorkerLinkEndpointIntegrationTests
     {
         const string privateDiagnostic = "private-worker-detail-do-not-return";
         using var timeout = new CancellationTokenSource(TestTimeout);
-        _registry.Setup(value => value.LinkAsync(WorkerId, Endpoint, null, It.IsAny<CancellationToken>()))
+        _registry.Setup(value => value.LinkAsync(WorkerId, Endpoint, RuntimeIdentity, It.IsAny<CancellationToken>()))
             .ThrowsAsync(new WorkerLinkException(reason, privateDiagnostic, new Exception(privateDiagnostic)));
         await using WorkerLinkTestHost host = await WorkerLinkTestHost.StartAsync(timeout.Token, _registry.Object);
 
@@ -445,7 +467,7 @@ public sealed class WorkerLinkEndpointIntegrationTests
         const string privateDiagnostic = "private-timeout-detail-do-not-return";
         using var timeout = new CancellationTokenSource(TestTimeout);
         CancellationToken registryToken = default;
-        _registry.Setup(value => value.LinkAsync(WorkerId, Endpoint, null, It.IsAny<CancellationToken>()))
+        _registry.Setup(value => value.LinkAsync(WorkerId, Endpoint, RuntimeIdentity, It.IsAny<CancellationToken>()))
             .Callback<string, Uri, WorkerLinkRuntimeIdentity?, CancellationToken>((_, _, _, token) => registryToken = token)
             .ThrowsAsync(new TimeoutException(privateDiagnostic));
         await using WorkerLinkTestHost host = await WorkerLinkTestHost.StartAsync(timeout.Token, _registry.Object);
@@ -459,15 +481,15 @@ public sealed class WorkerLinkEndpointIntegrationTests
     }
 
     private static string LinkJson()
-        => JsonSerializer.Serialize(new { workerGrpcEndpoint = Endpoint.AbsoluteUri });
+        => JsonSerializer.Serialize(new { workerGrpcEndpoint = Endpoint.AbsoluteUri, runtimeIdentity = RuntimeIdentity });
 
     private void SetupLink(string workerId = WorkerId, bool isNewLink = true)
-        => _registry.Setup(value => value.LinkAsync(workerId, Endpoint, null, It.IsAny<CancellationToken>()))
+        => _registry.Setup(value => value.LinkAsync(workerId, Endpoint, RuntimeIdentity, It.IsAny<CancellationToken>()))
             .ReturnsAsync(new WorkerLinkResult(null!, isNewLink));
 
     private void VerifyLink(string workerId = WorkerId)
     {
-        _registry.Verify(value => value.LinkAsync(workerId, Endpoint, null, It.IsAny<CancellationToken>()), Times.Once);
+        _registry.Verify(value => value.LinkAsync(workerId, Endpoint, RuntimeIdentity, It.IsAny<CancellationToken>()), Times.Once);
         _registry.VerifyNoOtherCalls();
     }
 
@@ -489,7 +511,7 @@ public sealed class WorkerLinkEndpointIntegrationTests
             Assert.Equal(new[] { "code", "target" },
                 error.EnumerateObject().Select(property => property.Name).Order(StringComparer.Ordinal));
             Assert.Contains(error.GetProperty("code").GetString(), new[] { "Required", "InvalidEndpoint", "InvalidBody" });
-            Assert.Contains(error.GetProperty("target").GetString(), new[] { "request", "workerId", "workerGrpcEndpoint" });
+            Assert.Contains(error.GetProperty("target").GetString(), new[] { "request", "workerId", "workerGrpcEndpoint", "runtimeIdentity" });
         });
         return errors;
     }

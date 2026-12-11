@@ -242,6 +242,7 @@ if (autoLink)
         workerHttpEndpoint,
         platformEndpoint,
         workerId,
+        HostContainerName,
         dependencies,
         services.GetRequiredService<ResourceNotificationService>(),
         services.GetRequiredService<Microsoft.Extensions.Logging.ILogger<HostLinkService>>(),
