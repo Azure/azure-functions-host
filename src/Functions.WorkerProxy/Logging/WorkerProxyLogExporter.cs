@@ -5,6 +5,7 @@ using System;
 using Azure.Functions.WorkerProxy.Http;
 using Azure.Functions.WorkerProxy.Management;
 using Azure.Functions.WorkerProxy.Rpc;
+using Azure.Functions.WorkerProxy.State;
 using Microsoft.Extensions.Logging;
 using OpenTelemetry;
 using OpenTelemetry.Logs;
@@ -25,6 +26,9 @@ internal sealed class WorkerProxyLogExporter(IWorkerSystemEventGenerator eventGe
 
     internal static readonly string RelayCategory =
         typeof(FunctionRpcRelay).FullName!;
+
+    internal static readonly string PodStateManagerCategory =
+        typeof(WorkerPodStateManager).FullName!;
 
     private readonly IWorkerSystemEventGenerator _eventGenerator =
         eventGenerator ?? throw new ArgumentNullException(nameof(eventGenerator));
