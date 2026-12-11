@@ -15,10 +15,4 @@ namespace Azure.Functions.WorkerProxy.Rpc;
 /// </param>
 /// <param name="Exception">The originating exception, when the terminal condition was cancellation or a stream failure.</param>
 internal sealed record FunctionRpcRelayTerminalState(long SessionId, FunctionRpcRelayTerminationReason Reason,
-    FunctionRpcRelaySide? Side, Exception? Exception)
-{
-    /// <summary>
-    /// Gets whether the Runtime call can close cleanly after a successful WorkerTerminate write during drain.
-    /// </summary>
-    public bool IsExpectedWorkerClose { get; init; }
-}
+    FunctionRpcRelaySide? Side, Exception? Exception);

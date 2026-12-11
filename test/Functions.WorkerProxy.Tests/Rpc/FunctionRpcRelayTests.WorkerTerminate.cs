@@ -1,6 +1,7 @@
 // Copyright (c) .NET Foundation. All rights reserved.
 // Licensed under the MIT License. See License.txt in the project root for license information.
 
+using System;
 using System.IO;
 using System.Net.Http;
 using System.Threading;
@@ -89,6 +90,7 @@ public partial class FunctionRpcRelayTests
     [InlineData("forwarded")]
     [InlineData("write-failed")]
     [InlineData("runtime-closed")]
+    [InlineData("runtime-canceling")]
     [InlineData("proxy-stopping")]
     [InlineData("worker-fault")]
     [InlineData("queued")]
@@ -101,17 +103,25 @@ public partial class FunctionRpcRelayTests
         Channel<StreamingMessage> runtimeInput = Channel.CreateBounded<StreamingMessage>(1);
         Channel<StreamingMessage> runtimeOutput = Channel.CreateUnbounded<StreamingMessage>();
         Channel<StreamingMessage> workerInput = Channel.CreateUnbounded<StreamingMessage>();
-        TaskCompletionSource<StreamingMessage> writeEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Channel<StreamingMessage> workerOutput = Channel.CreateUnbounded<StreamingMessage>();
         TaskCompletionSource writeFinished = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        Mock<IServerStreamWriter<StreamingMessage>> workerWriter = new(MockBehavior.Strict);
-        workerWriter.Setup(writer => writer.WriteAsync(It.IsAny<StreamingMessage>(), It.IsAny<CancellationToken>()))
+        TaskCompletionSource<CancellationToken> runtimeWriteToken = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Mock<IServerStreamWriter<StreamingMessage>> runtimeWriter = new(MockBehavior.Strict);
+        runtimeWriter.Setup(writer => writer.WriteAsync(It.IsAny<StreamingMessage>(), It.IsAny<CancellationToken>()))
             .Returns((StreamingMessage message, CancellationToken token) =>
             {
-                writeEntered.TrySetResult(message);
-                return writeFinished.Task.WaitAsync(token);
+                runtimeWriteToken.TrySetResult(token);
+                return runtimeOutput.Writer.WriteAsync(message, token).AsTask();
+            });
+        Mock<IServerStreamWriter<StreamingMessage>> workerWriter = new(MockBehavior.Strict);
+        workerWriter.Setup(writer => writer.WriteAsync(It.IsAny<StreamingMessage>(), It.IsAny<CancellationToken>()))
+            .Returns(async (StreamingMessage message, CancellationToken token) =>
+            {
+                await workerOutput.Writer.WriteAsync(message, token);
+                await writeFinished.Task.WaitAsync(token);
             });
         Task<FunctionRpcRelayTerminalState> runtime = relay.AttachAsync(FunctionRpcRelaySide.Runtime,
-            CreateMessageReader(runtimeInput.Reader), CreateMessageWriter(runtimeOutput.Writer), runtimeCancellation.Token);
+            CreateMessageReader(runtimeInput.Reader), runtimeWriter.Object, runtimeCancellation.Token);
         Task<FunctionRpcRelayTerminalState> worker = relay.AttachAsync(FunctionRpcRelaySide.Worker,
             CreateMessageReader(workerInput.Reader), workerWriter.Object, timeout.Token);
 
@@ -126,10 +136,10 @@ public partial class FunctionRpcRelayTests
             await runtimeInput.Writer.WriteAsync(new() { WorkerDraining = new() }, timeout.Token);
             Assert.True(Assert.IsType<WorkerPodState>((await change).State).IsDraining);
 
-            bool queued = outcome is "queued";
+            bool queued = string.Equals(outcome, "queued", StringComparison.Ordinal);
             StreamingMessage message = queued ? CreateMessage("block-writer") : new() { WorkerTerminate = new() };
             await runtimeInput.Writer.WriteAsync(message, timeout.Token);
-            Assert.Equal(message, await writeEntered.Task.WaitAsync(timeout.Token));
+            Assert.Equal(message, await workerOutput.Reader.ReadAsync(timeout.Token));
             if (queued)
             {
                 await runtimeInput.Writer.WriteAsync(new() { WorkerTerminate = new() }, timeout.Token);
@@ -139,9 +149,13 @@ public partial class FunctionRpcRelayTests
             }
 
             IOException? fault = null;
-            if (outcome is "worker-fault")
+            if (string.Equals(outcome, "worker-fault", StringComparison.Ordinal))
             {
                 writeFinished.TrySetResult();
+                // The next frame cannot reach the same writer until the relay has recorded the terminate write.
+                StreamingMessage afterTerminate = CreateMessage("after-terminate");
+                await runtimeInput.Writer.WriteAsync(afterTerminate, timeout.Token);
+                Assert.Equal(afterTerminate, await workerOutput.Reader.ReadAsync(timeout.Token));
                 fault = new("The Worker stream failed.");
             }
 
@@ -167,6 +181,10 @@ public partial class FunctionRpcRelayTests
                     case "runtime-closed":
                         runtimeCancellation.Cancel();
                         break;
+                    case "runtime-canceling":
+                        await CancelRuntimeBeforeStatusAsync(runtimeCancellation, await runtimeWriteToken.Task.WaitAsync(timeout.Token),
+                            writeFinished, runtime, timeout.Token);
+                        break;
                     case "proxy-stopping":
                         await relay.StopAsync(timeout.Token);
                         break;
@@ -174,18 +192,46 @@ public partial class FunctionRpcRelayTests
             }
 
             FunctionRpcRelayTerminalState terminal = await runtime.WaitAsync(timeout.Token);
+            FunctionRpcRelayTerminationReason originalReason = fault is null
+                ? FunctionRpcRelayTerminationReason.PeerClosed
+                : FunctionRpcRelayTerminationReason.Faulted;
+            FunctionRpcRelayTerminationReason runtimeReason = string.Equals(outcome, "forwarded", StringComparison.Ordinal)
+                ? FunctionRpcRelayTerminationReason.ExpectedWorkerClose
+                : originalReason;
             Assert.Equal(FunctionRpcRelaySide.Worker, terminal.Side);
-            Assert.Equal(fault is null ? FunctionRpcRelayTerminationReason.PeerClosed : FunctionRpcRelayTerminationReason.Faulted, terminal.Reason);
+            Assert.Equal(runtimeReason, terminal.Reason);
             Assert.Same(fault, terminal.Exception);
-            Assert.Equal(outcome is "forwarded", terminal.IsExpectedWorkerClose);
             FunctionRpcRelayTerminalState workerResult = await worker.WaitAsync(timeout.Token);
-            Assert.Equal(terminal.Reason, workerResult.Reason);
-            Assert.False(workerResult.IsExpectedWorkerClose);
-            workerWriter.Verify(writer => writer.WriteAsync(It.IsAny<StreamingMessage>(), It.IsAny<CancellationToken>()), Times.Once);
+            Assert.Equal(originalReason, workerResult.Reason);
+            Assert.False(workerOutput.Reader.TryRead(out _));
         }
         finally
         {
             writeFinished.TrySetResult();
+        }
+    }
+
+    private static async Task CancelRuntimeBeforeStatusAsync(
+        CancellationTokenSource runtimeCancellation, CancellationToken runtimeStreamToken,
+        TaskCompletionSource writeFinished, Task runtime, CancellationToken cancellationToken)
+    {
+        TaskCompletionSource runtimeClosing = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using CancellationTokenRegistration closing = runtimeStreamToken.Register(() => runtimeClosing.TrySetResult());
+        await runtimeClosing.Task.WaitAsync(cancellationToken);
+
+        // The Host token is canceled, but defer propagation to the already-registered relay wait.
+        TaskCompletionSource releaseCancellation = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using CancellationTokenRegistration delay = runtimeCancellation.Token.Register(() => releaseCancellation.Task.GetAwaiter().GetResult());
+        Task cancellation = runtimeCancellation.CancelAsync();
+        try
+        {
+            writeFinished.TrySetResult();
+            await runtime.WaitAsync(cancellationToken);
+        }
+        finally
+        {
+            releaseCancellation.TrySetResult();
+            await cancellation;
         }
     }
 }
