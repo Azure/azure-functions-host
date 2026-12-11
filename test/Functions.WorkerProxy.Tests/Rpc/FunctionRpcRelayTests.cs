@@ -624,7 +624,8 @@ public partial class FunctionRpcRelayTests
         return CreateClient(factory.GetFunctionRpcAddress(side), cancellationToken);
     }
 
-    private static RelayClient CreateClient(Uri address, CancellationToken cancellationToken, Metadata? headers = null)
+    private static RelayClient CreateClient(Uri address, CancellationToken cancellationToken, Metadata? headers = null,
+        HttpMessageHandler? httpHandler = null)
     {
         UriBuilder normalizedAddress = new(address);
         if (IPAddress.TryParse(address.Host.Trim('[', ']'), out IPAddress? ipAddress)
@@ -635,7 +636,7 @@ public partial class FunctionRpcRelayTests
 
         GrpcChannel channel = GrpcChannel.ForAddress(normalizedAddress.Uri, new GrpcChannelOptions
         {
-            HttpHandler = new HttpClientHandler
+            HttpHandler = httpHandler ?? new HttpClientHandler
             {
                 ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator
             }

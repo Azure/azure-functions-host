@@ -72,6 +72,7 @@ internal sealed class FunctionRpcRelayService(
 
         context.Status = terminalState.Reason switch
         {
+            FunctionRpcRelayTerminationReason.ExpectedWorkerClose => Status.DefaultSuccess,
             FunctionRpcRelayTerminationReason.PeerClosed =>
                 new Status(StatusCode.Unavailable, "A FunctionRpc relay peer closed its stream."),
             FunctionRpcRelayTerminationReason.Canceled =>

@@ -26,5 +26,10 @@ internal enum FunctionRpcRelayTerminationReason
     /// <summary>
     /// The WorkerProxy application requested shutdown.
     /// </summary>
-    Shutdown
+    Shutdown,
+
+    /// <summary>
+    /// The Runtime-facing result when a draining Worker closed and the terminate write succeeded.
+    /// </summary>
+    ExpectedWorkerClose
 }
