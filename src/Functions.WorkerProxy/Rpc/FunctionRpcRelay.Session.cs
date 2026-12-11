@@ -15,6 +15,7 @@ using Azure.Functions.WorkerProxy.Identity;
 using Azure.Functions.WorkerProxy.Logging;
 using Azure.Functions.WorkerProxy.State;
 using Grpc.Core;
+using Microsoft.AspNetCore.Connections;
 using Microsoft.Azure.WebJobs.Script.Grpc.Messages;
 using Microsoft.Azure.WebJobs.Script.Grpc.TokenServiceProxy;
 using Microsoft.Azure.WebJobs.Script.Grpc.Transport;
@@ -210,13 +211,14 @@ internal sealed partial class FunctionRpcRelay
             if (!_completion.Task.IsCompleted)
             {
                 FunctionRpcRelayTerminalState terminalState = await ClassifyCompletionAsync(side, firstCompletedTask, cancellationToken);
-                // Kestrel can surface a canceled Worker read as an IOException.
+                bool requestReadEnded = ReferenceEquals(firstCompletedTask, readTask);
                 bool workerCallEnded = side == FunctionRpcRelaySide.Worker && terminalState.Reason switch
                 {
-                    FunctionRpcRelayTerminationReason.PeerClosed => ReferenceEquals(firstCompletedTask, readTask),
-                    FunctionRpcRelayTerminationReason.Canceled => cancellationToken.IsCancellationRequested &&
-                        (terminalState.Exception is OperationCanceledException ||
-                         (ReferenceEquals(firstCompletedTask, readTask) && terminalState.Exception is IOException)),
+                    FunctionRpcRelayTerminationReason.PeerClosed => requestReadEnded,
+                    FunctionRpcRelayTerminationReason.Canceled when cancellationToken.IsCancellationRequested =>
+                        terminalState.Exception is OperationCanceledException || (requestReadEnded && terminalState.Exception is IOException),
+                    FunctionRpcRelayTerminationReason.Canceled or FunctionRpcRelayTerminationReason.Faulted =>
+                        requestReadEnded && IsWorkerTransportReset(terminalState.Exception),
                     _ => false
                 };
                 TryTerminate(terminalState, workerCallEnded);
@@ -887,6 +889,21 @@ internal sealed partial class FunctionRpcRelay
             }
         }
 
+        private static bool IsWorkerTransportReset(Exception? exception)
+        {
+            for (Exception? current = exception; current is not null; current = current.InnerException)
+            {
+                if (current is ConnectionResetException)
+                {
+                    return true;
+                }
+            }
+
+            // Before RequestAborted is signaled, Kestrel reports HTTP/2 RST_STREAM as a plain IOException.
+            return exception is IOException { InnerException: null } &&
+                string.Equals(exception.Message, "The client reset the request stream.", StringComparison.Ordinal);
+        }
+
         private bool TryTerminate(FunctionRpcRelayTerminalState terminalState, bool workerCallEnded)
         {
             lock (_stateLock)
@@ -922,7 +939,8 @@ internal sealed partial class FunctionRpcRelay
                         Exception: InvalidDataException
                     };
                     bool allowExpectedRetirement = terminalState.Reason is FunctionRpcRelayTerminationReason.PeerClosed
-                        or FunctionRpcRelayTerminationReason.Canceled;
+                        or FunctionRpcRelayTerminationReason.Canceled ||
+                        (workerCallEnded && _workerTerminateWrite is not null);
                     stateManager.OnSessionTerminated(id, assignmentFailed, workerStreamFailed, allowExpectedRetirement);
                 }
 

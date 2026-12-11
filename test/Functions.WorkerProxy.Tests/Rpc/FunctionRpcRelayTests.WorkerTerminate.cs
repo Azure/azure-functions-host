@@ -4,6 +4,7 @@
 using System;
 using System.IO;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -11,6 +12,8 @@ using Azure.Functions.WorkerProxy.Management;
 using Azure.Functions.WorkerProxy.Rpc;
 using Azure.Functions.WorkerProxy.State;
 using Grpc.Core;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.Azure.WebJobs.Script.Grpc.Messages;
 using Microsoft.Extensions.DependencyInjection;
 using Moq;
@@ -21,20 +24,30 @@ namespace Azure.Functions.WorkerProxy.Tests;
 public partial class FunctionRpcRelayTests
 {
     [Theory]
-    [InlineData(true, true, false, StatusCode.OK)]
-    [InlineData(true, true, true, StatusCode.OK)]
-    [InlineData(true, false, true, StatusCode.Cancelled)]
-    [InlineData(false, true, false, StatusCode.Unavailable)]
+    [InlineData(true, true, "eof", StatusCode.OK)]
+    [InlineData(true, true, "cancel", StatusCode.OK)]
+    [InlineData(true, true, "cancel-before-abort", StatusCode.OK)]
+    [InlineData(true, true, "reset", StatusCode.OK)]
+    [InlineData(true, false, "cancel", StatusCode.Cancelled)]
+    [InlineData(true, false, "reset", StatusCode.Unavailable)]
+    [InlineData(false, true, "eof", StatusCode.Unavailable)]
     public async Task WorkerTerminate_DrainedWorkerCloseFinishesRuntimeStreamCleanly(
-        bool drain, bool terminate, bool cancelWorker, StatusCode expectedStatus)
+        bool drain, bool terminate, string workerClose, StatusCode expectedStatus)
     {
-        await using WorkerProxyWebApplicationFactory factory = CreateFactory();
+        bool reset = string.Equals(workerClose, "reset", StringComparison.Ordinal);
+        bool cancelBeforeAbort = string.Equals(workerClose, "cancel-before-abort", StringComparison.Ordinal);
+        await using WorkerProxyWebApplicationFactory factory = new(configureServices: reset || cancelBeforeAbort
+            ? services => services.AddSingleton<IStartupFilter, WithholdWorkerAbortSignal>()
+            : null);
         using HttpClient management = factory.CreateWorkerProxyClient();
         using CancellationTokenSource timeout = new(TestTimeout);
         using CancellationTokenSource workerCancellation = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
         await using RelayClient runtime = CreateClient(factory.GetFunctionRpcAddress(FunctionRpcRelaySide.Runtime),
             timeout.Token, CreateRuntimeIdentityHeaders("valid"));
-        await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, workerCancellation.Token);
+        TaskCompletionSource<Socket> workerSocket = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using SocketsHttpHandler? resetTransport = reset ? CreateResetTransport(workerSocket) : null;
+        await using RelayClient worker = CreateClient(factory.GetFunctionRpcAddress(FunctionRpcRelaySide.Worker),
+            workerCancellation.Token, httpHandler: resetTransport);
         WorkerAssignRequest assignment = new()
         {
             StartupMode = "Preconfigured",
@@ -70,7 +83,13 @@ public partial class FunctionRpcRelayTests
         Task<StatusCode> runtimeStatus = runtime.WaitForTerminationAsync(timeout.Token);
         Assert.False(runtimeStatus.IsCompleted);
 
-        if (cancelWorker)
+        if (reset)
+        {
+            Socket socket = await workerSocket.Task.WaitAsync(timeout.Token);
+            socket.LingerState = new LingerOption(enable: true, seconds: 0);
+            socket.Dispose();
+        }
+        else if (cancelBeforeAbort || string.Equals(workerClose, "cancel", StringComparison.Ordinal))
         {
             await workerCancellation.CancelAsync();
         }
@@ -83,12 +102,13 @@ public partial class FunctionRpcRelayTests
         Assert.Equal(expectedStatus, await runtimeStatus.WaitAsync(timeout.Token));
         WorkerOriginState removed = await WaitForRemovalStateAsync(management, timeout.Token);
         Assert.Equal(WorkerLinkState.Unlinked, removed.Link.State);
-        Assert.Equal(!drain, removed.IsUnhealthy);
+        Assert.Equal(!drain || (reset && !terminate), removed.IsUnhealthy);
     }
 
     [Theory]
     [InlineData("forwarded")]
     [InlineData("write-failed")]
+    [InlineData("worker-write-fault")]
     [InlineData("runtime-closed")]
     [InlineData("runtime-canceling")]
     [InlineData("proxy-stopping")]
@@ -149,6 +169,7 @@ public partial class FunctionRpcRelayTests
             }
 
             IOException? fault = null;
+            bool workerWriteFault = string.Equals(outcome, "worker-write-fault", StringComparison.Ordinal);
             if (string.Equals(outcome, "worker-fault", StringComparison.Ordinal))
             {
                 writeFinished.TrySetResult();
@@ -158,11 +179,20 @@ public partial class FunctionRpcRelayTests
                 Assert.Equal(afterTerminate, await workerOutput.Reader.ReadAsync(timeout.Token));
                 fault = new("The Worker stream failed.");
             }
+            else if (workerWriteFault)
+            {
+                fault = new("The terminate write failed before the Worker closed.");
+                writeFinished.TrySetException(fault);
+            }
 
             Task<WorkerStatePollResult>? workerRemoval = !queued && fault is null
                 ? manager.WaitForChangeAsync(manager.State.Revision, timeout.Token)
                 : null;
-            workerInput.Writer.Complete(fault);
+            if (!workerWriteFault)
+            {
+                workerInput.Writer.Complete(fault);
+            }
+
             if (workerRemoval is not null)
             {
                 WorkerPodState removed = Assert.IsType<WorkerPodState>((await workerRemoval).State);
@@ -204,6 +234,11 @@ public partial class FunctionRpcRelayTests
             FunctionRpcRelayTerminalState workerResult = await worker.WaitAsync(timeout.Token);
             Assert.Equal(originalReason, workerResult.Reason);
             Assert.False(workerOutput.Reader.TryRead(out _));
+            if (fault is not null)
+            {
+                Assert.True(manager.State.RemovalRequested);
+                Assert.True(WorkerOriginState.FromState(manager.State).IsUnhealthy);
+            }
         }
         finally
         {
@@ -232,6 +267,51 @@ public partial class FunctionRpcRelayTests
         {
             releaseCancellation.TrySetResult();
             await cancellation;
+        }
+    }
+
+    private static SocketsHttpHandler CreateResetTransport(TaskCompletionSource<Socket> connected)
+    {
+        return new SocketsHttpHandler
+        {
+            ConnectCallback = async (context, cancellationToken) =>
+            {
+                Socket socket = new(SocketType.Stream, ProtocolType.Tcp);
+                try
+                {
+                    await socket.ConnectAsync(context.DnsEndPoint, cancellationToken);
+                    connected.TrySetResult(socket);
+                    return new NetworkStream(socket, ownsSocket: true);
+                }
+                catch
+                {
+                    socket.Dispose();
+                    throw;
+                }
+            }
+        };
+    }
+
+    private sealed class WithholdWorkerAbortSignal : IStartupFilter
+    {
+        public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next)
+        {
+            return app =>
+            {
+                app.Use(inner => context =>
+                {
+                    WorkerProxyEndpointConfiguration endpoints = context.RequestServices.GetRequiredService<WorkerProxyEndpointConfiguration>();
+                    if (endpoints.TryGetRelaySide(context.Connection.LocalPort, out FunctionRpcRelaySide side) &&
+                        side == FunctionRpcRelaySide.Worker)
+                    {
+                        // The transport can report the reset before Kestrel signals RequestAborted.
+                        context.RequestAborted = CancellationToken.None;
+                    }
+
+                    return inner(context);
+                });
+                next(app);
+            };
         }
     }
 }
