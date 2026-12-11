@@ -41,7 +41,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
                 Task.Run(() => WriteLogs(_logFilePath, numLines)));
 
             string logFile = Directory.EnumerateFiles(_logFilePath).Single();
-            string[] fileLines = File.ReadAllLines(logFile);
+            string[] fileLines = TestHelpers.ReadAllLinesShared(logFile);
             Assert.Equal((3 * numLines) + 1, fileLines.Length);
         }
 
@@ -100,13 +100,13 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
 
             // expect the new file to be empty because everything was flushed
             // to the previous file before it was created
-            var fileLines = File.ReadAllLines(files[0].FullName);
+            var fileLines = TestHelpers.ReadAllLinesShared(files[0].FullName);
             Assert.Equal(0, fileLines.Length);
 
             // make sure the new log is written to the new file
             fileWriter.AppendLine("test message");
             fileWriter.Flush();
-            fileLines = File.ReadAllLines(files[0].FullName);
+            fileLines = TestHelpers.ReadAllLinesShared(files[0].FullName);
             Assert.Equal(1, fileLines.Length);
         }
 
@@ -146,7 +146,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
             var files = directory.GetFiles().OrderByDescending(p => p.LastWriteTime).ToArray();
             Assert.Equal(1, files.Length);
 
-            var fileLines = File.ReadAllLines(files.Single().FullName);
+            var fileLines = TestHelpers.ReadAllLinesShared(files.Single().FullName);
             Assert.Equal(5, fileLines.Length);
         }
 
@@ -164,7 +164,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
             var files = directory.GetFiles().OrderByDescending(p => p.LastWriteTime).ToArray();
             Assert.Equal(1, files.Length);
 
-            var fileLines = File.ReadAllLines(files.Single().FullName);
+            var fileLines = TestHelpers.ReadAllLinesShared(files.Single().FullName);
             Assert.Equal(100, fileLines.Length);
         }
 
@@ -178,16 +178,18 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
             Assert.Equal(1, count);
 
             string logFile = directory.EnumerateFiles().First().FullName;
-            string[] fileLines = File.ReadAllLines(logFile);
+            string[] fileLines = TestHelpers.ReadAllLinesShared(logFile);
             Assert.Equal(3, fileLines.Length);
         }
 
         [Fact]
         public async Task LogsAreFlushedOnTimer()
         {
-            FileWriter fileWriter = new FileWriter(_logFilePath, flushIntervalMs: 10);
+            using var fileWriter = new FileWriter(_logFilePath, flushIntervalMs: 10);
+            // Create the file before appending so the reader cannot race its exclusive creation handle.
+            fileWriter.SetLogFile();
+            string logFile = Directory.EnumerateFiles(_logFilePath).Single();
 
-            // timer should elapse 50 times during this test
             int numLogs = 100;
             for (int i = 0; i < numLogs; i++)
             {
@@ -195,39 +197,58 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
                 await Task.Delay(5);
             }
 
-            int GetLogLineCount()
+            string[] lines = [];
+            bool LogsFlushed()
             {
-                var directory = new DirectoryInfo(_logFilePath);
-                int count = directory.EnumerateFiles().Count();
-                if (count < 1)
-                {
-                    return 0;
-                }
-
-                string logFile = directory.EnumerateFiles().First().FullName;
-                string[] fileLines = File.ReadAllLines(logFile);
-                return fileLines.Length;
+                lines = TestHelpers.ReadAllLinesShared(logFile);
+                return lines.Length == numLogs;
             }
 
-            await TestHelpers.Await(() => GetLogLineCount() == numLogs, timeout: 5000);
+            string GetFailureMessage()
+            {
+                var written = new HashSet<int>();
+                int unparseableLineCount = 0;
+                foreach (string line in lines)
+                {
+                    int lastSpace = line.LastIndexOf(' ');
+                    if (int.TryParse(line.AsSpan(lastSpace + 1), out int lineNumber))
+                    {
+                        written.Add(lineNumber);
+                    }
+                    else
+                    {
+                        unparseableLineCount++;
+                    }
+                }
+
+                var missing = Enumerable.Range(0, numLogs).Where(p => !written.Contains(p));
+                return $"File: {Path.GetFileName(logFile)}. Lines: {lines.Length} total, {written.Count} distinct/{numLogs}. " +
+                    $"Unparseable: {unparseableLineCount}. Missing: [{string.Join(", ", missing)}]";
+            }
+
+            await TestHelpers.Await(LogsFlushed, timeout: 5000, userMessageCallback: GetFailureMessage);
         }
 
         [Fact]
-        public async Task Flush_ThrottlesLogs()
+        public void Flush_ThrottlesLogs()
         {
+            using var fileWriter = new FileWriter(_logFilePath, flushIntervalMs: int.MaxValue);
             int numLogs = 10000;
             int numIterations = 3;
             for (int i = 0; i < numIterations; i++)
             {
-                Task ignore = Task.Run(() => WriteLogs(_logFilePath, numLogs));
-                await Task.Delay(1000);
+                for (int j = 0; j < numLogs; j++)
+                {
+                    fileWriter.AppendLine("Test message");
+                }
+
+                fileWriter.Flush();
             }
 
-            DirectoryInfo directory = new DirectoryInfo(_logFilePath);
-            string logFile = directory.EnumerateFiles().First().FullName;
+            string logFile = Directory.EnumerateFiles(_logFilePath).Single();
             string[] fileLines = File.ReadAllLines(logFile);
-            Assert.True(fileLines.Length == ((FileWriter.MaxLogLinesPerFlushInterval * numIterations) + 3));
-            Assert.Equal(3, fileLines.Count(p => p.Contains("Log output threshold exceeded.")));
+            Assert.Equal((FileWriter.MaxLogLinesPerFlushInterval + 1) * numIterations, fileLines.Length);
+            Assert.Equal(numIterations, fileLines.Count(p => string.Equals(p, "Log output threshold exceeded.", StringComparison.Ordinal)));
         }
 
         [Fact]
@@ -262,7 +283,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
             // verify that a new log file was created with a different
             // timestamp
             Assert.NotEqual(firstLogFile.Name, secondLogFile.Name);
-            var logLine = File.ReadAllLines(secondLogFile.FullName).Single();
+            var logLine = TestHelpers.ReadAllLinesShared(secondLogFile.FullName).Single();
             Assert.Equal("test trace", logLine);
         }
 
@@ -287,11 +308,23 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
             logFileStream.Close();
 
             // verify that both lines were written successfully
-            var fileLines = File.ReadAllLines(logFile.FullName);
+            var fileLines = TestHelpers.ReadAllLinesShared(logFile.FullName);
             Assert.Equal(2, fileLines.Length);
             Assert.Collection(fileLines,
                 t => Assert.EndsWith("test trace", t),
                 t => Assert.EndsWith("test trace 2", t));
+        }
+
+        [Fact]
+        public void ReadAllLinesShared_WriteHandleOpen_ReadsAllLines()
+        {
+            Directory.CreateDirectory(_logFilePath);
+            string logFile = Path.Combine(_logFilePath, "test.log");
+            string[] expected = ["first line", "second line"];
+            File.WriteAllLines(logFile, expected);
+
+            using var writer = File.Open(logFile, FileMode.Open, FileAccess.Write, FileShare.Read);
+            Assert.Equal(expected, TestHelpers.ReadAllLinesShared(logFile));
         }
 
         private void WriteLogs(string logFilePath, int numLogs)
