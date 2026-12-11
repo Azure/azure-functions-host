@@ -332,6 +332,37 @@ public partial class FunctionRpcRelayTests
     }
 
     [Fact]
+    public async Task NeverLinkedDeadline_ExpiredBeforeFirstAssignment_ReturnsWorkerNotReady()
+    {
+        ControlledTimeProvider clock = new();
+        await using WorkerProxyWebApplicationFactory factory = CreateTimeoutFactory(clock);
+        WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
+        using CancellationTokenSource timeout = new(TestTimeout);
+        using HttpClient management = factory.CreateWorkerProxyClient();
+        await clock.WaitForTimerAsync(timeout.Token);
+        clock.Advance(TimeSpan.FromMinutes(5));
+
+        WorkerAssignRequest assignment = new()
+        {
+            StartupMode = nameof(WorkerStartupMode.Preconfigured),
+            FunctionAppName = "test-app",
+            FunctionGroupName = "http",
+            HttpProxyEndpoint = "127.0.0.1:8080",
+            IsAlwaysReady = false,
+            Environment = [],
+            FunctionAppDirectory = "/home/site/wwwroot"
+        };
+
+        using HttpResponseMessage assignmentResponse = await management.PutAsJsonAsync(
+            "/admin/worker/assignment",
+            assignment,
+            WorkerProxyJsonContext.Default.WorkerAssignRequest,
+            timeout.Token);
+        await AssertManagementErrorAsync(assignmentResponse, HttpStatusCode.ServiceUnavailable, "WorkerNotReady", timeout.Token);
+        Assert.True(manager.State.RemovalRequested);
+    }
+
+    [Fact]
     public async Task NeverLinkedDeadline_WatcherUsesRemainingTimeFromStartup()
     {
         ControlledTimeProvider clock = new();

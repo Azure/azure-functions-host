@@ -529,6 +529,22 @@ internal sealed partial class WorkerPodStateManager
                 return WorkerAssignmentResult.WorkerNotReady;
             }
 
+            if (_neverLinkedTimeout > TimeSpan.Zero &&
+                _neverLinkedOutcome == NeverLinkedOutcome.Pending &&
+                _timeProvider.GetElapsedTime(_startupTimestamp) >= _neverLinkedTimeout)
+            {
+                _neverLinkedRemovalLogPending = TrySelectRemovalRequestedLocked();
+                if (_neverLinkedRemovalLogPending)
+                {
+                    _neverLinkedRemovalElapsed = _timeProvider.GetElapsedTime(_startupTimestamp);
+                }
+            }
+
+            if (_state.RemovalRequested)
+            {
+                return WorkerAssignmentResult.WorkerNotReady;
+            }
+
             if (_state.RuntimeIdentity is { } runtime &&
                 !string.Equals(runtime.App.AppName, assignment.FunctionAppName, StringComparison.Ordinal))
             {
