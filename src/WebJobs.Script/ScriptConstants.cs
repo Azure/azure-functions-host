@@ -208,6 +208,7 @@ namespace Microsoft.Azure.WebJobs.Script
         public const string ExtensionBundleDirectory = "ExtensionBundles";
         public const string ExtensionBundleDefaultSourceUri = "https://cdn.functions.azure.com/public";
         public const string ExtensionBundleMetadataFile = "bundle.json";
+        public const string ExtensionBundleLastUsedFileName = ".lastused";
         public const string ExtensionBundleVersionIndexFile = "index.json";
         public const string ExtensionBundleBindingMetadataFile = "bindings.json";
         public const string ExtensionBundleTemplatesFile = "templates.json";

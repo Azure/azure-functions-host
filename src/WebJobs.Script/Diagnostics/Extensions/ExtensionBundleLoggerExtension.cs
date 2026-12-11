@@ -104,6 +104,24 @@ namespace Microsoft.Azure.WebJobs.Script.Diagnostics.Extensions
             new EventId(114, nameof(ErrorDownloadingExtensionBundleZipIO)),
             "IO error downloading extension bundle Zip content {zip}. FilePath:{filePath}, Disk:{diskUsage}, AzureRef:{azureRef}");
 
+        private static readonly Action<ILogger, string, DateTime, Exception> _deletedStaleExtensionBundle =
+            LoggerMessage.Define<string, DateTime>(
+            LogLevel.Information,
+            new EventId(115, nameof(DeletedStaleExtensionBundle)),
+            "Deleted unused downloaded extension bundle at {bundlePath} (last used {lastUsedUtc:O}).");
+
+        private static readonly Action<ILogger, string, Exception> _errorDeletingStaleExtensionBundle =
+            LoggerMessage.Define<string>(
+            LogLevel.Warning,
+            new EventId(116, nameof(ErrorDeletingStaleExtensionBundle)),
+            "Failed to delete unused downloaded extension bundle at {bundlePath}.");
+
+        private static readonly Action<ILogger, string, Exception> _errorUpdatingLastUsedMarker =
+            LoggerMessage.Define<string>(
+            LogLevel.Debug,
+            new EventId(117, nameof(ErrorUpdatingLastUsedMarker)),
+            "Failed to update extension bundle last-used marker at {bundlePath}.");
+
         public static void ContentProviderNotConfigured(this ILogger logger, string path)
         {
             _contentProviderNotConfigured(logger, path, null);
@@ -185,6 +203,21 @@ namespace Microsoft.Azure.WebJobs.Script.Diagnostics.Extensions
         public static void MatchingBundleNotFound(this ILogger logger, string version)
         {
             _matchingBundleNotFound(logger, version, null);
+        }
+
+        public static void DeletedStaleExtensionBundle(this ILogger logger, string bundlePath, DateTime lastUsedUtc)
+        {
+            _deletedStaleExtensionBundle(logger, bundlePath, lastUsedUtc, null);
+        }
+
+        public static void ErrorDeletingStaleExtensionBundle(this ILogger logger, Exception ex, string bundlePath)
+        {
+            _errorDeletingStaleExtensionBundle(logger, bundlePath, ex);
+        }
+
+        public static void ErrorUpdatingLastUsedMarker(this ILogger logger, Exception ex, string bundlePath)
+        {
+            _errorUpdatingLastUsedMarker(logger, bundlePath, ex);
         }
     }
 }
