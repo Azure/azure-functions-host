@@ -1,4 +1,4 @@
-﻿// Copyright (c) .NET Foundation. All rights reserved.
+// Copyright (c) .NET Foundation. All rights reserved.
 // Licensed under the MIT License. See License.txt in the project root for license information.
 
 using System;
@@ -10,6 +10,7 @@ using System.Globalization;
 using System.Linq;
 using System.Text;
 using System.Timers;
+using Lock = System.Threading.Lock;
 
 namespace Microsoft.Azure.WebJobs.Script.Diagnostics.OpenTelemetry
 {
@@ -21,10 +22,10 @@ namespace Microsoft.Azure.WebJobs.Script.Diagnostics.OpenTelemetry
         private const string EventName = nameof(OpenTelemetryEventListener);
         private static readonly DiagnosticListener _source = new(ScriptConstants.HostDiagnosticSourcePrefix + "OpenTelemetry");
         private readonly EventLevel _eventLevel;
+        private readonly ConcurrentQueue<string> _logBuffer = new();
+        private readonly Lock _syncLock = new();
         private Timer _flushTimer;
-        private ConcurrentQueue<string> _logBuffer = new ConcurrentQueue<string>();
         private Queue<EventSource> _preEventSources = new Queue<EventSource>();
-        private static object _syncLock = new object();
         private bool _disposed = false;
         private bool _constructorCalled = false;
 
@@ -86,30 +87,28 @@ namespace Microsoft.Azure.WebJobs.Script.Diagnostics.OpenTelemetry
 
         public void Flush()
         {
-            if (_logBuffer.Count == 0)
+            if (_logBuffer.IsEmpty)
             {
                 return;
             }
 
-            ConcurrentQueue<string> currentBuffer = null;
+            StringBuilder sb = new StringBuilder();
             lock (_syncLock)
             {
-                if (_logBuffer.Count == 0)
+                // Bound the drain so concurrent event producers cannot keep it running indefinitely.
+                int count = _logBuffer.Count;
+                if (count == 0)
                 {
                     return;
                 }
-                currentBuffer = _logBuffer;
-                _logBuffer = new ConcurrentQueue<string>();
+
+                sb.AppendLine(string.Empty);
+                for (int i = 0; i < count && _logBuffer.TryDequeue(out string line); i++)
+                {
+                    sb.AppendLine(line);
+                }
             }
 
-            // batch up to 35 events in one log
-            StringBuilder sb = new StringBuilder();
-            // start with a new line
-            sb.AppendLine(string.Empty);
-            while (currentBuffer.TryDequeue(out string line))
-            {
-                sb.AppendLine(line);
-            }
             _source.Write(EventName, sb.ToString());
         }
 
