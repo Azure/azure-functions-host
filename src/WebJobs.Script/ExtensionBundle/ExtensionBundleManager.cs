@@ -24,6 +24,8 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
     public class ExtensionBundleManager : IExtensionBundleManager
     {
         private const string ExtensionBundleClientName = nameof(ExtensionBundleManager);
+        private const int StagingPublishAttempts = 5;
+        private static readonly TimeSpan StaleStagingDirectoryAge = TimeSpan.FromHours(1);
         private readonly IEnvironment _environment;
         private readonly ExtensionBundleOptions _options;
         private readonly FunctionsHostingConfigOptions _configOption;
@@ -43,6 +45,27 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
             _platformReleaseChannel = _environment.GetEnvironmentVariable(EnvironmentSettingNames.AntaresPlatformReleaseChannel) ?? ScriptConstants.LatestPlatformChannelNameUpper;
             _httpClientFactory = httpClientFactory ?? throw new ArgumentNullException(nameof(httpClientFactory));
         }
+
+        private enum InstallStage
+        {
+            Download,
+            StagingExtraction,
+            Repair,
+        }
+
+        /// <summary>
+        /// Gets or sets the total time allowed to verify an existing unmarked bundle, covering the download and the repair.
+        /// When it expires, the existing bundle is used as-is so that startup is never blocked by a slow download or file system.
+        /// </summary>
+        internal TimeSpan UnverifiedBundleVerificationTimeout { get; set; } = TimeSpan.FromMinutes(1);
+
+        internal TimeProvider TimeProvider { get; set; } = TimeProvider.System;
+
+        /// <summary>
+        /// Gets or sets how long a failed verification of an unmarked bundle suppresses further attempts.
+        /// Transient CDN or file system failures are retried after this interval instead of on every start or never again.
+        /// </summary>
+        internal TimeSpan VerificationRetryInterval { get; set; } = TimeSpan.FromHours(24);
 
         public async Task<ExtensionBundleDetails> GetExtensionBundleDetails()
         {
@@ -99,29 +122,43 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
 
         private async Task<string> GetBundle(HttpClient httpClient)
         {
-            bool bundleFound = TryLocateExtensionBundle(out string bundlePath);
+            bool bundleFound = TryLocateExtensionBundle(out string bundlePath, out bool shouldAttemptVerification);
 
-            if ((_environment.IsAppService()
+            if (_environment.IsAppService()
                 || _environment.IsCoreTools()
                 || _environment.IsAnyLinuxConsumption()
                 || _environment.IsContainer())
-                && (!bundleFound || _options.EnsureLatest))
             {
-                string latestBundleVersion = await GetLatestMatchingBundleVersionAsync(httpClient);
-                if (string.IsNullOrEmpty(latestBundleVersion))
+                if (!bundleFound || _options.EnsureLatest)
                 {
-                    return null;
-                }
+                    string latestBundleVersion = await GetLatestMatchingBundleVersionAsync(httpClient);
+                    if (string.IsNullOrEmpty(latestBundleVersion))
+                    {
+                        return null;
+                    }
 
-                _extensionBundleVersion = latestBundleVersion;
-                bundlePath = await DownloadExtensionBundleAsync(latestBundleVersion, httpClient);
+                    _extensionBundleVersion = latestBundleVersion;
+                    bundlePath = await DownloadExtensionBundleAsync(latestBundleVersion, httpClient);
+                }
+                else if (shouldAttemptVerification)
+                {
+                    // Verify the same version that was found locally, so repairing never changes the bundle version in use.
+                    bundlePath = await VerifyExtensionBundleAsync(bundlePath, Path.GetFileName(bundlePath), httpClient);
+                }
             }
+
             return bundlePath;
         }
 
         internal bool TryLocateExtensionBundle(out string bundlePath)
         {
+            return TryLocateExtensionBundle(out bundlePath, out _);
+        }
+
+        private bool TryLocateExtensionBundle(out string bundlePath, out bool shouldAttemptVerification)
+        {
             bundlePath = null;
+            shouldAttemptVerification = false;
             string bundleMetatdataFile = null;
             var paths = new List<string>(_options.ProbingPaths)
                 {
@@ -143,6 +180,9 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
                         bundleMetatdataFile = Path.Combine(bundlePath, ScriptConstants.ExtensionBundleMetadataFile);
                         if (!string.IsNullOrEmpty(bundleMetatdataFile) && FileUtility.FileExists(bundleMetatdataFile))
                         {
+                            // Only the download path is written by the host, so only bundles there carry an install completion marker.
+                            bool isDownloadPath = i == paths.Count - 1;
+                            shouldAttemptVerification = isDownloadPath && !IsBundleUsable(bundlePath);
                             _logger.ExtensionBundleFound(bundlePath);
                             break;
                         }
@@ -156,34 +196,390 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
             return bundlePath != null;
         }
 
+        private static bool IsBundleInstallationComplete(string bundlePath)
+        {
+            return FileUtility.FileExists(Path.Combine(bundlePath, ScriptConstants.ExtensionBundleMetadataFile))
+                && FileUtility.FileExists(Path.Combine(bundlePath, ScriptConstants.ExtensionBundleInstallCompleteMarkerFile));
+        }
+
+        /// <summary>
+        /// Gets a value indicating whether a downloaded bundle can be used without verifying it against a fresh download.
+        /// A bundle whose verification recently failed (for example, because the CDN is unreachable) is used as-is,
+        /// matching the behavior of earlier hosts, and verification is retried only after <see cref="VerificationRetryInterval"/>.
+        /// </summary>
+        private bool IsBundleUsable(string bundlePath)
+        {
+            if (!FileUtility.FileExists(Path.Combine(bundlePath, ScriptConstants.ExtensionBundleMetadataFile)))
+            {
+                return false;
+            }
+
+            if (_configOption.ExtensionBundleRepairDisabled || IsBundleInstallationComplete(bundlePath))
+            {
+                return true;
+            }
+
+            string attemptedMarker = Path.Combine(bundlePath, ScriptConstants.ExtensionBundleVerificationAttemptedMarkerFile);
+            return FileUtility.FileExists(attemptedMarker)
+                && DateTime.UtcNow - FileUtility.Instance.File.GetLastWriteTimeUtc(attemptedMarker) < VerificationRetryInterval;
+        }
+
         private async Task<string> DownloadExtensionBundleAsync(string version, HttpClient httpClient)
         {
-            string bundleMetatdataFile = Path.Combine(_options.DownloadPath, version, ScriptConstants.ExtensionBundleMetadataFile);
             string bundlePath = Path.Combine(_options.DownloadPath, version);
-            if (FileUtility.FileExists(bundleMetatdataFile))
+            if (IsBundleUsable(bundlePath))
             {
                 _logger.LogInformation($"Skipping bundle download since it already exists at path {bundlePath}");
                 return bundlePath;
             }
 
-            string zipDirectoryPath = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
-            FileUtility.EnsureDirectoryExists(zipDirectoryPath);
+            if (FileUtility.FileExists(Path.Combine(bundlePath, ScriptConstants.ExtensionBundleMetadataFile)))
+            {
+                return await VerifyExtensionBundleAsync(bundlePath, version, httpClient);
+            }
 
+            await DownloadAndInstallExtensionBundleAsync(bundlePath, version, httpClient, new InstallStageTimings(TimeProvider), CancellationToken.None);
+            return IsBundleInstallationComplete(bundlePath) ? bundlePath : null;
+        }
+
+        /// <summary>
+        /// Verifies an existing bundle that has no install completion marker against a fresh download, restoring missing or incomplete files.
+        /// Such a bundle was either installed by an earlier host version or only partially extracted. Earlier hosts used it as-is,
+        /// so any failure, including exceeding <see cref="UnverifiedBundleVerificationTimeout"/>, falls back to the existing bundle.
+        /// </summary>
+        private async Task<string> VerifyExtensionBundleAsync(string bundlePath, string version, HttpClient httpClient)
+        {
+            _logger.ExtensionBundleInstallIncomplete(bundlePath);
+
+            var timings = new InstallStageTimings(TimeProvider);
+            using var verificationTimeout = new CancellationTokenSource(UnverifiedBundleVerificationTimeout, TimeProvider);
+            try
+            {
+                await DownloadAndInstallExtensionBundleAsync(bundlePath, version, httpClient, timings, verificationTimeout.Token);
+                if (IsBundleInstallationComplete(bundlePath))
+                {
+                    _logger.ExtensionBundleVerificationCompleted(bundlePath, timings.TotalMilliseconds, timings.ToString());
+                    return bundlePath;
+                }
+
+                _logger.ExtensionBundleRepairFailed(bundlePath, timings.TotalMilliseconds, timings.FailedStage, timings.ToString());
+            }
+            catch (Exception ex)
+            {
+                _logger.ExtensionBundleRepairFailed(bundlePath, timings.TotalMilliseconds, timings.FailedStage, timings.ToString(), ex);
+            }
+
+            WriteVerificationAttemptedMarker(bundlePath);
+            return bundlePath;
+        }
+
+        private async Task DownloadAndInstallExtensionBundleAsync(string bundlePath, string version, HttpClient httpClient, InstallStageTimings timings, CancellationToken cancellationToken)
+        {
+            string zipDirectoryPath = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
             string zipFilePath = Path.Combine(zipDirectoryPath, $"{_options.Id}.{version}.zip");
 
-            // construct a string based on os type
-            string bundleFlavor = GetBundleFlavorForCurrentEnvironment();
-            var zipUri = new Uri($"{_cdnUri}/{ScriptConstants.ExtensionBundleDirectory}/{_options.Id}/{version}/{_options.Id}.{version}_{bundleFlavor}.zip");
-
-            if (await TryDownloadZipFileAsync(zipUri, zipFilePath, httpClient))
+            try
             {
-                FileUtility.EnsureDirectoryExists(bundlePath);
+                // construct a string based on os type
+                string bundleFlavor = GetBundleFlavorForCurrentEnvironment();
+                var zipUri = new Uri($"{_cdnUri}/{ScriptConstants.ExtensionBundleDirectory}/{_options.Id}/{version}/{_options.Id}.{version}_{bundleFlavor}.zip");
 
-                _logger.ExtractingBundleZip(bundlePath);
-                ZipFile.ExtractToDirectory(zipFilePath, bundlePath);
-                _logger.ZipExtractionComplete();
+                FileUtility.EnsureDirectoryExists(zipDirectoryPath);
+                timings.Start(InstallStage.Download);
+                if (await TryDownloadZipFileAsync(zipUri, zipFilePath, httpClient, cancellationToken))
+                {
+                    timings.Complete();
+                    await InstallExtensionBundleAsync(zipFilePath, bundlePath, timings, cancellationToken);
+                }
             }
-            return FileUtility.FileExists(bundleMetatdataFile) ? bundlePath : null;
+            finally
+            {
+                TryDeleteDirectory(zipDirectoryPath);
+            }
+        }
+
+        private void WriteVerificationAttemptedMarker(string bundlePath)
+        {
+            try
+            {
+                FileUtility.Instance.File.WriteAllText(Path.Combine(bundlePath, ScriptConstants.ExtensionBundleVerificationAttemptedMarkerFile), DateTime.UtcNow.ToString("O"));
+            }
+            catch (Exception ex)
+            {
+                _logger.ExtensionBundleFileOperationFailed(bundlePath, ex);
+            }
+        }
+
+        /// <summary>
+        /// Extracts a new bundle into a staging directory next to the final bundle directory and then publishes it with a
+        /// single directory rename, so other instances sharing the file system never observe a partially extracted bundle.
+        /// An existing bundle directory, or one whose rename keeps failing, is repaired in place from the zip instead.
+        /// The install completion marker is always written last.
+        /// </summary>
+        private async Task InstallExtensionBundleAsync(string zipFilePath, string bundlePath, InstallStageTimings timings, CancellationToken cancellationToken)
+        {
+            FileUtility.EnsureDirectoryExists(_options.DownloadPath);
+            CleanupStaleStagingDirectories();
+            if (FileUtility.DirectoryExists(bundlePath))
+            {
+                RepairExtensionBundle(zipFilePath, bundlePath, timings, cancellationToken);
+                return;
+            }
+
+            // The staging directory name is not a valid version, so it is never selected as a bundle by this or earlier hosts.
+            string stagingPath = Path.Combine(_options.DownloadPath, ScriptConstants.ExtensionBundleStagingDirectoryPrefix + Guid.NewGuid().ToString("N"));
+            try
+            {
+                timings.Start(InstallStage.StagingExtraction);
+                _logger.ExtractingBundleZip(bundlePath);
+                ZipFile.ExtractToDirectory(zipFilePath, stagingPath);
+                _logger.ZipExtractionComplete();
+
+                WriteInstallCompleteMarker(stagingPath);
+
+                bool published = await TryPublishStagingDirectoryAsync(stagingPath, bundlePath, cancellationToken);
+                timings.Complete();
+                if (published)
+                {
+                    return;
+                }
+
+                if (IsBundleInstallationComplete(bundlePath))
+                {
+                    _logger.ExtensionBundleInstalledByAnotherInstance(bundlePath);
+                    return;
+                }
+
+                RepairExtensionBundle(zipFilePath, bundlePath, timings, cancellationToken);
+            }
+            finally
+            {
+                TryDeleteDirectory(stagingPath);
+            }
+        }
+
+        private async Task<bool> TryPublishStagingDirectoryAsync(string stagingPath, string bundlePath, CancellationToken cancellationToken)
+        {
+            for (int attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    FileUtility.Instance.Directory.Move(stagingPath, bundlePath);
+                    return true;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    if (FileUtility.DirectoryExists(bundlePath))
+                    {
+                        // Another instance published the bundle directory first.
+                        return false;
+                    }
+
+                    if (attempt == StagingPublishAttempts)
+                    {
+                        // The caller falls back to copying the staged files into the bundle directory.
+                        _logger.ExtensionBundleFileOperationFailed(stagingPath, ex);
+                        return false;
+                    }
+
+                    // On Windows, a handle opened on a newly extracted file (for example by an antivirus scan) briefly fails the rename.
+                    await Task.Delay(TimeSpan.FromMilliseconds(100 * attempt), cancellationToken);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Restores missing or incomplete files directly from the zip, so an intact bundle is verified without extracting it.
+        /// Existing files are never deleted because other instances may be loading assemblies from them.
+        /// Earlier hosts use a bundle as soon as bundle.json exists, so bundle.json is restored after every other file and
+        /// the install completion marker is written last.
+        /// </summary>
+        private void RepairExtensionBundle(string zipFilePath, string bundlePath, InstallStageTimings timings, CancellationToken cancellationToken)
+        {
+            timings.Start(InstallStage.Repair);
+            int restoredFileCount = 0;
+            string bundleRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(bundlePath)) + Path.DirectorySeparatorChar;
+            string metadataPath = bundleRoot + ScriptConstants.ExtensionBundleMetadataFile;
+            string installCompleteMarkerPath = bundleRoot + ScriptConstants.ExtensionBundleInstallCompleteMarkerFile;
+            string verificationAttemptedMarkerPath = bundleRoot + ScriptConstants.ExtensionBundleVerificationAttemptedMarkerFile;
+            using ZipArchive archive = ZipFile.OpenRead(zipFilePath);
+            (ZipArchiveEntry Entry, string DestinationPath)? metadata = null;
+            foreach (ZipArchiveEntry entry in archive.Entries)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                // Directory entries have no name.
+                if (string.IsNullOrEmpty(entry.Name))
+                {
+                    continue;
+                }
+
+                string destinationPath = GetBundleDestinationPath(bundleRoot, entry.FullName);
+                if (string.Equals(destinationPath, installCompleteMarkerPath, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(destinationPath, verificationAttemptedMarkerPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (string.Equals(destinationPath, metadataPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    metadata = (entry, destinationPath);
+                    continue;
+                }
+
+                if (TryRestoreFile(entry, destinationPath))
+                {
+                    restoredFileCount++;
+                }
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            if (metadata is var (metadataEntry, metadataDestinationPath) && TryRestoreFile(metadataEntry, metadataDestinationPath))
+            {
+                restoredFileCount++;
+            }
+
+            WriteInstallCompleteMarker(bundlePath);
+            long repairMilliseconds = timings.Complete();
+
+            _logger.ExtensionBundleRepaired(bundlePath, restoredFileCount, repairMilliseconds);
+        }
+
+        /// <summary>
+        /// Resolves a zip entry to its destination under <paramref name="bundleRoot"/>. The comparison is ordinal because a
+        /// path that stays under the bundle keeps the exact root prefix on every OS, while a case-insensitive match could accept
+        /// a sibling directory on a case-sensitive file system.
+        /// </summary>
+        private static string GetBundleDestinationPath(string bundleRoot, string entryName)
+        {
+            string destinationPath = Path.GetFullPath(Path.Combine(bundleRoot, entryName));
+            if (!destinationPath.StartsWith(bundleRoot, StringComparison.Ordinal))
+            {
+                throw new IOException($"Zip entry '{entryName}' is outside the bundle directory.");
+            }
+
+            return destinationPath;
+        }
+
+        private bool TryRestoreFile(ZipArchiveEntry entry, string destinationPath)
+        {
+            // An interrupted extraction leaves files missing or truncated, so a matching length means the file is intact.
+            var destinationFile = FileUtility.FileInfoFromFileName(destinationPath);
+            if (destinationFile.Exists && destinationFile.Length == entry.Length)
+            {
+                return false;
+            }
+
+            FileUtility.EnsureDirectoryExists(destinationFile.DirectoryName);
+            ReplaceFileAtomically(entry, destinationFile.FullName);
+            return true;
+        }
+
+        /// <summary>
+        /// Extracts the entry next to its destination and then renames it over the destination, so a concurrent repair or an
+        /// interrupted extraction never leaves a partially written file at a path that readers trust once the bundle is marked complete.
+        /// </summary>
+        private void ReplaceFileAtomically(ZipArchiveEntry entry, string destinationFile)
+        {
+            // The temporary name does not end with the original extension, so it is never picked up as an assembly or metadata file.
+            string temporaryFile = Path.Combine(Path.GetDirectoryName(destinationFile), $".{Path.GetFileName(destinationFile)}.{Guid.NewGuid():N}.repair");
+            try
+            {
+                entry.ExtractToFile(temporaryFile);
+
+                // System.IO.Abstractions 2.x has no overwriting move.
+                File.Move(temporaryFile, destinationFile, overwrite: true);
+            }
+            finally
+            {
+                try
+                {
+                    FileUtility.Instance.File.Delete(temporaryFile);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _logger.ExtensionBundleFileOperationFailed(temporaryFile, ex);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Writes the install completion marker. Only its existence is checked; the content is for diagnostics, and the
+        /// bundle id and version are not included because they are already the marker's parent directory names.
+        /// The marker is written to a per-instance temporary file and then moved into place, so it appears only once complete
+        /// and instances repairing the same directory concurrently do not fail on each other's open marker.
+        /// </summary>
+        private void WriteInstallCompleteMarker(string directoryPath)
+        {
+            string markerPath = Path.Combine(directoryPath, ScriptConstants.ExtensionBundleInstallCompleteMarkerFile);
+            string temporaryPath = $"{markerPath}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                using (Stream stream = FileUtility.Instance.File.Create(temporaryPath))
+                using (var writer = new System.Text.Json.Utf8JsonWriter(stream))
+                {
+                    writer.WriteStartObject();
+                    writer.WriteString("hostVersion", ScriptHost.Version);
+                    writer.WriteString("installedAtUtc", DateTime.UtcNow);
+                    writer.WriteEndObject();
+                }
+
+                try
+                {
+                    FileUtility.Instance.File.Move(temporaryPath, markerPath);
+                }
+                catch (IOException) when (FileUtility.FileExists(markerPath))
+                {
+                    // Another instance published its marker first.
+                }
+            }
+            finally
+            {
+                try
+                {
+                    FileUtility.Instance.File.Delete(temporaryPath);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _logger.ExtensionBundleFileOperationFailed(temporaryPath, ex);
+                }
+            }
+        }
+
+        private void CleanupStaleStagingDirectories()
+        {
+            // Staging directories left behind by an instance that stopped mid-install. The age threshold avoids
+            // deleting a directory that another instance is still extracting into.
+            try
+            {
+                DateTime threshold = DateTime.UtcNow - StaleStagingDirectoryAge;
+                foreach (string directory in FileUtility.Instance.Directory.EnumerateDirectories(_options.DownloadPath, ScriptConstants.ExtensionBundleStagingDirectoryPrefix + "*"))
+                {
+                    if (FileUtility.Instance.Directory.GetLastWriteTimeUtc(directory) < threshold)
+                    {
+                        TryDeleteDirectory(directory);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.ExtensionBundleFileOperationFailed(_options.DownloadPath, ex);
+            }
+        }
+
+        private void TryDeleteDirectory(string path)
+        {
+            try
+            {
+                if (FileUtility.DirectoryExists(path))
+                {
+                    FileUtility.Instance.Directory.Delete(path, recursive: true);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.ExtensionBundleFileOperationFailed(path, ex);
+            }
         }
 
         private string GetBundleFlavorForCurrentEnvironment()
@@ -245,6 +641,11 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
                     GetDiskUsageSafe(filePath),
                     azureRef);
                 return false;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // The caller's verification time limit expired; it reports the failure and falls back to the existing bundle.
+                throw;
             }
             catch (Exception ex)
             {
@@ -475,6 +876,48 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
             }
 
             return null;
+        }
+
+        /// <summary>
+        /// Records how long each install stage ran, so a slow or failed bundle verification shows where startup time went.
+        /// Stages that never started are left out instead of being reported as 0 ms.
+        /// </summary>
+        private sealed class InstallStageTimings(TimeProvider timeProvider)
+        {
+            private readonly long _startTimestamp = timeProvider.GetTimestamp();
+            private readonly List<string> _completedStages = [];
+            private InstallStage? _currentStage;
+            private long _currentStageStartTimestamp;
+
+            public long TotalMilliseconds => ElapsedMilliseconds(_startTimestamp);
+
+            /// <summary>
+            /// Gets the stage that was running when the install stopped, or "None" if every started stage completed.
+            /// </summary>
+            public string FailedStage => _currentStage?.ToString() ?? "None";
+
+            public void Start(InstallStage stage)
+            {
+                _currentStage = stage;
+                _currentStageStartTimestamp = timeProvider.GetTimestamp();
+            }
+
+            public long Complete()
+            {
+                long elapsedMilliseconds = ElapsedMilliseconds(_currentStageStartTimestamp);
+                _completedStages.Add($"{_currentStage}={elapsedMilliseconds}ms");
+                _currentStage = null;
+                return elapsedMilliseconds;
+            }
+
+            public override string ToString()
+            {
+                return _currentStage is null
+                    ? string.Join(", ", _completedStages)
+                    : string.Join(", ", _completedStages.Append($"{_currentStage}={ElapsedMilliseconds(_currentStageStartTimestamp)}ms (incomplete)"));
+            }
+
+            private long ElapsedMilliseconds(long startTimestamp) => (long)timeProvider.GetElapsedTime(startTimestamp).TotalMilliseconds;
         }
     }
 }

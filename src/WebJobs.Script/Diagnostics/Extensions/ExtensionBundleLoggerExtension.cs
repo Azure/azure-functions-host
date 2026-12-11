@@ -104,6 +104,72 @@ namespace Microsoft.Azure.WebJobs.Script.Diagnostics.Extensions
             new EventId(114, nameof(ErrorDownloadingExtensionBundleZipIO)),
             "IO error downloading extension bundle Zip content {zip}. FilePath:{filePath}, Disk:{diskUsage}, AzureRef:{azureRef}");
 
+        private static readonly Action<ILogger, string, Exception> _extensionBundleInstallIncomplete =
+            LoggerMessage.Define<string>(
+            LogLevel.Warning,
+            new EventId(115, nameof(ExtensionBundleInstallIncomplete)),
+            "Extension bundle at {bundlePath} does not have an install completion marker. The bundle will be verified against a fresh download.");
+
+        private static readonly Action<ILogger, string, int, long, Exception> _extensionBundleRepaired =
+            LoggerMessage.Define<string, int, long>(
+            LogLevel.Information,
+            new EventId(116, nameof(ExtensionBundleRepaired)),
+            "Verified extension bundle at {bundlePath}. Restored {restoredFileCount} missing or incomplete file(s) in {elapsedMilliseconds} ms.");
+
+        private static readonly Action<ILogger, string, long, string, string, Exception> _extensionBundleRepairFailed =
+            LoggerMessage.Define<string, long, string, string>(
+            LogLevel.Warning,
+            new EventId(117, nameof(ExtensionBundleRepairFailed)),
+            "Unable to verify extension bundle at {bundlePath} after {totalMilliseconds} ms. Failed stage: {failedStage}. Stage timings: {stageTimings}. The existing bundle will be used.");
+
+        private static readonly Action<ILogger, string, Exception> _extensionBundleInstalledByAnotherInstance =
+            LoggerMessage.Define<string>(
+            LogLevel.Information,
+            new EventId(118, nameof(ExtensionBundleInstalledByAnotherInstance)),
+            "Extension bundle at {bundlePath} was installed concurrently by another instance.");
+
+        private static readonly Action<ILogger, string, Exception> _extensionBundleFileOperationFailed =
+            LoggerMessage.Define<string>(
+            LogLevel.Warning,
+            new EventId(119, nameof(ExtensionBundleFileOperationFailed)),
+            "Extension bundle file operation failed for path {path}.");
+
+        private static readonly Action<ILogger, string, long, string, Exception> _extensionBundleVerificationCompleted =
+            LoggerMessage.Define<string, long, string>(
+            LogLevel.Information,
+            new EventId(120, nameof(ExtensionBundleVerificationCompleted)),
+            "Verified extension bundle at {bundlePath} in {totalMilliseconds} ms. Stage timings: {stageTimings}.");
+
+        public static void ExtensionBundleInstallIncomplete(this ILogger logger, string bundlePath)
+        {
+            _extensionBundleInstallIncomplete(logger, bundlePath, null);
+        }
+
+        public static void ExtensionBundleRepaired(this ILogger logger, string bundlePath, int restoredFileCount, long elapsedMilliseconds)
+        {
+            _extensionBundleRepaired(logger, bundlePath, restoredFileCount, elapsedMilliseconds, null);
+        }
+
+        public static void ExtensionBundleRepairFailed(this ILogger logger, string bundlePath, long totalMilliseconds, string failedStage, string stageTimings, Exception ex = null)
+        {
+            _extensionBundleRepairFailed(logger, bundlePath, totalMilliseconds, failedStage, stageTimings, ex);
+        }
+
+        public static void ExtensionBundleVerificationCompleted(this ILogger logger, string bundlePath, long totalMilliseconds, string stageTimings)
+        {
+            _extensionBundleVerificationCompleted(logger, bundlePath, totalMilliseconds, stageTimings, null);
+        }
+
+        public static void ExtensionBundleInstalledByAnotherInstance(this ILogger logger, string bundlePath)
+        {
+            _extensionBundleInstalledByAnotherInstance(logger, bundlePath, null);
+        }
+
+        public static void ExtensionBundleFileOperationFailed(this ILogger logger, string path, Exception ex)
+        {
+            _extensionBundleFileOperationFailed(logger, path, ex);
+        }
+
         public static void ContentProviderNotConfigured(this ILogger logger, string path)
         {
             _contentProviderNotConfigured(logger, path, null);
