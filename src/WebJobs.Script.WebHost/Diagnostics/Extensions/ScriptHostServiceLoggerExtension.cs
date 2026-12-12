@@ -200,6 +200,12 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Diagnostics.Extensions
                 new EventId(531, nameof(RequestAborted)),
                 "The request was aborted by the client (requestId: '{mS_ActivityId}').");
 
+        private static readonly Action<ILogger, string, Exception> _hostThresholdsExceeded =
+            LoggerMessage.Define<string>(
+                LogLevel.Warning,
+                new EventId(532, nameof(HostThresholdsExceeded)),
+                "Host thresholds exceeded: [{exceededCounters}]. For more information, see https://aka.ms/functions-thresholds.");
+
         public static void HostStateChanged(this ILogger logger, ScriptHostState previousHostState, ScriptHostState newHostState)
         {
             var newState = newHostState.ToString();
@@ -247,6 +253,11 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Diagnostics.Extensions
         public static void UnhealthyCountExceeded(this ILogger logger, int healthCheckThreshold, TimeSpan healthCheckWindow)
         {
             _unehealthyCountExceeded(logger, healthCheckThreshold, healthCheckWindow, null);
+        }
+
+        public static void HostThresholdsExceeded(this ILogger logger, string exceededCounters)
+        {
+            _hostThresholdsExceeded(logger, exceededCounters, null);
         }
 
         public static void Offline(this ILogger logger, Guid operationId)
