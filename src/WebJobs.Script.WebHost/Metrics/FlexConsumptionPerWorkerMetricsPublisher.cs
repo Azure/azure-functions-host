@@ -17,7 +17,11 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Metrics;
 /// <summary>
 /// Publishes independently attributed billing metrics for compute-separated Workers.
 /// </summary>
-public sealed class FlexConsumptionPerWorkerMetricsPublisher : FlexConsumptionMetricsPublisherBase, IWorkerInvocationTracker
+/// <remarks>
+/// Billing dimensions come from each Worker's initial assignment, not the shared Runtime's environment.
+/// Workers without a known billing mode remain available for invocation tracking but do not emit billing records.
+/// </remarks>
+public sealed partial class FlexConsumptionPerWorkerMetricsPublisher : FlexConsumptionMetricsPublisherBase, IWorkerInvocationTracker
 {
     private readonly Dictionary<string, WorkerActivity> _workers = new(StringComparer.Ordinal);
     private readonly Dictionary<string, WorkerActivity> _workerInvocations = new(StringComparer.Ordinal);
@@ -79,12 +83,13 @@ public sealed class FlexConsumptionPerWorkerMetricsPublisher : FlexConsumptionMe
     }
 
     /// <inheritdoc />
-    public void WorkerLinked(string workerId)
+    public void WorkerLinked(string workerId, string functionGroup, bool? isAlwaysReady)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(workerId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(functionGroup);
         lock (SyncLock)
         {
-            _workers.TryAdd(workerId, new WorkerActivity(Clock.GetUtcNow().UtcDateTime));
+            _workers.TryAdd(workerId, new WorkerActivity(Clock.GetUtcNow().UtcDateTime, functionGroup, isAlwaysReady));
         }
     }
 
@@ -191,6 +196,7 @@ public sealed class FlexConsumptionPerWorkerMetricsPublisher : FlexConsumptionMe
         FileManager.DeleteExpiredWorkerMetrics(now, PublisherOptions.WorkerMetricsFileRetentionPeriod);
 
         List<Metrics> snapshots = [];
+        List<(string WorkerId, string FunctionGroup)> missingBillingModes = null;
         lock (SyncLock)
         {
             foreach ((string workerId, WorkerActivity worker) in _workers.ToArray())
@@ -202,6 +208,12 @@ public sealed class FlexConsumptionPerWorkerMetricsPublisher : FlexConsumptionMe
                     continue;
                 }
 
+                if (worker.BillingModeWarningPending)
+                {
+                    (missingBillingModes ??= []).Add((workerId, worker.FunctionGroup));
+                    worker.BillingModeWarningPending = false;
+                }
+
                 if (worker.ActiveInvocationCount > 0)
                 {
                     MeterWorkerActivity(worker, intervalEnd);
@@ -210,19 +222,19 @@ public sealed class FlexConsumptionPerWorkerMetricsPublisher : FlexConsumptionMe
                 bool hasActivity = worker.ExecutionCount > 0 || worker.ExecutionTimeMS > 0 ||
                     worker.StartedInvocationCount > 0 || worker.ActiveInvocationCount > 0;
                 bool keepAlive = (now - worker.LastPublishTime).TotalMilliseconds >= PublisherOptions.KeepAliveIntervalMS;
-                if (hasActivity || keepAlive || IsAlwaysReady)
+                if (worker.IsAlwaysReady is { } isAlwaysReady && (hasActivity || keepAlive || isAlwaysReady))
                 {
                     snapshots.Add(new Metrics
                     {
                         InstanceId = workerId,
-                        FunctionGroup = MetricsProvider.FunctionGroup,
+                        FunctionGroup = worker.FunctionGroup,
                         ExecutionCount = worker.ExecutionCount,
                         ExecutionSuccessCount = worker.ExecutionSuccessCount,
                         ExecutionTimeMS = worker.ExecutionTimeMS,
                         StartedInvocationCount = worker.StartedInvocationCount,
                         ActiveInvocationCount = worker.ActiveInvocationCount,
                         TotalTimeMS = Math.Max(0, (long)(intervalEnd - worker.IntervalStart).TotalMilliseconds),
-                        IsAlwaysReady = IsAlwaysReady
+                        IsAlwaysReady = isAlwaysReady
                     });
                     worker.ExecutionCount = worker.ExecutionSuccessCount = worker.ExecutionTimeMS = worker.StartedInvocationCount = 0;
                     worker.LastPublishTime = now;
@@ -247,10 +259,25 @@ public sealed class FlexConsumptionPerWorkerMetricsPublisher : FlexConsumptionMe
         {
             await FileManager.PublishMetricsAsync(metrics, metrics.InstanceId);
         }
+
+        // Keep this diagnostic off the admission path and publish classifiable records first.
+        if (missingBillingModes is not null)
+        {
+            foreach ((string workerId, string functionGroup) in missingBillingModes)
+            {
+                Log.WorkerBillingModeMissing(Logger, workerId, functionGroup);
+            }
+        }
     }
 
-    private sealed class WorkerActivity(DateTime linkedAt)
+    private sealed class WorkerActivity(DateTime linkedAt, string functionGroup, bool? isAlwaysReady)
     {
+        public string FunctionGroup { get; } = functionGroup;
+
+        public bool? IsAlwaysReady { get; } = isAlwaysReady;
+
+        public bool BillingModeWarningPending { get; set; } = isAlwaysReady is null;
+
         public DateTime IntervalStart { get; set; } = linkedAt;
 
         public DateTime LastPublishTime { get; set; } = linkedAt;
@@ -270,5 +297,14 @@ public sealed class FlexConsumptionPerWorkerMetricsPublisher : FlexConsumptionMe
         public long ExecutionSuccessCount { get; set; }
 
         public long ExecutionTimeMS { get; set; }
+    }
+
+    private static partial class Log
+    {
+        // EventId range is 1100-1199.
+        [LoggerMessage(1100, LogLevel.Warning,
+            "Worker {WorkerId} in function group {FunctionGroup} has no valid IsAlwaysReady assignment metadata. " +
+            "Invocation tracking remains enabled, but Worker billing records will not be emitted. No Runtime billing fallback will be used.")]
+        public static partial void WorkerBillingModeMissing(ILogger logger, string workerId, string functionGroup);
     }
 }
