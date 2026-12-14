@@ -326,12 +326,12 @@ internal sealed partial class WorkerPodStateManager
 
             if (_neverLinkedTimeout > TimeSpan.Zero &&
                 _neverLinkedOutcome == NeverLinkedOutcome.Pending &&
-                _timeProvider.GetElapsedTime(_startupTimestamp) >= _neverLinkedTimeout)
+                GetNeverLinkedElapsedLocked() >= _neverLinkedTimeout)
             {
                 _neverLinkedRemovalLogPending = TrySelectRemovalRequestedLocked();
                 if (_neverLinkedRemovalLogPending)
                 {
-                    _neverLinkedRemovalElapsed = _timeProvider.GetElapsedTime(_startupTimestamp);
+                    _neverLinkedRemovalElapsed = GetNeverLinkedElapsedLocked();
                 }
             }
 
@@ -531,12 +531,12 @@ internal sealed partial class WorkerPodStateManager
 
             if (_neverLinkedTimeout > TimeSpan.Zero &&
                 _neverLinkedOutcome == NeverLinkedOutcome.Pending &&
-                _timeProvider.GetElapsedTime(_startupTimestamp) >= _neverLinkedTimeout)
+                GetNeverLinkedElapsedLocked() >= _neverLinkedTimeout)
             {
                 _neverLinkedRemovalLogPending = TrySelectRemovalRequestedLocked();
                 if (_neverLinkedRemovalLogPending)
                 {
-                    _neverLinkedRemovalElapsed = _timeProvider.GetElapsedTime(_startupTimestamp);
+                    _neverLinkedRemovalElapsed = GetNeverLinkedElapsedLocked();
                 }
             }
 
@@ -606,13 +606,13 @@ internal sealed partial class WorkerPodStateManager
                 }
                 else
                 {
-                    remaining = _neverLinkedTimeout - _timeProvider.GetElapsedTime(_startupTimestamp);
+                    remaining = _neverLinkedTimeout - GetNeverLinkedElapsedLocked();
                     if (remaining <= TimeSpan.Zero)
                     {
                         deadlineExpired = TrySelectRemovalRequestedLocked();
                         if (deadlineExpired)
                         {
-                            deadlineElapsed = _timeProvider.GetElapsedTime(_startupTimestamp);
+                            deadlineElapsed = GetNeverLinkedElapsedLocked();
                         }
 
                         returnNow = true;
@@ -678,6 +678,15 @@ internal sealed partial class WorkerPodStateManager
         }
 
         return false;
+    }
+
+    private TimeSpan GetNeverLinkedElapsedLocked()
+    {
+        TimeSpan elapsed = _timeProvider.TimestampFrequency > 0
+            ? _timeProvider.GetElapsedTime(_startupTimestamp)
+            : _timeProvider.GetUtcNow() - _state.StartupTime;
+
+        return elapsed < TimeSpan.Zero ? TimeSpan.Zero : elapsed;
     }
 
     private bool TryConsumeNeverLinkedRemovalLogPendingLocked(out TimeSpan elapsed)
