@@ -10,6 +10,7 @@ using System.Linq;
 using System.Text;
 using System.Timers;
 using Microsoft.Azure.WebJobs.Script.Config;
+using Lock = System.Threading.Lock;
 
 namespace Microsoft.Azure.WebJobs.Script
 {
@@ -23,12 +24,13 @@ namespace Microsoft.Azure.WebJobs.Script
         private readonly string _instanceId;
 
         private readonly DirectoryInfo _logDirectory;
-        private static object _syncLock = new object();
+        private static readonly Lock _syncLock = new();
+        private readonly Lock _bufferLock = new();
+        private readonly ConcurrentQueue<string> _logBuffer = new();
         private FileInfo _currentLogFileInfo;
         private bool _disposed = false;
 
         private Timer _flushTimer;
-        private ConcurrentQueue<string> _logBuffer = new ConcurrentQueue<string>();
 
         public FileWriter(string logFilePath, int flushIntervalMs = LogFlushIntervalMs)
         {
@@ -48,35 +50,25 @@ namespace Microsoft.Azure.WebJobs.Script
 
         public void Flush()
         {
-            if (_logBuffer.Count == 0)
+            if (_logBuffer.IsEmpty)
             {
                 return;
             }
 
-            ConcurrentQueue<string> currentBuffer = null;
-            lock (_syncLock)
-            {
-                // Snapshot the current set of buffered logs
-                // and set a new queue. This ensures that any new
-                // logs are written to the new buffer.
-                // We do this snapshot in a lock since Flush might be
-                // called by multiple threads concurrently, and we need
-                // to ensure we only log each log once.
-                currentBuffer = _logBuffer;
-                _logBuffer = new ConcurrentQueue<string>();
-            }
-
-            if (currentBuffer.Count == 0)
-            {
-                return;
-            }
-
-            // concatenate all lines into one string
             StringBuilder sb = new StringBuilder();
-            string line = null;
-            while (currentBuffer.TryDequeue(out line))
+            lock (_bufferLock)
             {
-                sb.AppendLine(line);
+                // Bound the drain so concurrent appenders cannot keep it running indefinitely.
+                int count = _logBuffer.Count;
+                for (int i = 0; i < count && _logBuffer.TryDequeue(out string line); i++)
+                {
+                    sb.AppendLine(line);
+                }
+            }
+
+            if (sb.Length == 0)
+            {
+                return;
             }
 
             if (_currentLogFileInfo == null)
