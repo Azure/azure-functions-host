@@ -386,16 +386,51 @@ internal sealed partial class WorkerPodStateManager
     }
 
     /// <summary>
+    /// Records a delivered initialization failure or a Worker protocol fault observed after Runtime removal.
+    /// </summary>
+    /// <param name="sessionId">The relay session that observed the failure.</param>
+    /// <param name="initializationFailure">Whether this is a delivered initialization failure, which requires an accepted assignment.</param>
+    /// <returns>Whether the current pod snapshot changed.</returns>
+    public bool OnWorkerFailureObserved(long sessionId, bool initializationFailure)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sessionId);
+
+        lock (_stateLock)
+        {
+            bool activeInitialization = initializationFailure && _state.SessionId == sessionId && _assignment is not null && _state.IsWorkerReady;
+            // Runtime removal clears the live assignment, but does not reset assignment acceptance.
+            bool removedSession = _state.RemovalRequested && _state.SessionId is null &&
+                (!initializationFailure || _assigned.Task.IsCompletedSuccessfully);
+            if (_lastSessionId != sessionId ||
+                _state.AssignmentState is WorkerAssignmentState.Failed or WorkerAssignmentState.Terminated ||
+                _state.RuntimeInitialized ||
+                (!activeInitialization && !removedSession))
+            {
+                return false;
+            }
+
+            UpdateStateAndNotifyWaitersLocked(_state with
+            {
+                Revision = checked(_state.Revision + 1),
+                AssignmentState = WorkerAssignmentState.Failed
+            });
+            return true;
+        }
+    }
+
+    /// <summary>
     /// Withdraws readiness on relay termination or worker detachment. Old notifications have no effect.
     /// </summary>
     /// <param name="sessionId">The terminating relay session identifier.</param>
     /// <param name="assignmentFailed">Whether a worker protocol violation establishes an assignment health failure.</param>
     /// <param name="workerStreamFailed">Whether the worker stream ended unexpectedly.</param>
+    /// <param name="allowExpectedRetirement">Whether peer closure or cancellation may complete an observed drain.</param>
     /// <returns>Whether the current pod snapshot changed.</returns>
     public bool OnSessionTerminated(
         long sessionId,
         bool assignmentFailed = false,
-        bool workerStreamFailed = false)
+        bool workerStreamFailed = false,
+        bool allowExpectedRetirement = false)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sessionId);
 
@@ -438,9 +473,13 @@ internal sealed partial class WorkerPodStateManager
                 return false;
             }
 
-            WorkerAssignmentState assignmentState = _assignment is null
-                ? WorkerAssignmentState.Unassigned
-                : assignmentFailed ? WorkerAssignmentState.Failed : WorkerAssignmentState.Terminated;
+            bool unexpectedWorkerExit = workerStreamFailed && establishedWorkerSession && !_applicationStopping &&
+                (!allowExpectedRetirement || !_state.IsDraining);
+            bool workerFailed = unexpectedWorkerExit || _state.AssignmentState is WorkerAssignmentState.Failed ||
+                (assignmentFailed && _assignment is not null);
+            WorkerAssignmentState assignmentState = workerFailed
+                ? WorkerAssignmentState.Failed
+                : _assignment is null ? WorkerAssignmentState.Unassigned : WorkerAssignmentState.Terminated;
 
             UpdateStateAndNotifyWaitersLocked(_state with
             {
@@ -489,7 +528,9 @@ internal sealed partial class WorkerPodStateManager
                 SessionId = null,
                 IsWorkerAttached = false,
                 WorkerId = null,
-                AssignmentState = WorkerAssignmentState.Unassigned,
+                AssignmentState = _state.AssignmentState is WorkerAssignmentState.Failed
+                    ? WorkerAssignmentState.Failed
+                    : WorkerAssignmentState.Unassigned,
                 StartupMode = null,
                 FunctionAppName = null,
                 MaxHttpConcurrency = null,

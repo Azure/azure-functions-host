@@ -112,11 +112,11 @@ public partial class FunctionRpcRelayTests
         WorkerOriginState repeated = await ReadManagementStateAsync(repeatedResponse, timeout.Token);
         Assert.Equal(WorkerStatus.RemovalRequested, repeated.Status);
         Assert.Equal(first.RevisionId, repeated.RevisionId);
-        Assert.True(repeated.IsUnhealthy);
+        Assert.Equal(!drainBeforeDisconnect, repeated.IsUnhealthy);
         Assert.Equal(0, repeated.ConfigLastModifiedTime);
         Assert.Equal(0, repeated.ContentLastModifiedTime);
         WorkerPodState removedState = manager.State;
-        Assert.Equal(WorkerAssignmentState.Terminated, removedState.AssignmentState);
+        Assert.Equal(drainBeforeDisconnect ? WorkerAssignmentState.Terminated : WorkerAssignmentState.Failed, removedState.AssignmentState);
         Assert.False(removedState.IsWorkerReady);
         Assert.Equal(assignedState.FunctionAppName, removedState.FunctionAppName);
         Assert.Equal(assignedState.FunctionGroupName, removedState.FunctionGroupName);
@@ -149,23 +149,34 @@ public partial class FunctionRpcRelayTests
         Assert.Same(removedState, manager.State);
     }
 
-    [Fact]
-    public async Task WorkerGrpc_EstablishedCancellationRequestsStickyRemoval()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WorkerGrpc_EstablishedCancellationRequestsStickyRemoval(bool drainBeforeDisconnect)
     {
         await using WorkerProxyWebApplicationFactory factory = CreateFactory();
+        WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
         using HttpClient management = factory.CreateWorkerProxyClient();
         using CancellationTokenSource timeout = new(TestTimeout);
         using CancellationTokenSource workerCancellation = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
         await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, workerCancellation.Token);
         await ExchangeAsync(runtime, worker, "established-cancel", timeout.Token);
+        Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(CreateWorkerAssignment()));
+
+        if (drainBeforeDisconnect)
+        {
+            Task<WorkerStatePollResult> drainPoll = manager.WaitForChangeAsync(manager.State.Revision, timeout.Token);
+            await runtime.WriteAsync(new() { WorkerDraining = new() }, timeout.Token);
+            Assert.True((await drainPoll).State?.IsDraining);
+        }
 
         workerCancellation.Cancel();
 
         Assert.Equal(StatusCode.Cancelled, await runtime.WaitForTerminationAsync(timeout.Token));
         WorkerOriginState removed = await WaitForRemovalStateAsync(management, timeout.Token);
         Assert.Equal(WorkerStatus.RemovalRequested, removed.Status);
-        Assert.True(removed.IsUnhealthy);
+        Assert.Equal(!drainBeforeDisconnect, removed.IsUnhealthy);
         await AssertLateStreamRejectedAsync(factory, FunctionRpcRelaySide.Worker, timeout.Token);
     }
 

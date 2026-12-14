@@ -129,7 +129,7 @@ public partial class FunctionRpcRelayTests
             removed = await ReadManagementStateAsync(management, timeout.Token);
 
             Assert.Equal(WorkerStatus.RemovalRequested, removed.Status);
-            Assert.True(removed.IsUnhealthy);
+            Assert.False(removed.IsUnhealthy);
             Assert.Equal(initial.RevisionId + 1, removed.RevisionId);
             Assert.Equal(0, manager.State.MaxHttpConcurrency);
             Assert.Null(manager.GetWorkerCapabilitySnapshot(initialState.SessionId!.Value).HttpProxyEndpoint);
@@ -207,7 +207,7 @@ public partial class FunctionRpcRelayTests
     }
 
     [Fact]
-    public async Task NeverLinkedDeadline_AfterWorkerStreamLoss_PreservesTerminatedAssignment()
+    public async Task NeverLinkedDeadline_AfterWorkerStreamLoss_PreservesFailedAssignment()
     {
         ControlledTimeProvider clock = new();
         using CancellationTokenSource timeout = new(TestTimeout);
@@ -223,7 +223,8 @@ public partial class FunctionRpcRelayTests
         Assert.True(manager.OnSessionTerminated(1, workerStreamFailed: true));
         WorkerPodState terminated = manager.State;
         Assert.True(terminated.RemovalRequested);
-        Assert.Equal(WorkerAssignmentState.Terminated, terminated.AssignmentState);
+        Assert.Equal(WorkerAssignmentState.Failed, terminated.AssignmentState);
+        Assert.True(WorkerOriginState.FromState(terminated).IsUnhealthy);
         Assert.Equal(10, terminated.MaxHttpConcurrency);
 
         clock.Advance(options.Value.NeverLinkedTimeout);
