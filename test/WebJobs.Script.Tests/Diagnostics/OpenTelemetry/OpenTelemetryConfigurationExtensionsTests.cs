@@ -189,7 +189,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Diagnostics.OpenTelemetry
             var records = new List<IReadOnlyList<KeyValuePair<string, object>>>();
             using var loggerFactory = LoggerFactory.Create(b => b.AddOpenTelemetry(o =>
             {
-                o.AddProcessor(LiveLogsSessionLogProcessor.Instance);
+                o.AddProcessor(new LiveLogsSessionLogProcessor());
                 o.AddProcessor(new CaptureLogProcessor(records));
             }));
             ILogger logger = loggerFactory.CreateLogger("Test");
@@ -199,12 +199,15 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Diagnostics.OpenTelemetry
             {
                 activity.AddBaggage(ScriptConstants.LiveLogsSessionAIKey, "session1");
                 logger.LogInformation("inside {Value}", 2);
+                logger.LogInformation("conflict {" + ScriptConstants.LiveLogsSessionAIKey + "}", "stale");
             }
 
-            Assert.Equal(2, records.Count);
+            Assert.Equal(3, records.Count);
             Assert.DoesNotContain(records[0], a => a.Key == ScriptConstants.LiveLogsSessionAIKey);
             Assert.Contains(records[1], a => a.Key == ScriptConstants.LiveLogsSessionAIKey && (string)a.Value == "session1");
             Assert.Contains(records[1], a => a.Key == "Value" && (int)a.Value == 2);
+            var conflict = Assert.Single(records[2], a => a.Key == ScriptConstants.LiveLogsSessionAIKey);
+            Assert.Equal("session1", conflict.Value);
         }
 
         [Fact]

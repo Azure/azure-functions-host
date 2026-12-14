@@ -154,8 +154,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
             var testFunctions = new Collection<FunctionDescriptor>();
             string testFunctionName = "TestFunction";
             string sessionId = Guid.NewGuid().ToString();
-            Activity invocationActivity = null;
-            bool functionInvoked = false;
+            var invocationActivity = new TaskCompletionSource<Activity>(TaskCreationOptions.RunContinuationsAsynchronously);
 
             using var listener = new ActivityListener
             {
@@ -168,8 +167,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
             scriptHostMock.Setup(p => p.CallAsync(It.IsAny<string>(), It.IsAny<IDictionary<string, object>>(), CancellationToken.None))
             .Callback<string, IDictionary<string, object>, CancellationToken>((name, args, token) =>
             {
-                invocationActivity = Activity.Current;
-                functionInvoked = true;
+                invocationActivity.TrySetResult(Activity.Current);
             })
             .Returns(Task.CompletedTask);
 
@@ -192,15 +190,15 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
             IActionResult response = testController.Invoke(testFunctionName, new FunctionInvocation { Input = "input" }, scriptHostMock.Object);
             Assert.IsType<AcceptedResult>(response);
 
-            await TestHelpers.Await(() => functionInvoked, timeout: 3000, pollingInterval: 100);
+            Activity activity = await invocationActivity.Task.WaitAsync(TimeSpan.FromSeconds(3));
 
-            Assert.NotNull(invocationActivity);
-            Assert.Equal("Microsoft.Azure.WebJobs", invocationActivity.Source.Name);
-            Assert.Equal(testFunctionName, invocationActivity.OperationName);
-            Assert.Equal(ActivityKind.Server, invocationActivity.Kind);
-            Assert.True(invocationActivity.Recorded);
-            Assert.Equal(sessionId, invocationActivity.GetBaggageItem(ScriptConstants.LiveLogsSessionAIKey));
-            Assert.Equal(sessionId, invocationActivity.GetTagItem(ScriptConstants.LiveLogsSessionAIKey));
+            Assert.NotNull(activity);
+            Assert.Equal("Microsoft.Azure.WebJobs", activity.Source.Name);
+            Assert.Equal(testFunctionName, activity.OperationName);
+            Assert.Equal(ActivityKind.Server, activity.Kind);
+            Assert.True(activity.Recorded);
+            Assert.Equal(sessionId, activity.GetBaggageItem(ScriptConstants.LiveLogsSessionAIKey));
+            Assert.Equal(sessionId, activity.GetTagItem(ScriptConstants.LiveLogsSessionAIKey));
         }
 
         private static FunctionsController SetUpFunctionsController(string testFunctionName, bool isFileSystemReadOnly, bool functionCreatedSuccess = true)

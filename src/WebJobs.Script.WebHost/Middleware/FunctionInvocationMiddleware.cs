@@ -45,14 +45,6 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Middleware
                 // Identify this context
                 context.Items.TryAdd(ScriptConstants.AzureFunctionsHttpTriggerContext, null);
 
-                // LiveLogs session id is used to show only contextual logs in the "Code + Test" experience. The id is included in the custom dimension.
-                string sessionId = context.Request?.Headers[ScriptConstants.LiveLogsSessionAIKey];
-                if (!string.IsNullOrWhiteSpace(sessionId))
-                {
-                    Activity.Current?.AddBaggage(ScriptConstants.LiveLogsSessionAIKey, sessionId)
-                        .SetTag(ScriptConstants.LiveLogsSessionAIKey, sessionId);
-                }
-
                 int nestedProxiesCount = GetNestedProxiesCount(context, functionExecution);
                 IActionResult result = await GetResultAsync(context, functionExecution);
 
@@ -128,6 +120,15 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Middleware
 
             if (functionExecution.CanExecute)
             {
+                // LiveLogs session id is used to show only contextual logs in the "Code + Test" experience. The id is included in the custom dimension.
+                // Set only after authorization so rejected requests are not attributed to a session.
+                string sessionId = context.Request.Headers[ScriptConstants.LiveLogsSessionAIKey];
+                if (!string.IsNullOrWhiteSpace(sessionId))
+                {
+                    Activity.Current?.AddBaggage(ScriptConstants.LiveLogsSessionAIKey, sessionId)
+                        .SetTag(ScriptConstants.LiveLogsSessionAIKey, sessionId);
+                }
+
                 // Add the request to the logging scope. This allows the App Insights logger to
                 // record details about the request.
                 ILoggerFactory loggerFactory = context.RequestServices.GetService<ILoggerFactory>();

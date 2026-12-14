@@ -14,48 +14,28 @@ namespace Microsoft.Azure.WebJobs.Script.Diagnostics.OpenTelemetry;
 /// </summary>
 internal sealed class LiveLogsSessionLogProcessor : BaseProcessor<LogRecord>
 {
-    private LiveLogsSessionLogProcessor()
-    {
-    }
-
-    public static LiveLogsSessionLogProcessor Instance { get; } = new();
-
     public override void OnEnd(LogRecord data)
     {
-        if (Activity.Current?.GetBaggageItem(ScriptConstants.LiveLogsSessionAIKey) is { Length: > 0 } sessionId)
+        if (Activity.Current?.GetBaggageItem(ScriptConstants.LiveLogsSessionAIKey) is not { Length: > 0 } sessionId)
         {
-            IReadOnlyList<KeyValuePair<string, object>> attributes = data.Attributes;
-            if (!ContainsSessionId(attributes))
+            return;
+        }
+
+        IReadOnlyList<KeyValuePair<string, object>> attributes = data.Attributes;
+        var updated = new List<KeyValuePair<string, object>>((attributes?.Count ?? 0) + 1);
+        if (attributes is not null)
+        {
+            foreach (var attribute in attributes)
             {
-                var updated = new List<KeyValuePair<string, object>>((attributes?.Count ?? 0) + 1);
-                if (attributes is not null)
+                // The active session id is authoritative; drop any existing value for the reserved key.
+                if (!string.Equals(attribute.Key, ScriptConstants.LiveLogsSessionAIKey, StringComparison.Ordinal))
                 {
-                    updated.AddRange(attributes);
+                    updated.Add(attribute);
                 }
-
-                updated.Add(new(ScriptConstants.LiveLogsSessionAIKey, sessionId));
-                data.Attributes = updated;
             }
         }
 
-        base.OnEnd(data);
-    }
-
-    private static bool ContainsSessionId(IReadOnlyList<KeyValuePair<string, object>> attributes)
-    {
-        if (attributes is null)
-        {
-            return false;
-        }
-
-        for (int i = 0; i < attributes.Count; i++)
-        {
-            if (string.Equals(attributes[i].Key, ScriptConstants.LiveLogsSessionAIKey, StringComparison.Ordinal))
-            {
-                return true;
-            }
-        }
-
-        return false;
+        updated.Add(new(ScriptConstants.LiveLogsSessionAIKey, sessionId));
+        data.Attributes = updated;
     }
 }

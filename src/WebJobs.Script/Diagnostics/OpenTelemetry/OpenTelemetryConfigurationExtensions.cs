@@ -208,7 +208,7 @@ namespace Microsoft.Azure.WebJobs.Script.Diagnostics.OpenTelemetry
                 o.SetResourceBuilder(ConfigureResource(ResourceBuilder.CreateDefault()));
                 o.IncludeFormattedMessage = true;
                 o.IncludeScopes = false;
-                o.AddProcessor(LiveLogsSessionLogProcessor.Instance);
+                o.AddProcessor(new LiveLogsSessionLogProcessor());
             });
             builder.AddDefaultOpenTelemetryFilters();
 

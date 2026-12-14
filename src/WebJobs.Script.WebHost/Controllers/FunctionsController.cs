@@ -134,8 +134,7 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Controllers
                         if (!string.IsNullOrWhiteSpace(sessionId))
                         {
                             // Current activity is null due to SuppressFlow. Start a new activity and set baggage so that it's included in the custom dimensions.
-                            // Prefer the ActivitySource so the sampler decides; a manually created Activity is never recorded and
-                            // suppresses all OpenTelemetry traces and trace-based-sampled logs for the invocation.
+                            // Use the ActivitySource so the OpenTelemetry sampler decides; a manually created Activity is never sampled.
                             Activity activity = ActivityExtensions.StartFunctionInvocationActivity(function.Name)
                                 ?? new Activity($"{nameof(FunctionsController)}.Invoke").Start();
                             activity.AddBaggage(ScriptConstants.LiveLogsSessionAIKey, sessionId);

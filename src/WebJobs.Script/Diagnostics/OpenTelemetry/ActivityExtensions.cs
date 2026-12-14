@@ -18,7 +18,7 @@ internal static class ActivityExtensions
     /// so the configured sampler makes the sampling decision.
     /// </summary>
     /// <param name="functionName">The name of the function being invoked.</param>
-    /// <returns>The started Activity, or null if there are no listeners or the activity is not sampled.</returns>
+    /// <returns>The started Activity, or null if the source has no listeners. A non-null Activity may still be unrecorded if the sampler drops it.</returns>
     internal static Activity? StartFunctionInvocationActivity(string functionName)
     {
         return _webJobsSource.StartActivity(functionName, ActivityKind.Server);
