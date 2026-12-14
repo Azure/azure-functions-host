@@ -193,6 +193,13 @@ else
                 proxy.GetEndpoint(WorkerGrpcEndpointName).Property(EndpointProperty.TargetPort);
             context.EnvironmentVariables["WORKERPROXY__HTTPPORT"] =
                 proxy.GetEndpoint(HttpEndpointName).Property(EndpointProperty.TargetPort);
+            string neverLinkedTimeout = builder.Configuration[$"{configurationPrefix}:NeverLinkedTimeout"] ??
+                (autoLink ? string.Empty : "00:00:00");
+            if (!string.IsNullOrEmpty(neverLinkedTimeout))
+            {
+                context.EnvironmentVariables["WORKERPROXY__NEVERLINKEDTIMEOUT"] = neverLinkedTimeout;
+            }
+
             context.EnvironmentVariables["Logging__LogLevel__Azure.Functions.WorkerProxy.Http"] = "Debug";
         });
 
