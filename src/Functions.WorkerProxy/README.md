@@ -92,7 +92,7 @@ Once WorkerProxy admits a Runtime EventStream, unexpected EOF, call cancellation
 
 Loss of a customer Worker stream after an accepted nonempty `StartStream` also requests sticky removal, even before assignment. Worker-loss removal retains assignment identity and HTTP capacity for terminal retries without exposing the terminated session's HTTP destination. Failures before an accepted `StartStream` and planned application shutdown do not request Worker-loss removal.
 
-`RemovalRequested` controls admission and does not by itself set `isUnhealthy`. Runtime-owned removal, the never-linked deadline, and normal Worker EOF or cancellation after `WorkerDraining` are health-neutral. Recorded Worker failures remain unhealthy, including unexpected Worker loss, protocol faults, and a correlated initialization failure written to the Runtime.
+`RemovalRequested` controls admission and does not by itself set `isUnhealthy`. Runtime-owned removal, the never-linked deadline, and normal Worker EOF or cancellation after `WorkerDraining` are health-neutral. Recorded Worker failures remain unhealthy, including unexpected Worker loss, protocol faults, and a correlated initialization failure written to the Runtime. Failure evidence observed after removal can update health without changing the terminal owner or reopening admission.
 
 Sticky `RemovalRequested` checkpoints always return 200 immediately, including unchanged polls, until the platform removes the pod. A non-sticky terminal state can also project as `RemovalRequested`; unchanged checkpoints in that state continue polling and may return 204.
 

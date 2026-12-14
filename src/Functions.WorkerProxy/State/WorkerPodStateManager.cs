@@ -386,7 +386,7 @@ internal sealed partial class WorkerPodStateManager
     }
 
     /// <summary>
-    /// Records a delivered initialization failure or a Worker protocol fault observed after Runtime removal.
+    /// Records a delivered initialization failure or a Worker protocol fault observed after removal.
     /// </summary>
     /// <param name="sessionId">The relay session that observed the failure.</param>
     /// <param name="initializationFailure">Whether this is a delivered initialization failure, which requires an accepted assignment.</param>
@@ -398,11 +398,12 @@ internal sealed partial class WorkerPodStateManager
         lock (_stateLock)
         {
             bool activeInitialization = initializationFailure && _state.SessionId == sessionId && _assignment is not null && _state.IsWorkerReady;
-            // Runtime removal clears the live assignment, but does not reset assignment acceptance.
-            bool removedSession = _state.RemovalRequested && _state.SessionId is null &&
+            // Runtime removal clears the session and assignment; Worker retirement retains both.
+            bool retiredSession = _state.SessionId == sessionId && _state.IsDraining && _state.AssignmentState is WorkerAssignmentState.Terminated;
+            bool removedSession = _state.RemovalRequested && (_state.SessionId is null || retiredSession) &&
                 (!initializationFailure || _assigned.Task.IsCompletedSuccessfully);
             if (_lastSessionId != sessionId ||
-                _state.AssignmentState is WorkerAssignmentState.Failed or WorkerAssignmentState.Terminated ||
+                _state.AssignmentState is WorkerAssignmentState.Failed ||
                 _state.RuntimeInitialized ||
                 (!activeInitialization && !removedSession))
             {

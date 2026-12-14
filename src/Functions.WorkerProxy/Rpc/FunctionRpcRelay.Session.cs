@@ -817,13 +817,15 @@ internal sealed partial class FunctionRpcRelay
             }
             catch (Exception exception) when (_completion.Task.IsCompleted)
             {
-                // Runtime keeps terminal ownership, but a pending Worker read can still report its own protocol fault.
+                // A pending Worker read can still report its own protocol fault after teardown wins.
                 if (side is FunctionRpcRelaySide.Worker && exception is InvalidDataException &&
                     string.Equals(operationName, "read", StringComparison.Ordinal))
                 {
                     lock (_stateLock)
                     {
-                        if (_terminalState?.Side is FunctionRpcRelaySide.Runtime && _workerId is not null)
+                        if (_workerId is not null && _terminalState is
+                        { Side: FunctionRpcRelaySide.Runtime } or
+                        { Side: FunctionRpcRelaySide.Worker, Reason: FunctionRpcRelayTerminationReason.Canceled })
                         {
                             stateManager.OnWorkerFailureObserved(id, initializationFailure: false);
                         }
