@@ -184,28 +184,6 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Diagnostics.OpenTelemetry
         }
 
         [Fact]
-        public void LiveLogsSessionActivityProcessor_OnStart_TagsChildFromParentBaggage()
-        {
-            using var parent = new Activity("parent").Start();
-            parent.AddBaggage(ScriptConstants.LiveLogsSessionAIKey, "session1");
-            using var child = new Activity("child").Start();
-
-            LiveLogsSessionActivityProcessor.Instance.OnStart(child);
-
-            Assert.Equal("session1", child.GetTagItem(ScriptConstants.LiveLogsSessionAIKey));
-        }
-
-        [Fact]
-        public void LiveLogsSessionActivityProcessor_OnStart_NoBaggage_DoesNotTag()
-        {
-            using var activity = new Activity("test").Start();
-
-            LiveLogsSessionActivityProcessor.Instance.OnStart(activity);
-
-            Assert.Null(activity.GetTagItem(ScriptConstants.LiveLogsSessionAIKey));
-        }
-
-        [Fact]
         public void LiveLogsSessionLogProcessor_AddsSessionIdToLogsWithinSession()
         {
             var records = new List<IReadOnlyList<KeyValuePair<string, object>>>();

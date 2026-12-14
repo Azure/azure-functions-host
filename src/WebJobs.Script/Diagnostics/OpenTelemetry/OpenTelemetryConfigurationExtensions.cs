@@ -197,7 +197,6 @@ namespace Microsoft.Azure.WebJobs.Script.Diagnostics.OpenTelemetry
                         o.EnrichWithHttpResponse = EnrichHttpResponse;
                         o.Filter = HttpFilter;
                     })
-                    .AddProcessor(LiveLogsSessionActivityProcessor.Instance)
                     .AddProcessor(ActivitySanitizingProcessor.Instance);
             });
         }
