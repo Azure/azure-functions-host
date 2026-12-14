@@ -23,6 +23,7 @@ internal sealed partial class HostLinkService(
     ReferenceExpression proxyHttpEndpoint,
     EndpointReference? platformEndpoint,
     string workerId,
+    string runtimePodName,
     string[] dependencies,
     ResourceNotificationService notifications,
     ILogger<HostLinkService> logger,
@@ -76,6 +77,12 @@ internal sealed partial class HostLinkService(
         using HttpResponseMessage response = await client.PutAsJsonAsync($"/admin/workers/{Uri.EscapeDataString(workerId)}", new
         {
             workerGrpcEndpoint = grpcEndpoint,
+            runtimeIdentity = new
+            {
+                resourceNamespace = "aspire",
+                podName = runtimePodName,
+                app = new { functionAppName = "aspire-sample-app", functionAppSiteId = 1, antaresStampName = "aspire-local" },
+            },
         }, cancellationToken);
 
         await EnsureSuccessAsync("The Host rejected", response, cancellationToken);
