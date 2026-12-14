@@ -12,8 +12,9 @@ namespace Azure.Functions.Host.WorkerLink;
 public sealed class WorkerLinkRequest
 {
     /// <summary>
-    /// Gets or sets the required HTTPS authority of WorkerProxy's runtime-facing
-    /// gRPC listener. The endpoint must be reachable from this runtime.
+    /// Gets or sets the required runtime-facing gRPC endpoint of WorkerProxy, supplied either as a
+    /// scheme-less <c>host:port</c> authority (normalized to <c>https://host:port</c>) or an explicit
+    /// <c>https://host:port</c> URI. The endpoint must be reachable from this runtime.
     /// </summary>
     [JsonPropertyName("workerGrpcEndpoint")]
     public string? WorkerGrpcEndpoint { get; set; }

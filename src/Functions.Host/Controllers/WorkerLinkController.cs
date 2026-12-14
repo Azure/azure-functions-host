@@ -5,7 +5,9 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
 using System.Threading;
@@ -223,15 +225,103 @@ public sealed partial class WorkerLinkController : Controller
         return StatusCode(statusCode, new WorkerLinkErrorResponse(new WorkerLinkError(code, detail)));
     }
 
-    // Accept only HTTPS authorities without credentials, non-root paths, queries, or fragments.
+    // Accept either a scheme-less host:port authority (normalized to https://) or an explicit https:// authority
+    // without credentials, non-root paths, queries, fragments, backslashes, percent-encoding, or whitespace/control chars.
     private static bool TryParseEndpoint(string? value, [NotNullWhen(true)] out Uri? endpoint)
-        => Uri.TryCreate(value, UriKind.Absolute, out endpoint) &&
-            string.Equals(endpoint.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) &&
-            !string.IsNullOrWhiteSpace(endpoint.Host) &&
-            string.IsNullOrEmpty(endpoint.UserInfo) &&
-            string.Equals(endpoint.AbsolutePath, "/", StringComparison.Ordinal) &&
-            string.IsNullOrEmpty(endpoint.Query) &&
-            string.IsNullOrEmpty(endpoint.Fragment);
+    {
+        endpoint = null;
+        if (string.IsNullOrWhiteSpace(value) || ContainsForbiddenEndpointCharacter(value))
+        {
+            return false;
+        }
+
+        if (value.Contains("://", StringComparison.Ordinal))
+        {
+            if (value.IndexOfAny(['@', '?', '#']) >= 0)
+            {
+                return false;
+            }
+
+            if (!Uri.TryCreate(value, UriKind.Absolute, out Uri? explicitUri)
+                || !IsValidHttpsAuthority(explicitUri))
+            {
+                return false;
+            }
+
+            endpoint = explicitUri;
+            return true;
+        }
+
+        if (value.IndexOfAny(['/', '@', '?', '#']) >= 0
+            || !TryValidateSchemelessHostPort(value, out int port)
+            || !Uri.TryCreate($"{Uri.UriSchemeHttps}://{value}", UriKind.Absolute, out Uri? normalizedUri)
+            || !IsValidHttpsAuthority(normalizedUri)
+            || normalizedUri.Port != port)
+        {
+            return false;
+        }
+
+        endpoint = normalizedUri;
+        return true;
+    }
+
+    private static bool ContainsForbiddenEndpointCharacter(string value)
+    {
+        foreach (char ch in value)
+        {
+            if (char.IsWhiteSpace(ch) || char.IsControl(ch) || ch is '\\' or '%')
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryValidateSchemelessHostPort(string value, out int port)
+    {
+        port = 0;
+        int separator = value.LastIndexOf(':');
+        if (separator <= 0 || separator == value.Length - 1)
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> host = value.AsSpan(0, separator);
+        if (host[0] == '[')
+        {
+            if (host.Length <= 2 || host[^1] != ']')
+            {
+                return false;
+            }
+        }
+        else if (host.IndexOfAny(':', '[', ']') >= 0)
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> portSpan = value.AsSpan(separator + 1);
+        if (portSpan[0] == '0')
+        {
+            return false;
+        }
+
+        return int.TryParse(portSpan, NumberStyles.None, CultureInfo.InvariantCulture, out port)
+            && port is >= 1 and <= 65535;
+    }
+
+    private static bool IsValidHttpsAuthority(Uri uri)
+    {
+        return string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(uri.Host)
+            && uri.Port is >= 1 and <= 65535
+            && string.IsNullOrEmpty(uri.UserInfo)
+            && string.Equals(uri.AbsolutePath, "/", StringComparison.Ordinal)
+            && string.IsNullOrEmpty(uri.Query)
+            && string.IsNullOrEmpty(uri.Fragment)
+            && !(IPAddress.TryParse(uri.Host.Trim('[', ']'), out IPAddress? ip)
+                && (ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any)));
+    }
 
     // Stable wire codes. Tests assert the literal strings so a rename here cannot pass silently.
     private static class ErrorCodes

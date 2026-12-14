@@ -45,14 +45,19 @@ public class WorkerLinkControllerTests
         Assert.Throws<ArgumentNullException>(() => new WorkerLinkController(NullLogger<WorkerLinkController>.Instance, null!));
     }
 
-    [Fact]
-    public async Task LinkWorker_ValidRequest_AwaitsLinkAndReturnsCreated()
+    [Theory]
+    [InlineData("100.86.1.2:48800", "https://100.86.1.2:48800/")]
+    [InlineData("worker-proxy:50053", "https://worker-proxy:50053/")]
+    [InlineData("[::1]:50053", "https://[::1]:50053/")]
+    [InlineData("https://100.64.1.12:50053", "https://100.64.1.12:50053/")]
+    [InlineData("https://100.64.1.12:50053/", "https://100.64.1.12:50053/")]
+    public async Task LinkWorker_ValidRequest_AwaitsLinkAndReturnsCreated(string grpcEndpoint, string expectedNormalizedUri)
     {
-        const string grpcEndpoint = ValidGrpcEndpoint;
         using CancellationTokenSource cancellation = new();
         TaskCompletionSource<WorkerLinkResult> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
         CancellationToken registryToken = default;
-        _registry.Setup(registry => registry.LinkAsync(WorkerId, new Uri(grpcEndpoint), RuntimeIdentity, It.IsAny<CancellationToken>()))
+        Uri expectedEndpoint = new(expectedNormalizedUri);
+        _registry.Setup(registry => registry.LinkAsync(WorkerId, expectedEndpoint, RuntimeIdentity, It.IsAny<CancellationToken>()))
             .Callback<string, Uri, WorkerLinkRuntimeIdentity?, CancellationToken>((_, _, _, token) => registryToken = token)
             .Returns(completion.Task);
         WorkerLinkRequest request = ValidRequest();
@@ -405,13 +410,39 @@ public class WorkerLinkControllerTests
     [InlineData("")]
     [InlineData("   ")]
     [InlineData("not-a-url")]
-    [InlineData("worker-proxy:50053")]
+    [InlineData("100.86.1.2")]
+    [InlineData(":48800")]
+    [InlineData("100.86.1.2:")]
+    [InlineData("100.86.1.2:0")]
+    [InlineData("100.86.1.2:048800")]
+    [InlineData("100.86.1.2:65536")]
+    [InlineData("100.86.1.2:-1")]
+    [InlineData("100.86.1.2:abc")]
+    [InlineData(" 100.86.1.2:48800")]
+    [InlineData("100.86.1.2:48800 ")]
+    [InlineData("100.86.1.2:48800\n")]
+    [InlineData("100.86.1.2:48800/")]
+    [InlineData("100.86.1.2:48800/path")]
+    [InlineData("100.86.1.2:48800\\path")]
+    [InlineData("user@100.86.1.2:48800")]
+    [InlineData("100.86.1.2:48800?query=value")]
+    [InlineData("100.86.1.2:48800#fragment")]
+    [InlineData("100.86.1.2%20:48800")]
+    [InlineData("0.0.0.0:48800")]
+    [InlineData("fe80::1:48800")]
     [InlineData("http://100.64.1.12:50053")]
     [InlineData("ftp://100.64.1.12:50053")]
     [InlineData("https://user:password@100.64.1.12:50053")]
+    [InlineData("https://@100.64.1.12:50053")]
     [InlineData("https://100.64.1.12:50053/path")]
     [InlineData("https://100.64.1.12:50053?query=value")]
+    [InlineData("https://100.64.1.12:50053?")]
     [InlineData("https://100.64.1.12:50053#fragment")]
+    [InlineData("https://100.64.1.12:50053#")]
+    [InlineData("https://100.64.1.12:50053\\path")]
+    [InlineData("https://100.64.1.12:50053%2f")]
+    [InlineData("https://100.64.1.12:0")]
+    [InlineData(" https://100.64.1.12:50053")]
     public async Task LinkWorker_InvalidGrpcEndpoint_ReturnsBadRequest(string? grpcEndpoint)
     {
         WorkerLinkRequest request = ValidRequest();

@@ -30,6 +30,26 @@ public sealed class WorkerLinkEndpointIntegrationTests
     private readonly Mock<IWorkerChannelRegistry> _registry = new(MockBehavior.Strict);
 
     [Theory]
+    [InlineData("100.86.1.2:48800", true, HttpStatusCode.Created)]
+    [InlineData("https://100.86.1.2:48800", false, HttpStatusCode.OK)]
+    public async Task Put_SchemelessAndExplicitHttpsEndpoint_NormalizeToIdenticalUri(
+        string suppliedEndpoint, bool isNewLink, HttpStatusCode expectedStatus)
+    {
+        Uri normalized = new("https://100.86.1.2:48800/");
+        using var timeout = new CancellationTokenSource(TestTimeout);
+        _registry.Setup(value => value.LinkAsync(WorkerId, normalized, RuntimeIdentity, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new WorkerLinkResult(null!, IsNewLink: isNewLink));
+        await using WorkerLinkTestHost host = await WorkerLinkTestHost.StartAsync(timeout.Token, _registry.Object);
+
+        string json = JsonSerializer.Serialize(new { workerGrpcEndpoint = suppliedEndpoint, runtimeIdentity = RuntimeIdentity });
+        using HttpResponseMessage response = await host.PutAsync(json, timeout.Token);
+
+        await AssertLinkResponseAsync(response, expectedStatus, timeout.Token);
+        _registry.Verify(value => value.LinkAsync(WorkerId, normalized, RuntimeIdentity, It.IsAny<CancellationToken>()), Times.Once);
+        _registry.VerifyNoOtherCalls();
+    }
+
+    [Theory]
     [InlineData(true, HttpStatusCode.Created)]
     [InlineData(false, HttpStatusCode.OK)]
     public async Task Put_ValidRequest_UsesRegistryCreationResult(bool isNewLink, HttpStatusCode status)
