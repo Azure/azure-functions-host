@@ -12,6 +12,8 @@ using System.Linq;
 using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
+using Azure.Functions.Mtls;
+using Azure.Functions.Mtls.Tests;
 using Google.Protobuf;
 using Grpc.Core;
 using Microsoft.AspNetCore.Builder;
@@ -20,6 +22,7 @@ using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.AspNetCore.Server.Kestrel.Https;
 using Microsoft.Azure.WebJobs.Extensions.Http;
 using Microsoft.Azure.WebJobs.Script;
 using Microsoft.Azure.WebJobs.Script.Binding;
@@ -650,6 +653,13 @@ public class RpcClientScriptHostStartupIntegrationTests
                 });
                 webBuilder.Configure(_ => { });
             }).Build();
+
+            TestMtlsPair pair = TestRegionalCa.DefaultPair;
+            Host.Services.GetRequiredService<IRuntimeMtlsCredentialProvider>().SetCredentials(
+                pair.RuntimeLeaf.CertificatePem,
+                pair.RuntimeLeaf.PrivateKeyPem,
+                [pair.CaCertificatePem],
+                pair.WorkerSpiffeId);
         }
 
         public string ScriptPath { get; }
@@ -681,7 +691,7 @@ public class RpcClientScriptHostStartupIntegrationTests
         public void Configure(ILoggingBuilder builder) => builder.AddProvider(loggerProvider);
     }
 
-    private sealed class TestWorker(WebApplication application, Uri endpoint, TestWorkerService service) : IAsyncDisposable
+    private sealed class TestWorker(WebApplication application, Uri endpoint, TestWorkerService service, MtlsCredentials serverCredentials) : IAsyncDisposable
     {
         public Uri Endpoint { get; } = endpoint;
 
@@ -691,10 +701,21 @@ public class RpcClientScriptHostStartupIntegrationTests
             string workerId, string language = "dotnet-isolated", RpcHostConfiguration? hostConfiguration = null,
             int maxHttpConcurrency = 10, string functionGroupName = "http")
         {
+            TestMtlsPair pair = TestRegionalCa.DefaultPair;
+            MtlsCredentialData serverData = new(pair.WorkerLeaf.CertificatePem, pair.WorkerLeaf.PrivateKeyPem, [pair.CaCertificatePem], pair.RuntimeSpiffeId);
+            Assert.True(MtlsCredentials.TryLoad(serverData, out MtlsCredentials? loadedCredentials, out _));
+            MtlsCredentials credentials = loadedCredentials!;
             WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
             builder.Logging.ClearProviders();
             builder.WebHost.ConfigureKestrel(options =>
-                options.Listen(IPAddress.Loopback, 0, listener => listener.Protocols = HttpProtocols.Http2));
+                options.Listen(IPAddress.Loopback, 0, listener =>
+                {
+                    listener.Protocols = HttpProtocols.Http2;
+                    listener.UseHttps(new TlsHandshakeCallbackOptions
+                    {
+                        OnConnection = _ => ValueTask.FromResult(MtlsCertificateValidator.CreateServerSslOptions(credentials)),
+                    });
+                }));
             TestWorkerService service = new(workerId, language, hostConfiguration, maxHttpConcurrency, functionGroupName);
             builder.Services.AddSingleton(service);
             builder.Services.AddGrpc();
@@ -704,13 +725,20 @@ public class RpcClientScriptHostStartupIntegrationTests
             IServer server = application.Services.GetRequiredService<IServer>();
             string address = server.Features.Get<IServerAddressesFeature>()!.Addresses.Single();
 
-            return new(application, new Uri(address), service);
+            return new(application, new Uri(address), service, credentials);
         }
 
         public async ValueTask DisposeAsync()
         {
-            await application.StopAsync();
-            await application.DisposeAsync();
+            try
+            {
+                await application.StopAsync();
+                await application.DisposeAsync();
+            }
+            finally
+            {
+                serverCredentials.Dispose();
+            }
         }
     }
 

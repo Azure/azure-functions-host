@@ -11,10 +11,13 @@ using System.Net.Http;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Azure.Functions.Mtls;
+using Azure.Functions.Mtls.Tests;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Server.Kestrel.Https;
 using Microsoft.Azure.WebJobs.Script;
 using Microsoft.Azure.WebJobs.Script.Description;
 using Microsoft.Azure.WebJobs.Script.Diagnostics;
@@ -105,10 +108,28 @@ public sealed partial class RpcClientFunctionInvocationDispatcherTests
         Assert.Equal(!terminate, worker.Channel.TryPostInvocation(CreateHttpInvocation(function, body)));
     }
 
-    private static void ConfigureStreamingWorker(WebApplicationBuilder builder)
+    private static MtlsCredentials ConfigureStreamingWorker(WebApplicationBuilder builder)
     {
-        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
+        TestMtlsPair pair = TestRegionalCa.DefaultPair;
+        MtlsCredentialData serverData = new(pair.WorkerLeaf.CertificatePem, pair.WorkerLeaf.PrivateKeyPem, [pair.CaCertificatePem], pair.RuntimeSpiffeId);
+        Assert.True(MtlsCredentials.TryLoad(serverData, out MtlsCredentials serverCredentials, out _));
+        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0, listen =>
+            listen.UseHttps(new TlsHandshakeCallbackOptions
+            {
+                OnConnection = _ => ValueTask.FromResult(MtlsCertificateValidator.CreateServerSslOptions(serverCredentials)),
+            })));
         builder.Services.AddRpcClientServices();
+        return serverCredentials;
+    }
+
+    private static void ConfigureRuntimeMtls(IServiceProvider services)
+    {
+        TestMtlsPair pair = TestRegionalCa.DefaultPair;
+        services.GetRequiredService<IRuntimeMtlsCredentialProvider>().SetCredentials(
+            pair.RuntimeLeaf.CertificatePem,
+            pair.RuntimeLeaf.PrivateKeyPem,
+            [pair.CaCertificatePem],
+            pair.WorkerSpiffeId);
     }
 
     [Theory]
@@ -221,8 +242,9 @@ public sealed partial class RpcClientFunctionInvocationDispatcherTests
         byte[] payload = [.. Enumerable.Range(0, 2 * 1024 * 1024).Select(i => (byte)(i % 251))];
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.Logging.ClearProviders();
-        ConfigureStreamingWorker(builder);
+        using MtlsCredentials serverCredentials = ConfigureStreamingWorker(builder);
         await using WebApplication app = builder.Build();
+        ConfigureRuntimeMtls(app.Services);
         app.Run(context => context.Response.Body.WriteAsync(payload, context.RequestAborted).AsTask());
         await app.StartAsync();
         string endpoint = app.Urls.Single();
@@ -332,8 +354,9 @@ public sealed partial class RpcClientFunctionInvocationDispatcherTests
         const string tail = "written by middleware after invocation completion";
         WebApplicationBuilder workerBuilder = WebApplication.CreateBuilder();
         workerBuilder.Logging.ClearProviders();
-        ConfigureStreamingWorker(workerBuilder);
+        using MtlsCredentials serverCredentials = ConfigureStreamingWorker(workerBuilder);
         await using WebApplication workerApp = workerBuilder.Build();
+        ConfigureRuntimeMtls(workerApp.Services);
         workerApp.Run(context => context.Response.Body.WriteAsync(payload, context.RequestAborted).AsTask());
         await workerApp.StartAsync();
         await using ClientWorkerChannelTestHarness worker = await ClientWorkerChannelTestHarness.CreateAsync(

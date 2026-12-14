@@ -63,7 +63,8 @@ public class ManagementApiHandlersTests
                 new("Required", "functionGroupName"),
                 new("Required", "isAlwaysReady"),
                 new("Required", "functionAppDirectory"),
-                new("Required", "environment")
+                new("Required", "environment"),
+                new("Required", "mtls")
             ],
             errors);
         Assert.Same(before, manager.State);
@@ -91,7 +92,8 @@ public class ManagementApiHandlersTests
                 new("Required", "functionGroupName"),
                 new("Required", "isAlwaysReady"),
                 new("Required", "functionAppDirectory"),
-                new("InvalidValue", "environment")
+                new("InvalidValue", "environment"),
+                new("Required", "mtls")
             ],
             errors);
         Assert.Same(before, manager.State);
@@ -128,7 +130,8 @@ public class ManagementApiHandlersTests
                 FunctionAppName = "app",
                 FunctionGroupName = "group",
                 FunctionAppDirectory = "app-directory",
-                IsAlwaysReady = false
+                IsAlwaysReady = false,
+                Mtls = WorkerProxyMtlsTestHelper.DefaultWorkerMtlsRequest
             },
             "environmentKey" => CreateRequest(environment: new() { [string.Empty] = "private-value" }),
             "environmentValue" => CreateRequest(environment: new() { ["SETTING"] = value }),
@@ -239,7 +242,8 @@ public class ManagementApiHandlersTests
                 new("Required", "functionGroupName"),
                 new("Required", "isAlwaysReady"),
                 new("Required", "functionAppDirectory"),
-                new("InvalidValue", "environment")
+                new("InvalidValue", "environment"),
+                new("Required", "mtls")
             ],
             AssertValidation(ManagementApiHandlers.AssignWorker(request, manager)));
         Assert.Same(before, manager.State);
@@ -297,7 +301,8 @@ public class ManagementApiHandlersTests
             StartupMode = startupMode,
             FunctionAppName = "app",
             FunctionGroupName = "group",
-            IsAlwaysReady = false
+            IsAlwaysReady = false,
+            Mtls = WorkerProxyMtlsTestHelper.DefaultWorkerMtlsRequest
         };
 
         Assert.Equal<RequestValidationError>(
@@ -675,7 +680,8 @@ public class ManagementApiHandlersTests
             FunctionGroupName = functionGroupName,
             IsAlwaysReady = isAlwaysReady,
             FunctionAppDirectory = functionAppDirectory,
-            Environment = environment ?? new() { ["SETTING"] = "private-value" }
+            Environment = environment ?? new() { ["SETTING"] = "private-value" },
+            Mtls = WorkerProxyMtlsTestHelper.DefaultWorkerMtlsRequest
         };
 
     private static WorkerApiError AssertError(IResult result, int statusCode, string code)

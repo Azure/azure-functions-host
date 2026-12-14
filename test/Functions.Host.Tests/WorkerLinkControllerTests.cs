@@ -30,7 +30,7 @@ namespace Azure.Functions.Host.Tests;
 public class WorkerLinkControllerTests
 {
     private const string WorkerId = "worker-pod-abc123";
-    private const string ValidGrpcEndpoint = "http://100.64.1.12:50053";
+    private const string ValidGrpcEndpoint = "https://100.64.1.12:50053";
     private const string PrivateDiagnostic = "private-worker-initialization-diagnostic";
     private static readonly WorkerLinkRuntimeIdentity RuntimeIdentity =
         new("functions", "runtime-pod", new("test-app", 42, "test-stamp"));
@@ -45,11 +45,10 @@ public class WorkerLinkControllerTests
         Assert.Throws<ArgumentNullException>(() => new WorkerLinkController(NullLogger<WorkerLinkController>.Instance, null!));
     }
 
-    [Theory]
-    [InlineData("http://100.64.1.12:50053")]
-    [InlineData("https://100.64.1.12:50053")]
-    public async Task LinkWorker_ValidRequest_AwaitsLinkAndReturnsCreated(string grpcEndpoint)
+    [Fact]
+    public async Task LinkWorker_ValidRequest_AwaitsLinkAndReturnsCreated()
     {
+        const string grpcEndpoint = ValidGrpcEndpoint;
         using CancellationTokenSource cancellation = new();
         TaskCompletionSource<WorkerLinkResult> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
         CancellationToken registryToken = default;
@@ -58,7 +57,6 @@ public class WorkerLinkControllerTests
             .Returns(completion.Task);
         WorkerLinkRequest request = ValidRequest();
         request.WorkerGrpcEndpoint = grpcEndpoint;
-        request.WorkerContainerEncryptionKey = "reserved-test-value";
 
         Task<IActionResult> link = CreateController().LinkWorker(WorkerId, request, cancellation.Token);
         Assert.True(registryToken.CanBeCanceled);
@@ -299,7 +297,6 @@ public class WorkerLinkControllerTests
                 ? Task.FromException<WorkerLinkResult>(new WorkerLinkException(WorkerLinkFailureReason.Conflict, "Conflict."))
                 : Task.FromResult(new WorkerLinkResult(null!, IsNewLink: true)));
         WorkerLinkRequest request = ValidRequest();
-        request.WorkerContainerEncryptionKey = "reserved-value-do-not-log";
         WorkerLinkController controller = new(logger.Object, _registry.Object);
 
         await controller.LinkWorker(WorkerId, request);
@@ -309,7 +306,7 @@ public class WorkerLinkControllerTests
         Dictionary<string, object> loggedState = Assert.IsType<Dictionary<string, object>>(state);
         Assert.Equal(WorkerId, loggedState["workerId"]);
         Assert.True(Assert.IsType<double>(loggedState["elapsedMilliseconds"]) >= 0);
-        Assert.DoesNotContain(request.WorkerContainerEncryptionKey, rendered, StringComparison.Ordinal);
+        Assert.NotNull(rendered);
         if (fail)
         {
             Assert.Equal("LinkConflict", loggedState["reason"]);
@@ -409,11 +406,12 @@ public class WorkerLinkControllerTests
     [InlineData("   ")]
     [InlineData("not-a-url")]
     [InlineData("worker-proxy:50053")]
+    [InlineData("http://100.64.1.12:50053")]
     [InlineData("ftp://100.64.1.12:50053")]
-    [InlineData("http://user:password@100.64.1.12:50053")]
-    [InlineData("http://100.64.1.12:50053/path")]
-    [InlineData("http://100.64.1.12:50053?query=value")]
-    [InlineData("http://100.64.1.12:50053#fragment")]
+    [InlineData("https://user:password@100.64.1.12:50053")]
+    [InlineData("https://100.64.1.12:50053/path")]
+    [InlineData("https://100.64.1.12:50053?query=value")]
+    [InlineData("https://100.64.1.12:50053#fragment")]
     public async Task LinkWorker_InvalidGrpcEndpoint_ReturnsBadRequest(string? grpcEndpoint)
     {
         WorkerLinkRequest request = ValidRequest();

@@ -11,6 +11,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Azure.Functions.Mtls.Tests;
 using Azure.Functions.Rpc.Client;
 using Grpc.Net.Client;
 using Microsoft.AspNetCore.Builder;
@@ -55,6 +56,7 @@ public sealed class WorkerLinkTransportIntegrationTests
         ]);
         await proxy.StartAsync(token);
         ProxyEndpoints endpoints = proxy.Services.GetRequiredService<ProxyEndpoints>();
+        TestMtlsPair pair = TestRegionalCa.DefaultPair;
         using HttpClient management = new() { BaseAddress = Loopback(endpoints.GetManagementAddress()) };
         using HttpResponseMessage assignment = await HttpClientJsonExtensions.PutAsJsonAsync(management, "/admin/worker/assignment", new
         {
@@ -63,11 +65,23 @@ public sealed class WorkerLinkTransportIntegrationTests
             functionGroupName = "test-group",
             isAlwaysReady = false,
             environment = new Dictionary<string, string>(),
-            functionAppDirectory = string.Empty
+            functionAppDirectory = string.Empty,
+            mtls = new
+            {
+                leafCertificatePem = pair.WorkerLeaf.CertificatePem,
+                leafPrivateKeyPem = pair.WorkerLeaf.PrivateKeyPem,
+                caTrustBundlePem = new[] { pair.CaCertificatePem },
+                expectedPeerSpiffeId = pair.RuntimeSpiffeId
+            }
         }, token);
         Assert.Equal(HttpStatusCode.Created, assignment.StatusCode);
 
         await using ServiceProvider services = CreateRuntimeServices();
+        services.GetRequiredService<IRuntimeMtlsCredentialProvider>().SetCredentials(
+            pair.RuntimeLeaf.CertificatePem,
+            pair.RuntimeLeaf.PrivateKeyPem,
+            [pair.CaCertificatePem],
+            pair.WorkerSpiffeId);
         IWorkerChannelRegistry registry = services.GetRequiredService<IWorkerChannelRegistry>();
         await using WorkerLinkTestHost host = await WorkerLinkTestHost.StartAsync(token, registry, useKestrel: true);
         using GrpcChannel workerChannel = GrpcChannel.ForAddress(Loopback(endpoints.GetRelayAddress(ProxySide.Worker)));
@@ -102,8 +116,7 @@ public sealed class WorkerLinkTransportIntegrationTests
             workerNamespace = "worker-ns",
             workerPodName = "worker-proxy-test",
             workerGrpcEndpoint = grpcEndpoint.AbsoluteUri,
-            runtimeIdentity = identity,
-            runtimeAccessKey = "test-only-key"
+            runtimeIdentity = identity
         });
         Task<HttpResponseMessage> link = host.PutAsync(json, token, "worker-proxy-test");
         Assert.True(await worker.ResponseStream.MoveNext(token));

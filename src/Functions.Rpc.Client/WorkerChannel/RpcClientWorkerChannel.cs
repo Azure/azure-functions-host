@@ -649,6 +649,15 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
                 maxHttpConcurrency = concurrency;
             }
 
+            if (response.Capabilities.TryGetValue(RpcWorkerConstants.HttpUri, out string httpUri)
+                && !string.IsNullOrEmpty(httpUri)
+                && (!Uri.TryCreate(httpUri, UriKind.Absolute, out Uri parsedHttpUri)
+                    || !string.Equals(parsedHttpUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)))
+            {
+                throw new WorkerLinkException(WorkerLinkFailureReason.Unavailable,
+                    "A client-backed worker HttpUri capability must specify an absolute HTTPS endpoint.");
+            }
+
             // Read only the original response: capability updates must not reassign an initialized channel.
             HostConfiguration = response.HostConfiguration?.Clone();
             FunctionGroupName = functionGroupName;

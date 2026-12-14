@@ -27,11 +27,11 @@ public class ManagementApiEndpointTests
     private const string AssignPath = "/admin/worker/assignment";
     private const string InfraStatePath = "/admin/infra/instanceState";
     private const string StatePath = "/admin/worker/state";
-    private const string ValidAssignment = """
+    private static readonly string ValidAssignment = WorkerProxyMtlsTestHelper.WithDefaultMtls("""
         {"startupMode":"SpecializationRequired","functionAppName":"test-app","functionGroupName":"test-group","isAlwaysReady":false,
          "environment":{"SETTING":"private-value"},"functionAppDirectory":"/home/site/wwwroot",
          "configLastModifiedTime":1761868800,"contentLastModifiedTime":1761868801}
-        """;
+        """);
 
     private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(30);
 
@@ -425,18 +425,18 @@ public class ManagementApiEndpointTests
         using HttpResponseMessage accepted = await client.PutAsync(AssignPath, content, timeout.Token);
 
         await AssertAssignmentSuccessAsync(accepted, HttpStatusCode.Created, timeout.Token);
-        Assert.Equal("http://worker-pod:28080/", manager.GetWorkerCapabilitySnapshot(1).HttpProxyEndpoint);
+        Assert.Equal("https://worker-pod:28080/", manager.GetWorkerCapabilitySnapshot(1).HttpProxyEndpoint);
 
         using StringContent replayContent = JsonBody(body.ToJsonString());
         using HttpResponseMessage replay = await client.PutAsync(AssignPath, replayContent, timeout.Token);
         await AssertAssignmentSuccessAsync(replay, HttpStatusCode.NoContent, timeout.Token);
-        Assert.Equal("http://worker-pod:28080/", manager.GetWorkerCapabilitySnapshot(1).HttpProxyEndpoint);
+        Assert.Equal("https://worker-pod:28080/", manager.GetWorkerCapabilitySnapshot(1).HttpProxyEndpoint);
 
         body["httpProxyEndpoint"] = "worker-pod:28081";
         using StringContent conflictingContent = JsonBody(body.ToJsonString());
         using HttpResponseMessage conflict = await client.PutAsync(AssignPath, conflictingContent, timeout.Token);
         Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
-        Assert.Equal("http://worker-pod:28080/", manager.GetWorkerCapabilitySnapshot(1).HttpProxyEndpoint);
+        Assert.Equal("https://worker-pod:28080/", manager.GetWorkerCapabilitySnapshot(1).HttpProxyEndpoint);
 
         manager.OnSessionTerminated(1);
         body["httpProxyEndpoint"] = "worker-pod:28080";
@@ -467,7 +467,8 @@ public class ManagementApiEndpointTests
             ("Required", "functionGroupName"),
             ("Required", "isAlwaysReady"),
             ("Required", "functionAppDirectory"),
-            (environmentError, "environment"));
+            (environmentError, "environment"),
+            ("Required", "mtls"));
         string json = await response.Content.ReadAsStringAsync(timeout.Token);
         Assert.DoesNotContain("PRIVATE_SETTING", json);
         Assert.Equal(0, factory.Services.GetRequiredService<WorkerPodStateManager>().State.Revision);
@@ -636,11 +637,13 @@ public class ManagementApiEndpointTests
     [InlineData(StatePath, "GET")]
     public async Task WorkerManagementRoutesAreUnavailableOnOtherListeners(string path, string method)
     {
-        await using WorkerProxyWebApplicationFactory factory = new();
+        await using WorkerProxyWebApplicationFactory factory = new(assignDefaultMtls: true);
         using CancellationTokenSource timeout = new(TestTimeout);
         foreach (FunctionRpcRelaySide side in new[] { FunctionRpcRelaySide.Runtime, FunctionRpcRelaySide.Worker })
         {
-            using HttpClient rpcClient = new() { BaseAddress = factory.GetFunctionRpcAddress(side) };
+            using HttpClient rpcClient = side == FunctionRpcRelaySide.Runtime
+                ? new HttpClient(factory.CreateRuntimeMtlsHandler(), disposeHandler: true) { BaseAddress = factory.GetFunctionRpcAddress(side) }
+                : new HttpClient { BaseAddress = factory.GetFunctionRpcAddress(side) };
             using HttpRequestMessage request = new(new HttpMethod(method), path)
             {
                 Version = HttpVersion.Version20,

@@ -45,6 +45,9 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Models
         [JsonProperty("Secrets")]
         public FunctionAppSecrets Secrets { get; set; }
 
+        [JsonProperty("workerMtls")]
+        public WorkerMtlsContext WorkerMtls { get; set; }
+
         // This will be true for dummy specialization calls to pre-jit specialization code.
         // For warmup requests the Run-From-Pkg appsetting will point to a local endpoint that
         // returns 200 to ensure downloading app contents succeeds.

@@ -223,11 +223,10 @@ public sealed partial class WorkerLinkController : Controller
         return StatusCode(statusCode, new WorkerLinkErrorResponse(new WorkerLinkError(code, detail)));
     }
 
-    // Accept only HTTP(S) authorities without credentials, non-root paths, queries, or fragments.
+    // Accept only HTTPS authorities without credentials, non-root paths, queries, or fragments.
     private static bool TryParseEndpoint(string? value, [NotNullWhen(true)] out Uri? endpoint)
         => Uri.TryCreate(value, UriKind.Absolute, out endpoint) &&
-            (string.Equals(endpoint.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
-             string.Equals(endpoint.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) &&
+            string.Equals(endpoint.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) &&
             !string.IsNullOrWhiteSpace(endpoint.Host) &&
             string.IsNullOrEmpty(endpoint.UserInfo) &&
             string.Equals(endpoint.AbsolutePath, "/", StringComparison.Ordinal) &&

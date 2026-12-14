@@ -1,6 +1,8 @@
 // Copyright (c) .NET Foundation. All rights reserved.
 // Licensed under the MIT License. See License.txt in the project root for license information.
 
+extern alias WorkerProxy;
+
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -10,6 +12,7 @@ using System.Linq;
 using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
+using Azure.Functions.Mtls.Tests;
 using Azure.Functions.Rpc.Client;
 using Google.Protobuf;
 using Grpc.Core;
@@ -19,6 +22,7 @@ using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.AspNetCore.Server.Kestrel.Https;
 using Microsoft.Azure.WebJobs.Script;
 using Microsoft.Azure.WebJobs.Script.Grpc.Messages;
 using Microsoft.Azure.WebJobs.Script.WebHost.Diagnostics;
@@ -27,6 +31,9 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Xunit;
+using ProxyMtlsCredentialData = WorkerProxy::Azure.Functions.Mtls.MtlsCredentialData;
+using ProxyMtlsCredentials = WorkerProxy::Azure.Functions.Mtls.MtlsCredentials;
+using ProxyMtlsValidator = WorkerProxy::Azure.Functions.Mtls.MtlsCertificateValidator;
 
 namespace Azure.Functions.Host.Tests;
 
@@ -60,11 +67,26 @@ public sealed class HostConfigurationLoggingIntegrationTests
                 ? ByteString.CopyFromUtf8("customer-secret".PadRight(65_537, 'x'))
                 : ByteString.Empty,
         };
+        TestMtlsPair pair = TestRegionalCa.DefaultPair;
+        ProxyMtlsCredentialData serverData = new(
+            pair.WorkerLeaf.CertificatePem,
+            pair.WorkerLeaf.PrivateKeyPem,
+            [pair.CaCertificatePem],
+            pair.RuntimeSpiffeId);
+        Assert.True(ProxyMtlsCredentials.TryLoad(serverData, out ProxyMtlsCredentials? serverCredentials, out _));
+        using ProxyMtlsCredentials ownedServerCredentials = serverCredentials!;
         WorkerService service = new(delivery);
         WebApplicationBuilder workerBuilder = WebApplication.CreateSlimBuilder();
         workerBuilder.Logging.ClearProviders();
         workerBuilder.WebHost.ConfigureKestrel(options =>
-            options.Listen(IPAddress.Loopback, 0, listener => listener.Protocols = HttpProtocols.Http2));
+            options.Listen(IPAddress.Loopback, 0, listener =>
+            {
+                listener.Protocols = HttpProtocols.Http2;
+                listener.UseHttps(new TlsHandshakeCallbackOptions
+                {
+                    OnConnection = _ => ValueTask.FromResult(ProxyMtlsValidator.CreateServerSslOptions(ownedServerCredentials)),
+                });
+            }));
         workerBuilder.Services.AddSingleton(service);
         workerBuilder.Services.AddGrpc();
         await using WebApplication worker = workerBuilder.Build();
@@ -78,6 +100,11 @@ public sealed class HostConfigurationLoggingIntegrationTests
             await using (HostFactory factory = new(scriptPath, directory))
             {
                 IServiceProvider services = factory.Services;
+                services.GetRequiredService<IRuntimeMtlsCredentialProvider>().SetCredentials(
+                    pair.RuntimeLeaf.CertificatePem,
+                    pair.RuntimeLeaf.PrivateKeyPem,
+                    [pair.CaCertificatePem],
+                    pair.WorkerSpiffeId);
                 Assert.Contains(services.GetServices<ILoggerProvider>(), provider => provider is WebHostSystemLoggerProvider);
                 Assert.Equal("EtwEventGenerator", services.GetRequiredService<IEventGenerator>().GetType().Name);
                 ILoggerFactory loggerFactory = services.GetRequiredService<ILoggerFactory>();

@@ -155,16 +155,16 @@ public partial class WorkerPodStateManagerTests
         Assert.Equal(WorkerAssignmentState.Ready, manager.State.AssignmentState);
         WorkerPodState assigned = manager.State;
 
-        Assert.Equal("http://mapped.example:48801/", manager.GetWorkerCapabilitySnapshot(1).HttpProxyEndpoint);
+        Assert.Equal("https://mapped.example:48801/", manager.GetWorkerCapabilitySnapshot(1).HttpProxyEndpoint);
         Assert.Equal(WorkerAssignmentResult.AlreadyAssigned, manager.Assign(assignment));
         Assert.Equal(WorkerAssignmentResult.AssignmentConflict, manager.Assign(CreateAssignment(httpProxyEndpoint: "mapped.example:48802")));
         Assert.Same(assigned, manager.State);
-        Assert.Equal("http://mapped.example:48801/", manager.GetWorkerCapabilitySnapshot(1).HttpProxyEndpoint);
+        Assert.Equal("https://mapped.example:48801/", manager.GetWorkerCapabilitySnapshot(1).HttpProxyEndpoint);
 
         manager.OnSessionTerminated(1);
         Assert.Equal(WorkerAssignmentResult.WorkerTerminated, manager.Assign(assignment));
         Assert.Null(manager.GetWorkerCapabilitySnapshot(1).HttpProxyEndpoint);
-        Assert.Equal(new Uri("http://mapped.example:48801/"), assignment.ResolvedHttpProxyEndpoint);
+        Assert.Equal(new Uri("https://mapped.example:48801/"), assignment.ResolvedHttpProxyEndpoint);
     }
 
     [Fact]
@@ -516,6 +516,7 @@ public partial class WorkerPodStateManagerTests
         WorkerStartupMode startupMode = WorkerStartupMode.Preconfigured,
         string? httpProxyEndpoint = null, long? configVersion = null, long? contentVersion = null)
         => new(startupMode, appName, "http", false, new Dictionary<string, string> { ["SETTING"] = "value" }, "/home/site/wwwroot",
+            WorkerProxyMtlsTestHelper.DefaultWorkerMtlsData,
             httpProxyEndpoint: httpProxyEndpoint, configLastModifiedTime: configVersion, contentLastModifiedTime: contentVersion);
 
     private static IOptions<WorkerProxyOptions> CreateOptions(string podName = "pod")

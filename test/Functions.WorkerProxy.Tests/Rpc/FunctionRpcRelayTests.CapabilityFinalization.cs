@@ -39,9 +39,6 @@ public partial class FunctionRpcRelayTests
         await using WorkerProxyWebApplicationFactory factory = CreateFactory();
         WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
         using CancellationTokenSource timeout = new(TestTimeout);
-        await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
-        await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
-        await ExchangeAsync(runtime, worker, "attach", timeout.Token);
         if (group is not null)
         {
             WorkerAssignRequest assignment = new()
@@ -52,6 +49,7 @@ public partial class FunctionRpcRelayTests
                 IsAlwaysReady = false,
                 Environment = [],
                 FunctionAppDirectory = string.Empty,
+                Mtls = WorkerProxyMtlsTestHelper.DefaultWorkerMtlsRequest,
             };
             if (supplied is { } concurrency)
             {
@@ -64,6 +62,10 @@ public partial class FunctionRpcRelayTests
             Assert.Equal(HttpStatusCode.Created, assignmentResponse.StatusCode);
             Assert.Equal(group, manager.State.FunctionGroupName);
         }
+
+        await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
+        await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
+        await ExchangeAsync(runtime, worker, "attach", timeout.Token);
 
         StreamingMessage response = CreateInitResponse("init", null);
         response.WorkerInitResponse.Capabilities[FunctionGroupNameCapability] = "worker-group";
@@ -98,12 +100,12 @@ public partial class FunctionRpcRelayTests
         });
         await using WorkerProxyWebApplicationFactory factory = new(configureServices: services =>
             services.Replace(ServiceDescriptor.Singleton<IWorkerCapabilityFinalizer>(finalizer)));
+        Assert.Equal(WorkerAssignmentResult.Created,
+            factory.Services.GetRequiredService<WorkerPodStateManager>().Assign(CreateWorkerAssignment("assigned-group")));
         using CancellationTokenSource timeout = new(TestTimeout);
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
         await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
         await ExchangeAsync(runtime, worker, "attach", timeout.Token);
-        Assert.Equal(WorkerAssignmentResult.Created,
-            factory.Services.GetRequiredService<WorkerPodStateManager>().Assign(CreateWorkerAssignment("assigned-group")));
         StreamingMessage request = new() { WorkerInitRequest = new() };
         await runtime.WriteAsync(request, timeout.Token);
         Assert.Equal(request, await worker.ReadAsync(timeout.Token));
@@ -152,6 +154,8 @@ public partial class FunctionRpcRelayTests
         });
         await using WorkerProxyWebApplicationFactory factory = new(configureServices: services =>
             services.Replace(ServiceDescriptor.Singleton<IWorkerCapabilityFinalizer>(finalizer)));
+        Assert.Equal(WorkerAssignmentResult.Created,
+            factory.Services.GetRequiredService<WorkerPodStateManager>().Assign(CreateWorkerAssignment("assigned-group")));
         FunctionRpcRelay relay = factory.Services.GetRequiredService<FunctionRpcRelay>();
         using CancellationTokenSource timeout = new(TestTimeout);
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
@@ -165,8 +169,6 @@ public partial class FunctionRpcRelayTests
         Assert.Equal(failed, await runtime.ReadAsync(timeout.Token));
         Assert.Equal(0, finalizer.CallCount);
 
-        Assert.Equal(WorkerAssignmentResult.Created,
-            factory.Services.GetRequiredService<WorkerPodStateManager>().Assign(CreateWorkerAssignment("assigned-group")));
         StreamingMessage response = CreateInitResponse("successful-init", null);
         response.WorkerInitResponse.Capabilities.Clear();
         StreamingMessage expected = response.Clone();
@@ -205,12 +207,12 @@ public partial class FunctionRpcRelayTests
             services.Replace(ServiceDescriptor.Singleton<IWorkerCapabilityFinalizer>(finalizer)));
         FunctionRpcRelay relay = factory.Services.GetRequiredService<FunctionRpcRelay>();
         WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
+        WorkerAssignment assignment = CreateWorkerAssignment();
+        Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(assignment));
         using CancellationTokenSource timeout = new(TestTimeout);
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
         await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
         await ExchangeAsync(runtime, worker, "attach", timeout.Token);
-        WorkerAssignment assignment = CreateWorkerAssignment();
-        Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(assignment));
         Task<WorkerStatePollResult> poll = manager.WaitForChangeAsync(manager.State.Revision, timeout.Token);
 
         await worker.WriteAsync(CreateInitResponse("init", null), timeout.Token);
@@ -247,11 +249,11 @@ public partial class FunctionRpcRelayTests
             services.Replace(ServiceDescriptor.Singleton<IWorkerCapabilityFinalizer>(finalizer)));
         FunctionRpcRelay relay = factory.Services.GetRequiredService<FunctionRpcRelay>();
         WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
+        Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(CreateWorkerAssignment()));
         using CancellationTokenSource timeout = new(TestTimeout);
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
         await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
         await ExchangeAsync(runtime, worker, "attach", timeout.Token);
-        Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(CreateWorkerAssignment()));
 
         try
         {
@@ -294,17 +296,17 @@ public partial class FunctionRpcRelayTests
         await using WorkerProxyWebApplicationFactory factory = new(
             configureServices: services => services.Replace(ServiceDescriptor.Singleton<IWorkerCapabilityFinalizer>(finalizer)));
         WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
+        WorkerAssignment assignment = CreateWorkerAssignment("assigned-group", 10, "assigned.example:28080");
+        Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(assignment));
         using CancellationTokenSource timeout = new(TestTimeout);
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
         await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
         await ExchangeAsync(runtime, worker, "attach", timeout.Token);
-        WorkerAssignment assignment = CreateWorkerAssignment("assigned-group", 10, "assigned.example:28080");
-        Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(assignment));
 
         try
         {
             await worker.WriteAsync(CreateInitResponse("init", null), timeout.Token);
-            Assert.Equal("http://assigned.example:28080/", await entered.Task.WaitAsync(timeout.Token));
+            Assert.Equal("https://assigned.example:28080/", await entered.Task.WaitAsync(timeout.Token));
 
             Assert.Equal(WorkerAssignmentResult.AlreadyAssigned, manager.Assign(assignment));
         }
@@ -317,7 +319,7 @@ public partial class FunctionRpcRelayTests
         Assert.False(forwarded.WorkerInitResponse.Capabilities.ContainsKey("HttpUri"));
         Assert.Equal("assigned-group", forwarded.WorkerInitResponse.Capabilities[FunctionGroupNameCapability]);
         Assert.False(forwarded.WorkerInitResponse.Capabilities.ContainsKey(MaxHttpConcurrencyCapability));
-        Assert.Equal("http://assigned.example:28080/",
+        Assert.Equal("https://assigned.example:28080/",
             factory.Services.GetRequiredService<WorkerPodStateManager>().GetWorkerCapabilitySnapshot(1).HttpProxyEndpoint);
     }
 
@@ -329,14 +331,15 @@ public partial class FunctionRpcRelayTests
     {
         await using WorkerProxyWebApplicationFactory factory = CreateFactory();
         WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
-        using CancellationTokenSource timeout = new(TestTimeout);
-        await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
-        await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
-        await ExchangeAsync(runtime, worker, "attach", timeout.Token);
         if (platformSuppliedGroup is not null)
         {
             Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(CreateWorkerAssignment(platformSuppliedGroup, isAlwaysReady: alwaysReady)));
         }
+
+        using CancellationTokenSource timeout = new(TestTimeout);
+        await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
+        await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
+        await ExchangeAsync(runtime, worker, "attach", timeout.Token);
 
         StreamingMessage response = CreateInitResponse("init", null);
         response.WorkerInitResponse.Capabilities["IsAlwaysReady"] = (!alwaysReady).ToString();
@@ -362,12 +365,12 @@ public partial class FunctionRpcRelayTests
     {
         await using WorkerProxyWebApplicationFactory factory = CreateFactory();
         WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
+        WorkerAssignment assignment = CreateWorkerAssignment();
+        Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(assignment));
         using CancellationTokenSource timeout = new(TestTimeout);
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
         await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
         await ExchangeAsync(runtime, worker, "attach", timeout.Token);
-        WorkerAssignment assignment = CreateWorkerAssignment();
-        Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(assignment));
         await worker.WriteAsync(CreateInitResponse("init", null), timeout.Token);
         await runtime.ReadAsync(timeout.Token);
         StreamingMessage repeated = CreateInitResponse("repeated-init", null);
@@ -412,11 +415,11 @@ public partial class FunctionRpcRelayTests
     {
         FunctionRpcRelay relay = factory.Services.GetRequiredService<FunctionRpcRelay>();
         WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
+        WorkerAssignment assignment = CreateWorkerAssignment("http", maxHttpConcurrency: 10);
+        Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(assignment));
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, cancellationToken);
         await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, cancellationToken);
         await ExchangeAsync(runtime, worker, "assigned", cancellationToken);
-        WorkerAssignment assignment = CreateWorkerAssignment("http", maxHttpConcurrency: 10);
-        Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(assignment));
         await worker.CompleteRequestAsync(cancellationToken);
         await Task.WhenAll(runtime.WaitForTerminationAsync(cancellationToken), worker.WaitForTerminationAsync(cancellationToken));
         await WaitForReleaseAsync(relay, cancellationToken);

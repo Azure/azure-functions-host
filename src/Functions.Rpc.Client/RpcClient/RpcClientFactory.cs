@@ -8,6 +8,7 @@ using System.Net.Http;
 using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
+using Azure.Functions.Mtls;
 using Grpc.Net.Client;
 using Microsoft.Azure.WebJobs.Script.Grpc.Messages;
 using Microsoft.Extensions.Logging;
@@ -47,6 +48,7 @@ internal sealed class RpcClientFactory : IRpcClientFactory
     private readonly Dictionary<Uri, GrpcChannel> _channels = [];
     private readonly Func<GrpcChannel, CancellationToken, Task> _connectAsync;
     private readonly Dictionary<Uri, SemaphoreSlim> _connectGates = [];
+    private readonly RuntimeMtlsCredentialProvider _credentialProvider;
     private readonly TaskCompletionSource _disposeCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly ILogger<RpcClientFactory> _logger;
     private readonly TaskCompletionSource _operationsCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -59,8 +61,9 @@ internal sealed class RpcClientFactory : IRpcClientFactory
     /// Initializes a new instance of the <see cref="RpcClientFactory"/> class.
     /// </summary>
     /// <param name="logger">The logger used for partial channel cleanup failures.</param>
-    public RpcClientFactory(ILogger<RpcClientFactory> logger)
-        : this(logger, static (channel, cancellationToken) => channel.ConnectAsync(cancellationToken))
+    /// <param name="credentialProvider">Provides Runtime mTLS credentials for outbound WorkerProxy channels.</param>
+    public RpcClientFactory(ILogger<RpcClientFactory> logger, RuntimeMtlsCredentialProvider credentialProvider)
+        : this(logger, credentialProvider, static (channel, cancellationToken) => channel.ConnectAsync(cancellationToken))
     {
     }
 
@@ -68,10 +71,15 @@ internal sealed class RpcClientFactory : IRpcClientFactory
     /// Initializes a new instance of the <see cref="RpcClientFactory"/> class.
     /// </summary>
     /// <param name="logger">The logger used for partial channel cleanup failures.</param>
+    /// <param name="credentialProvider">Provides Runtime mTLS credentials for outbound WorkerProxy channels.</param>
     /// <param name="connectAsync">The operation used to connect a new channel. The operation must observe its cancellation token.</param>
-    internal RpcClientFactory(ILogger<RpcClientFactory> logger, Func<GrpcChannel, CancellationToken, Task> connectAsync)
+    internal RpcClientFactory(
+        ILogger<RpcClientFactory> logger,
+        RuntimeMtlsCredentialProvider credentialProvider,
+        Func<GrpcChannel, CancellationToken, Task> connectAsync)
     {
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _credentialProvider = credentialProvider ?? throw new ArgumentNullException(nameof(credentialProvider));
         _connectAsync = connectAsync ?? throw new ArgumentNullException(nameof(connectAsync));
     }
 
@@ -122,6 +130,9 @@ internal sealed class RpcClientFactory : IRpcClientFactory
             using CancellationTokenSource connectionSource =
                 CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdownSource.Token);
 
+            // Await Runtime specialization mTLS credentials before acquiring the endpoint gate or opening a socket.
+            MtlsCredentials credentials = await _credentialProvider.WaitForCredentialsAsync(connectionSource.Token);
+
             // Only one caller connects a channel for an endpoint at a time. Each caller retains its own cancellation token,
             // so canceling one attempt does not cancel another caller waiting to retry.
             using SemaphoreLock gate = await connectGate.LockAsync(connectionSource.Token);
@@ -136,7 +147,7 @@ internal sealed class RpcClientFactory : IRpcClientFactory
                 }
             }
 
-            candidate = CreateChannel(endpoint);
+            candidate = CreateChannel(endpoint, credentials);
             await _connectAsync(candidate, connectionSource.Token);
             connectionSource.Token.ThrowIfCancellationRequested();
 
@@ -211,22 +222,26 @@ internal sealed class RpcClientFactory : IRpcClientFactory
     }
 
     /// <summary>
-    /// Creates the HTTP handler used by each cached gRPC channel with transport-level connection and keepalive settings.
+    /// Creates the HTTP handler used by each cached gRPC channel with mTLS and transport-level connection and keepalive settings.
     /// </summary>
+    /// <param name="credentials">The Runtime mTLS credentials to bind to the handler.</param>
     /// <returns>A handler whose ownership transfers to its gRPC channel.</returns>
-    internal static SocketsHttpHandler CreateHttpHandler()
+    internal static SocketsHttpHandler CreateHttpHandler(MtlsCredentials credentials)
     {
+        ArgumentNullException.ThrowIfNull(credentials);
+
         return new SocketsHttpHandler
         {
             ConnectTimeout = DefaultConnectTimeout,
             KeepAlivePingDelay = DefaultKeepAlivePingDelay,
             KeepAlivePingPolicy = HttpKeepAlivePingPolicy.Always,
             KeepAlivePingTimeout = DefaultKeepAlivePingTimeout,
+            SslOptions = MtlsCertificateValidator.CreateClientSslOptions(credentials),
         };
     }
 
     /// <summary>
-    /// Validates that an endpoint can identify a gRPC service authority without call-specific URI components.
+    /// Validates that an endpoint can identify an HTTPS gRPC service authority without call-specific URI components.
     /// </summary>
     /// <param name="endpoint">The endpoint to validate.</param>
     internal static void ValidateEndpoint(Uri endpoint)
@@ -234,11 +249,10 @@ internal sealed class RpcClientFactory : IRpcClientFactory
         ArgumentNullException.ThrowIfNull(endpoint);
 
         if (!endpoint.IsAbsoluteUri ||
-            (!string.Equals(endpoint.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
-             !string.Equals(endpoint.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) ||
+            !string.Equals(endpoint.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
             string.IsNullOrWhiteSpace(endpoint.Host))
         {
-            throw new ArgumentException("The endpoint must be an absolute HTTP or HTTPS URI with a host.", nameof(endpoint));
+            throw new ArgumentException("The endpoint must be an absolute HTTPS URI with a host.", nameof(endpoint));
         }
 
         if (!string.IsNullOrEmpty(endpoint.UserInfo) ||
@@ -263,9 +277,9 @@ internal sealed class RpcClientFactory : IRpcClientFactory
         }
     }
 
-    private GrpcChannel CreateChannel(Uri endpoint)
+    private GrpcChannel CreateChannel(Uri endpoint, MtlsCredentials credentials)
     {
-        SocketsHttpHandler handler = CreateHttpHandler();
+        SocketsHttpHandler handler = CreateHttpHandler(credentials);
 
         try
         {

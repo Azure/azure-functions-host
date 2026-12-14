@@ -22,7 +22,7 @@ namespace Azure.Functions.Host.Tests;
 public sealed class WorkerLinkEndpointIntegrationTests
 {
     private const string WorkerId = "worker-pod-abc123";
-    private static readonly Uri Endpoint = new("http://worker-proxy:50053");
+    private static readonly Uri Endpoint = new("https://worker-proxy:50053");
     private static readonly WorkerLinkRuntimeIdentity RuntimeIdentity =
         new("functions", "runtime-pod", new("test-app", 42, "test-stamp"));
 
@@ -78,7 +78,7 @@ public sealed class WorkerLinkEndpointIntegrationTests
         WorkerLinkRuntimeIdentity expectedIdentity = new("functions", "runtime-pod", new("test-app", 42, "test-stamp"));
         const string request = """
             {
-              "workerGrpcEndpoint": "http://worker-proxy:50053",
+              "workerGrpcEndpoint": "https://worker-proxy:50053",
               "runtimeIdentity": {
                 "resourceNamespace": "functions",
                 "podName": "runtime-pod",
@@ -110,7 +110,7 @@ public sealed class WorkerLinkEndpointIntegrationTests
                 "PODNAME": "runtime-pod",
                 "resourceNamespace": "functions"
               },
-              "workerGrpcEndpoint": "http://worker-proxy:50053"
+              "workerGrpcEndpoint": "https://worker-proxy:50053"
             }
             """;
         using HttpResponseMessage response = await host.PutAsync(alternateOrder ? reorderedRequest : request, timeout.Token);
@@ -271,7 +271,7 @@ public sealed class WorkerLinkEndpointIntegrationTests
     [InlineData("null")]
     [InlineData("[]")]
     [InlineData("\"not an object\"")]
-    [InlineData("""{"workerContainerEncryptionKey":{"private":"do-not-echo"}}""")]
+    [InlineData("""{"workerGrpcEndpoint":{"private":"do-not-echo"}}""")]
     [InlineData("""{"workerGrpcEndpoint":""")]
     public async Task Put_UnbindableBody_ReturnsSafeRequestError(string? json)
     {

@@ -14,6 +14,7 @@ namespace Azure.Functions.WorkerProxy.Management;
     PropertyNameCaseInsensitive = true,
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(WorkerAssignRequest))]
+[JsonSerializable(typeof(WorkerMtlsRequest))]
 [JsonSerializable(typeof(WorkerInstanceState))]
 [JsonSerializable(typeof(WorkerOriginState))]
 [JsonSerializable(typeof(PodIdentity))]

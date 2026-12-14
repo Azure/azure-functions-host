@@ -32,7 +32,7 @@ namespace Azure.Functions.Host.Tests.WorkerLink;
 public sealed class PlaceholderSpecializationWorkerLinkTests
 {
     private const string WorkerId = "worker-pod-1";
-    private const string GrpcEndpoint = "http://100.64.1.12:50053";
+    private const string GrpcEndpoint = "https://100.64.1.12:50053";
     private static readonly WorkerLinkRuntimeIdentity RuntimeIdentity =
         new("functions", "runtime-pod", new("test-app", 42, "test-stamp"));
 

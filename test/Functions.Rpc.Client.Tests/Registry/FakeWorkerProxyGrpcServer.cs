@@ -9,12 +9,15 @@ using System.Linq;
 using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
+using Azure.Functions.Mtls;
+using Azure.Functions.Mtls.Tests;
 using Grpc.Core;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.AspNetCore.Server.Kestrel.Https;
 using Microsoft.Azure.WebJobs.Script.Grpc.Messages;
 using Microsoft.Azure.WebJobs.Script.Workers.Rpc;
 using Microsoft.Extensions.DependencyInjection;
@@ -29,11 +32,17 @@ internal sealed class FakeWorkerProxyGrpcServer : IAsyncDisposable
 {
     private readonly WebApplication _application;
     private readonly TestFunctionRpcService _service;
+    private readonly MtlsCredentials _serverCredentials;
 
-    private FakeWorkerProxyGrpcServer(WebApplication application, Uri endpoint, TestFunctionRpcService service)
+    private FakeWorkerProxyGrpcServer(
+        WebApplication application,
+        Uri endpoint,
+        TestFunctionRpcService service,
+        MtlsCredentials serverCredentials)
     {
         _application = application;
         _service = service;
+        _serverCredentials = serverCredentials;
         Endpoint = endpoint;
     }
 
@@ -41,12 +50,30 @@ internal sealed class FakeWorkerProxyGrpcServer : IAsyncDisposable
 
     internal int StreamCount => _service.StreamCount;
 
-    internal static async Task<FakeWorkerProxyGrpcServer> StartAsync(CancellationToken cancellationToken)
+    internal static async Task<FakeWorkerProxyGrpcServer> StartAsync(CancellationToken cancellationToken, MtlsCredentialData? serverMtls = null)
     {
+        TestMtlsPair pair = TestRegionalCa.DefaultPair;
+        MtlsCredentialData credentialData = serverMtls ?? new MtlsCredentialData(
+            pair.WorkerLeaf.CertificatePem,
+            pair.WorkerLeaf.PrivateKeyPem,
+            [pair.CaCertificatePem],
+            pair.RuntimeSpiffeId);
+        if (!MtlsCredentials.TryLoad(credentialData, out MtlsCredentials? credentials, out MtlsValidationFailure failure))
+        {
+            throw new InvalidOperationException($"Failed to load fake server mTLS credentials: {failure}");
+        }
+
         WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
         builder.WebHost.ConfigureKestrel(options =>
-            options.Listen(IPAddress.Loopback, 0, listen => listen.Protocols = HttpProtocols.Http2));
+            options.Listen(IPAddress.Loopback, 0, listen =>
+            {
+                listen.Protocols = HttpProtocols.Http2;
+                listen.UseHttps(new TlsHandshakeCallbackOptions
+                {
+                    OnConnection = _ => ValueTask.FromResult(MtlsCertificateValidator.CreateServerSslOptions(credentials)),
+                });
+            }));
         TestFunctionRpcService service = new();
         builder.Services.AddSingleton(service);
         builder.Services.AddGrpc();
@@ -60,10 +87,11 @@ internal sealed class FakeWorkerProxyGrpcServer : IAsyncDisposable
             IServerAddressesFeature addresses = server.Features.Get<IServerAddressesFeature>()
                 ?? throw new InvalidOperationException("Kestrel did not publish a loopback endpoint.");
 
-            return new FakeWorkerProxyGrpcServer(application, new Uri(addresses.Addresses.Single()), service);
+            return new FakeWorkerProxyGrpcServer(application, new Uri(addresses.Addresses.Single()), service, credentials);
         }
         catch
         {
+            credentials.Dispose();
             await application.DisposeAsync();
             throw;
         }
@@ -96,7 +124,14 @@ internal sealed class FakeWorkerProxyGrpcServer : IAsyncDisposable
         }
         finally
         {
-            await _application.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+            try
+            {
+                await _application.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            finally
+            {
+                _serverCredentials.Dispose();
+            }
         }
     }
 

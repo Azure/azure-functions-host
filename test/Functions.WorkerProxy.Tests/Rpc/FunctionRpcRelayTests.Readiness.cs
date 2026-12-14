@@ -418,7 +418,9 @@ public partial class FunctionRpcRelayTests
         string? httpProxyEndpoint = null,
         bool isAlwaysReady = false)
         => new(WorkerStartupMode.SpecializationRequired, "test-app", functionGroupName, isAlwaysReady,
-            environment: new Dictionary<string, string>(), functionAppDirectory: "/home/site/wwwroot", maxHttpConcurrency: maxHttpConcurrency,
+            environment: new Dictionary<string, string>(), functionAppDirectory: "/home/site/wwwroot",
+            mtls: WorkerProxyMtlsTestHelper.DefaultWorkerMtlsData,
+            maxHttpConcurrency: maxHttpConcurrency,
             httpProxyEndpoint: httpProxyEndpoint);
 
     private sealed class PumpingSynchronizationContext(bool flowToCallbacks = true) : SynchronizationContext

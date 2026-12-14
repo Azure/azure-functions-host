@@ -77,8 +77,14 @@ public class ClientWorkerCompositionTests
 
         ClientWorkerComposition.Instance.ConfigureWebHostServices(services, mvcBuilder);
 
-        AssertSingleton(services, "Microsoft.Azure.WebJobs.Script.Http.IHttpProxyService",
-            "Microsoft.Azure.WebJobs.Script.Http.DefaultHttpProxyService");
+        ServiceDescriptor httpProxy = Assert.Single(services.Where(service => service.ServiceType == typeof(Microsoft.Azure.WebJobs.Script.Http.IHttpProxyService)));
+        Assert.Equal(ServiceLifetime.Singleton, httpProxy.Lifetime);
+        Assert.NotNull(httpProxy.ImplementationFactory);
+        ServiceDescriptor mtlsProvider = Assert.Single(services.Where(service => service.ServiceType == typeof(IRuntimeMtlsCredentialProvider)));
+        Assert.Equal(ServiceLifetime.Singleton, mtlsProvider.Lifetime);
+        Assert.NotNull(mtlsProvider.ImplementationFactory);
+        AssertSingleton(services, "Microsoft.Azure.WebJobs.Script.WebHost.Management.IInstanceManager",
+            "Azure.Functions.Host.ClientInstanceManager");
         AssertSingleton(services, "Azure.Functions.Rpc.Client.IRpcClientFactory",
             "Azure.Functions.Rpc.Client.RpcClientFactory");
         AssertSingleton(services, "Azure.Functions.Rpc.Client.IDuplexChannelFactory`1",

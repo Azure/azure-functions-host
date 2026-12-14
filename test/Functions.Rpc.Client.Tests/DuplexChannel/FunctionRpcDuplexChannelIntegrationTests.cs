@@ -9,6 +9,7 @@ using System.Net.Sockets;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Azure.Functions.Mtls.Tests;
 using Microsoft.Azure.WebJobs.Script.Grpc;
 using Microsoft.Azure.WebJobs.Script.Grpc.Messages;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -132,7 +133,7 @@ public class FunctionRpcDuplexChannelIntegrationTests
     public async Task ConnectionFailureDoesNotReturnPartialStream()
     {
         int unusedPort = GetUnusedPort();
-        Uri endpoint = new($"http://{IPAddress.Loopback}:{unusedPort}");
+        Uri endpoint = new($"https://{IPAddress.Loopback}:{unusedPort}");
         await using RpcClientFactory clientFactory = CreateClientFactory();
         FunctionRpcDuplexChannelFactory channelFactory = CreateChannelFactory(clientFactory);
         using CancellationTokenSource timeoutSource = new(TimeSpan.FromSeconds(1));
@@ -178,7 +179,12 @@ public class FunctionRpcDuplexChannelIntegrationTests
     }
 
     private static RpcClientFactory CreateClientFactory()
-        => new(NullLogger<RpcClientFactory>.Instance);
+    {
+        TestMtlsPair pair = TestRegionalCa.DefaultPair;
+        RuntimeMtlsCredentialProvider provider = new();
+        provider.SetCredentials(pair.RuntimeLeaf.CertificatePem, pair.RuntimeLeaf.PrivateKeyPem, [pair.CaCertificatePem], pair.WorkerSpiffeId);
+        return new(NullLogger<RpcClientFactory>.Instance, provider);
+    }
 
     private static FunctionRpcDuplexChannelFactory CreateChannelFactory(IRpcClientFactory clientFactory)
         => new(clientFactory, NullLogger<FunctionRpcDuplexChannelFactory>.Instance);
