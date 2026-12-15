@@ -89,6 +89,12 @@ internal sealed partial class WorkerPodStateManager
     }
 
     /// <summary>
+    /// Gets the function app name from the accepted assignment for this process.
+    /// </summary>
+    public string? AcceptedFunctionAppName =>
+        _assigned.Task.IsCompletedSuccessfully ? _assigned.Task.GetAwaiter().GetResult().FunctionAppName : null;
+
+    /// <summary>
     /// Gets the current immutable state without incrementing its revision.
     /// </summary>
     public WorkerPodState State
