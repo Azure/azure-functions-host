@@ -11,7 +11,6 @@ using System.Threading.Tasks;
 using Microsoft.Azure.WebJobs.Script;
 using Microsoft.Azure.WebJobs.Script.Configuration;
 using Microsoft.Azure.WebJobs.Script.Description;
-using Microsoft.Azure.WebJobs.Script.Diagnostics;
 using Microsoft.Azure.WebJobs.Script.Grpc;
 using Microsoft.Azure.WebJobs.Script.Grpc.Messages;
 using Microsoft.Azure.WebJobs.Script.Grpc.TokenServiceProxy;
@@ -549,13 +548,21 @@ internal sealed partial class WorkerChannelRegistry :
                     operationSource.Token.ThrowIfCancellationRequested();
                     stage = LinkStage.ValidatingHostConfiguration;
                     IConfigurationSource configurationSource;
+                    string validationOutcome = "Failed";
                     try
                     {
                         configurationSource = _workerHostConfigurationParser.Parse(candidate.HostConfiguration);
+                        validationOutcome = configurationSource is null ? "Absent" : "Valid";
                     }
                     catch (HostConfigurationException exception)
                     {
+                        validationOutcome = "Rejected";
                         throw new WorkerLinkException(WorkerLinkFailureReason.Unavailable, exception.Message);
+                    }
+                    finally
+                    {
+                        Log.HostConfigurationValidated(_logger, workerId, (int?)candidate.HostConfiguration?.Status,
+                            candidate.HostConfiguration?.Content.Length ?? 0, validationOutcome);
                     }
 
                     stage = LinkStage.RegisteringChannel;
@@ -1181,7 +1188,7 @@ internal sealed partial class WorkerChannelRegistry :
             _monitorTasks.Add(monitorTask);
             if (slot.Initialized)
             {
-                SelectHostConfigurationSourceLocked(configurationSource);
+                SelectHostConfigurationSourceLocked(channel, configurationSource);
                 _initializedChannelAvailable.TrySetResult();
                 PublishInitializedChannelsLocked();
             }
@@ -1286,7 +1293,7 @@ internal sealed partial class WorkerChannelRegistry :
             }
 
             // A successful source remains selected even if its channel disconnected before publication.
-            SelectHostConfigurationSourceLocked(configurationSource);
+            SelectHostConfigurationSourceLocked(channel, configurationSource);
             // A registered link remains in the drain snapshot but cannot become available after admission closes.
             if (_drainStart is not null || !ReferenceEquals(slot.Channel, channel) || channel.IsTerminated)
             {
@@ -1300,13 +1307,17 @@ internal sealed partial class WorkerChannelRegistry :
         }
     }
 
-    private void SelectHostConfigurationSourceLocked(IConfigurationSource configurationSource)
+    private void SelectHostConfigurationSourceLocked(RpcClientWorkerChannel channel, IConfigurationSource configurationSource)
     {
+        bool selected = !_hostConfigurationSourceSelected;
         if (!_hostConfigurationSourceSelected)
         {
             _hostConfigurationSource = configurationSource;
             _hostConfigurationSourceSelected = true;
         }
+
+        Log.HostConfigurationSourceEvaluated(_logger, channel.Id, selected ? "Selected" : "RetainedExisting",
+            configurationSource is null ? "File" : "Delivered", _hostConfigurationSource is null ? "File" : "Delivered");
     }
 
     private async Task ConfigureSlotInBackgroundAsync(WorkerSlot slot)
@@ -1595,5 +1606,15 @@ internal sealed partial class WorkerChannelRegistry :
 
         [LoggerMessage(15, LogLevel.Error, "Failed to clean up worker {WorkerId} after extension payload rejection. Failure type: {ExceptionType}.")]
         public static partial void ExtensionPayloadCleanupFailed(ILogger logger, string workerId, string exceptionType);
+
+        [LoggerMessage(16, LogLevel.Information,
+            "Host configuration validated for worker {WorkerId}. Delivery status: {DeliveryStatus}. Content bytes: {SizeBytes}. Outcome: {Outcome}.")]
+        public static partial void HostConfigurationValidated(
+            ILogger logger, string workerId, int? deliveryStatus, int sizeBytes, string outcome);
+
+        [LoggerMessage(17, LogLevel.Information,
+            "Host configuration source evaluated for worker {WorkerId}. Outcome: {Outcome}. Candidate source: {CandidateSource}. Active source: {ActiveSource}.")]
+        public static partial void HostConfigurationSourceEvaluated(
+            ILogger logger, string workerId, string outcome, string candidateSource, string activeSource);
     }
 }
