@@ -4,7 +4,9 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.RateLimiting;
 using System.Threading.Tasks;
@@ -50,7 +52,9 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
     private readonly TaskCompletionSource<Exception> _functionLoadFailure = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Lock _lifecycleLock = new();
     private readonly ILogger _logger;
+    private readonly CancellationTokenSource _payloadShutdown = new();
     private readonly TaskCompletionSource _startCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private ExtensionPayloadReceiver _extensionPayloadReceiver;
     private Task _drainTask;
     // Initialized only for HTTP workers, using the concurrency limit established during WorkerInit.
     private ConcurrencyLimiter _httpConcurrency;
@@ -111,6 +115,8 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
     internal Task Completion { get; }
 
     internal HostConfiguration HostConfiguration { get; private set; }
+
+    internal string ExtensionPayloadCapability => GetCapabilityState(WorkerExtensionPayloadManager.CapabilityName);
 
     /// <summary>
     /// Gets the assigned group captured from the initial successful response, or null before initialization.
@@ -656,6 +662,75 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
         }
     }
 
+    internal async Task ReceiveExtensionPayloadAsync(Stream destination, CancellationToken cancellationToken)
+    {
+        using CancellationTokenSource operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _payloadShutdown.Token);
+        ExtensionPayloadReceiver receiver = new(destination, operation.Token);
+        lock (_lifecycleLock)
+        {
+            ObjectDisposedException.ThrowIf(_lifecycleState is LifecycleState.Disposed, this);
+            if (_extensionPayloadReceiver is not null)
+            {
+                throw new InvalidOperationException("An extension payload is already being received from this worker.");
+            }
+
+            _extensionPayloadReceiver = receiver;
+        }
+
+        try
+        {
+            PayloadLog.TransferRequested(_logger, Id, receiver.RequestId);
+            await SendStreamingMessageAsync(new()
+            {
+                RequestId = receiver.RequestId,
+                ExtensionPayloadRequest = new(),
+            });
+            Task completed = await Task.WhenAny(receiver.Completion, Completion).WaitAsync(operation.Token);
+            if (!ReferenceEquals(completed, receiver.Completion))
+            {
+                throw new IOException("The worker stream closed before its extension payload completed.");
+            }
+
+            await receiver.Completion;
+            PayloadLog.TransferReceived(_logger, Id, receiver.RequestId, receiver.ReceivedBytes);
+        }
+        finally
+        {
+            await operation.CancelAsync();
+            await receiver.StopAsync();
+            lock (_lifecycleLock)
+            {
+                if (ReferenceEquals(_extensionPayloadReceiver, receiver))
+                {
+                    _extensionPayloadReceiver = null;
+                }
+            }
+        }
+    }
+
+    protected override async ValueTask ProcessInboundMessageAsync(StreamingMessage message)
+    {
+        if (message.ContentCase is not StreamingMessage.ContentOneofCase.ExtensionPayloadResponse)
+        {
+            await base.ProcessInboundMessageAsync(message);
+            return;
+        }
+
+        ExtensionPayloadReceiver receiver;
+        lock (_lifecycleLock)
+        {
+            receiver = _extensionPayloadReceiver;
+        }
+
+        if (receiver is null || !string.Equals(message.RequestId, receiver.RequestId, StringComparison.Ordinal))
+        {
+            PayloadLog.LateResponse(_logger, Id);
+            return;
+        }
+
+        await receiver.ReceiveAsync(message.ExtensionPayloadResponse);
+    }
+
     protected override void OnFunctionLoadError(Exception exception) => _functionLoadFailure.TrySetResult(exception);
 
     protected override void OnMetadataRequestError(Exception exception) => FailPendingMetadataRequest(exception);
@@ -675,6 +750,7 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
     {
         StopAdmission();
 
+        Exception failure = null;
         if (disposing)
         {
             ObjectDisposedException exception = new(GetType().FullName);
@@ -682,9 +758,36 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
             FailPendingMetadataRequest(exception);
             StopAcceptingInvocations();
             Shutdown(exception);
+            try
+            {
+                _payloadShutdown.Cancel();
+            }
+            catch (Exception cancellationException)
+            {
+                failure = cancellationException;
+            }
         }
 
-        base.Dispose(disposing);
+        try
+        {
+            base.Dispose(disposing);
+        }
+        catch (Exception exception)
+        {
+            failure = AggregateException.Combine(failure, exception);
+        }
+        finally
+        {
+            if (disposing)
+            {
+                _payloadShutdown.Dispose();
+            }
+        }
+
+        if (failure is not null)
+        {
+            ExceptionDispatchInfo.Capture(failure).Throw();
+        }
     }
 
     /// <summary>
@@ -781,6 +884,18 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
 
         [LoggerMessage(1004, LogLevel.Debug, "HTTP forwarding cleanup failed for worker {WorkerId} while handling invocation {InvocationId}.")]
         public static partial void ForwardingCleanupFailed(ILogger logger, Exception exception, string workerId, Guid invocationId);
+    }
+
+    private static partial class PayloadLog
+    {
+        [LoggerMessage(1, LogLevel.Debug, "Ignoring an extension payload response without a matching active request for worker {WorkerId}.")]
+        public static partial void LateResponse(ILogger logger, string workerId);
+
+        [LoggerMessage(2, LogLevel.Information, "Requesting extension payload from worker {WorkerId}, request {RequestId}.")]
+        public static partial void TransferRequested(ILogger logger, string workerId, string requestId);
+
+        [LoggerMessage(3, LogLevel.Information, "Received complete extension payload from worker {WorkerId}, request {RequestId}, {SizeBytes} bytes.")]
+        public static partial void TransferReceived(ILogger logger, string workerId, string requestId, ulong sizeBytes);
     }
 
     /// <summary>

@@ -28,9 +28,10 @@ namespace Azure.Functions.Rpc.Client;
 /// </summary>
 /// <remarks>
 /// Admission and replay decisions are atomic. Different workers can link concurrently.
-/// The registry publishes a channel after its WorkerInit handshake succeeds, configures it for the active ScriptHost
-/// context, and retains terminal identities. Initialized channels remain available for metadata bootstrap before a
-/// ScriptHost function set is known; only ready channels are available for invocation dispatch.
+/// A link returns after its WorkerInit handshake and registration. Initialization additionally prepares the extension
+/// source, including receiving and extracting assemblies to disk, before publishing the channel for metadata and ScriptHost
+/// startup. The registry then configures it for the active ScriptHost context and retains terminal identities.
+/// Only ready channels are available for invocation dispatch.
 /// </remarks>
 internal sealed partial class WorkerChannelRegistry :
     IWorkerChannelRegistry,
@@ -46,6 +47,8 @@ internal sealed partial class WorkerChannelRegistry :
     private readonly Lock _disposeLock = new();
     private readonly IDuplexChannelFactory<StreamingMessage> _duplexChannelFactory;
     private readonly ILogger<WorkerChannelRegistry> _logger;
+    private readonly WorkerExtensionPayloadManager _extensionPayloads;
+    private readonly SemaphoreSlim _extensionPreparationGate = new(1, 1);
     private readonly Dictionary<string, WorkerSlot> _linkAttempts = new(StringComparer.Ordinal);
     private readonly TimeSpan _linkTimeout;
     private readonly TimeSpan _runtimeDrainGracePeriod;
@@ -61,6 +64,7 @@ internal sealed partial class WorkerChannelRegistry :
     private readonly Lock _observationLock = new();
     private IConfigurationSource _hostConfigurationSource;
     private bool _hostConfigurationSourceSelected;
+    private bool _extensionSourceRejected;
     private IReadOnlyList<WorkerChannel> _initializedChannels = [];
     private ChannelSetupContext _activeSetupContext;
     private Task _disposeTask;
@@ -79,10 +83,12 @@ internal sealed partial class WorkerChannelRegistry :
         IWorkerHostConfigurationParser workerHostConfigurationParser,
         IOptions<TokenServiceProxyOptions> proxyOptions = null,
         TimeProvider timeProvider = null,
-        IWorkerInvocationTracker invocationTracker = null)
+        IWorkerInvocationTracker invocationTracker = null,
+        WorkerExtensionPayloadManager extensionPayloads = null)
         : this(duplexChannelFactory, channelFactory, logger,
             proxyOptions?.Value is { Enabled: true } options ? options.LinkTimeout : DefaultLinkTimeout,
-            workerHostConfigurationParser, registryOwnedAttempt: proxyOptions?.Value.Enabled == true, timeProvider, invocationTracker)
+            workerHostConfigurationParser, registryOwnedAttempt: proxyOptions?.Value.Enabled == true, timeProvider, invocationTracker,
+            extensionPayloads: extensionPayloads)
     {
     }
 
@@ -95,12 +101,14 @@ internal sealed partial class WorkerChannelRegistry :
         bool registryOwnedAttempt = false,
         TimeProvider timeProvider = null,
         IWorkerInvocationTracker invocationTracker = null,
-        TimeSpan? runtimeDrainGracePeriod = null)
+        TimeSpan? runtimeDrainGracePeriod = null,
+        WorkerExtensionPayloadManager extensionPayloads = null)
     {
         _duplexChannelFactory = duplexChannelFactory ?? throw new ArgumentNullException(nameof(duplexChannelFactory));
         _channelFactory = channelFactory ?? throw new ArgumentNullException(nameof(channelFactory));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _invocationTracker = invocationTracker;
+        _extensionPayloads = extensionPayloads;
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(linkTimeout, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(linkTimeout.TotalMilliseconds, uint.MaxValue - 1);
         _linkTimeout = linkTimeout;
@@ -698,7 +706,7 @@ internal sealed partial class WorkerChannelRegistry :
 
         lock (_stateLock)
         {
-            if (!_disposed && _slots.TryGetValue(workerId, out WorkerSlot slot) && slot.Channel is not null)
+            if (!_disposed && _slots.TryGetValue(workerId, out WorkerSlot slot) && slot.Initialized && slot.Channel is not null)
             {
                 channel = slot.Channel;
                 return true;
@@ -823,7 +831,7 @@ internal sealed partial class WorkerChannelRegistry :
 
             foreach (WorkerSlot slot in _slots.Values)
             {
-                if (slot.Channel is not { IsDraining: false })
+                if (!slot.Initialized || slot.Channel is not { IsDraining: false })
                 {
                     continue;
                 }
@@ -892,24 +900,32 @@ internal sealed partial class WorkerChannelRegistry :
 
     public async Task<WorkerChannel> WaitForFirstInitializedAsync(CancellationToken cancellationToken = default)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-
         while (true)
         {
-            Task initializedChannelAvailable;
+            cancellationToken.ThrowIfCancellationRequested();
+            Task available;
             lock (_stateLock)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
-                RpcClientWorkerChannel channel = _slots.Values.FirstOrDefault(slot => slot.Channel is not null)?.Channel;
+                RpcClientWorkerChannel channel = _slots.Values
+                    .Where(slot => slot.Initialized && slot.Channel is { IsTerminated: false })
+                    .Select(slot => slot.Channel)
+                    .OrderBy(channel => channel.Id, StringComparer.Ordinal)
+                    .FirstOrDefault();
                 if (channel is not null)
                 {
                     return channel;
                 }
 
-                initializedChannelAvailable = _initializedChannelAvailable.Task;
+                if (_initializedChannelAvailable.Task.IsCompleted)
+                {
+                    _initializedChannelAvailable = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                }
+
+                available = _initializedChannelAvailable.Task;
             }
 
-            await initializedChannelAvailable.WaitAsync(cancellationToken);
+            await available.WaitAsync(cancellationToken);
         }
     }
 
@@ -969,7 +985,15 @@ internal sealed partial class WorkerChannelRegistry :
             }
         }
 
-        await Task.WhenAll(monitorTasks);
+        try
+        {
+            await Task.WhenAll(monitorTasks);
+        }
+        finally
+        {
+            _extensionPreparationGate.Dispose();
+        }
+
         await Task.WhenAll(drainAndUnlinkTasks);
 
         if (disposalException is not null)
@@ -988,6 +1012,7 @@ internal sealed partial class WorkerChannelRegistry :
 
         channel.StopAcceptingInvocations();
         slot.Channel = null;
+        slot.Initialized = false;
         slot.AttemptedSetupContext = null;
         slot.SetupException = null;
         _invocationTracker?.WorkerUnlinked(channel.Id);
@@ -1002,7 +1027,8 @@ internal sealed partial class WorkerChannelRegistry :
             // Remove the detached channel from the published snapshot before channel disposal begins.
             SignalReadyChannelsLocked();
             PublishInitializedChannelsLocked();
-            if (!_slots.Values.Any(slot => slot.Channel is not null))
+            if (_initializedChannelAvailable.Task.IsCompleted &&
+                !_slots.Values.Any(slot => slot.Initialized && slot.Channel is { IsTerminated: false }))
             {
                 _initializedChannelAvailable = new(TaskCreationOptions.RunContinuationsAsynchronously);
             }
@@ -1120,6 +1146,7 @@ internal sealed partial class WorkerChannelRegistry :
         CancellationToken cancellationToken)
     {
         Task monitorTask;
+        Task preparationTask = null;
 
         lock (_stateLock)
         {
@@ -1147,26 +1174,139 @@ internal sealed partial class WorkerChannelRegistry :
                 throw new IOException("The worker channel terminated before initialization was registered.", failure);
             }
 
-            // Retain the first configuration source or file-based loading choice for the root lifetime.
-            if (!_hostConfigurationSourceSelected)
-            {
-                _hostConfigurationSource = configurationSource;
-                _hostConfigurationSourceSelected = true;
-            }
-
             _invocationTracker?.WorkerLinked(workerId, channel.FunctionGroupName, channel.IsAlwaysReady);
             slot.Channel = channel;
+            slot.Initialized = _extensionPayloads is null;
             monitorTask = MonitorChannelCompletionAsync(workerId, slot, channel);
             _monitorTasks.Add(monitorTask);
-
-            // Signal initialized-channel availability without starting ScriptHost here.
-            _initializedChannelAvailable.TrySetResult();
-            PublishInitializedChannelsLocked();
+            if (slot.Initialized)
+            {
+                SelectHostConfigurationSourceLocked(configurationSource);
+                _initializedChannelAvailable.TrySetResult();
+                PublishInitializedChannelsLocked();
+            }
+            else
+            {
+                preparationTask = PrepareExtensionPayloadAsync(slot, channel, configurationSource);
+                _monitorTasks.Add(preparationTask);
+            }
         }
 
         _ = ConfigureSlotInBackgroundAsync(slot);
         _ = monitorTask.ContinueWith(static (task, state) => ((WorkerChannelRegistry)state).OnMonitorCompleted(task), this,
             CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        if (preparationTask is not null)
+        {
+            _ = preparationTask.ContinueWith(static (task, state) => ((WorkerChannelRegistry)state).OnMonitorCompleted(task), this,
+                CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
+    }
+
+    private async Task PrepareExtensionPayloadAsync(WorkerSlot slot, RpcClientWorkerChannel channel, IConfigurationSource configurationSource)
+    {
+        // Link admission ends at WorkerInit. This work belongs to the root/link lifetime, not the HTTP request.
+        await Task.Yield();
+        using CancellationTokenSource lifetime = CancellationTokenSource.CreateLinkedTokenSource(_shutdownSource.Token);
+        try
+        {
+            Task preparation = PrepareAndPublishAsync(slot, channel, configurationSource, lifetime.Token);
+            if (!ReferenceEquals(await Task.WhenAny(preparation, channel.Completion), preparation))
+            {
+                await lifetime.CancelAsync();
+            }
+
+            await preparation;
+        }
+        catch (OperationCanceledException) when (_shutdownSource.IsCancellationRequested)
+        {
+            // Root shutdown owns channel disposal and waits for this preparation to release its staging files.
+        }
+        catch (Exception exception)
+        {
+            Log.ExtensionPayloadRejected(_logger, channel.Id, exception.GetType().Name);
+            try
+            {
+                await UnlinkAsync(channel.Id, channel, CancellationToken.None);
+            }
+            catch (Exception cleanupException)
+            {
+                Log.ExtensionPayloadCleanupFailed(_logger, channel.Id, cleanupException.GetType().Name);
+            }
+        }
+    }
+
+    private async Task PrepareAndPublishAsync(
+        WorkerSlot slot, RpcClientWorkerChannel channel, IConfigurationSource configurationSource, CancellationToken cancellationToken)
+    {
+        // Keep payload selection and configuration selection in the same candidate order.
+        using SemaphoreLock gate = await _extensionPreparationGate.LockAsync(cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (_stateLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_drainStart is not null)
+            {
+                return;
+            }
+
+            if (!ReferenceEquals(slot.Channel, channel) || channel.IsTerminated)
+            {
+                throw new IOException("The worker channel terminated before extension preparation began.");
+            }
+        }
+
+        if (_extensionSourceRejected)
+        {
+            throw new InvalidOperationException("The selected extension source could not be prepared successfully.");
+        }
+
+        try
+        {
+            await _extensionPayloads.PrepareAsync(channel, cancellationToken);
+        }
+        catch
+        {
+            // The payload manager can select a directory before staging cleanup fails. It cannot roll that selection back.
+            lock (_stateLock)
+            {
+                if (!_hostConfigurationSourceSelected && _extensionPayloads.DirectoryPath is not null)
+                {
+                    _extensionSourceRejected = true;
+                }
+            }
+
+            throw;
+        }
+
+        lock (_stateLock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            // A successful source remains selected even if its channel disconnected before publication.
+            SelectHostConfigurationSourceLocked(configurationSource);
+            // A registered link remains in the drain snapshot but cannot become available after admission closes.
+            if (_drainStart is not null || !ReferenceEquals(slot.Channel, channel) || channel.IsTerminated)
+            {
+                return;
+            }
+
+            slot.Initialized = true;
+            _initializedChannelAvailable.TrySetResult();
+            PublishInitializedChannelsLocked();
+            ConfigureSlotLocked(slot);
+        }
+    }
+
+    private void SelectHostConfigurationSourceLocked(IConfigurationSource configurationSource)
+    {
+        if (!_hostConfigurationSourceSelected)
+        {
+            _hostConfigurationSource = configurationSource;
+            _hostConfigurationSourceSelected = true;
+        }
     }
 
     private async Task ConfigureSlotInBackgroundAsync(WorkerSlot slot)
@@ -1201,6 +1341,7 @@ internal sealed partial class WorkerChannelRegistry :
         if (setupContext is null ||
             channel is null ||
             channel.IsDraining ||
+            !slot.Initialized ||
             ReferenceEquals(slot.AttemptedSetupContext, setupContext))
         {
             return;
@@ -1239,6 +1380,7 @@ internal sealed partial class WorkerChannelRegistry :
         return [.. _slots.Values
             .Where(slot =>
                 ReferenceEquals(slot.AttemptedSetupContext, setupContext) &&
+                slot.Initialized &&
                 slot.SetupException is null &&
                 slot.Channel is { IsReadyForInvocations: true })
             .Select(slot => (WorkerChannel)slot.Channel)];
@@ -1295,7 +1437,7 @@ internal sealed partial class WorkerChannelRegistry :
     private void PublishInitializedChannelsLocked()
     {
         IReadOnlyList<WorkerChannel> channels = Array.AsReadOnly<WorkerChannel>(
-            [.. _slots.Values.Where(slot => slot.Channel is not null).Select(slot => (WorkerChannel)slot.Channel)]);
+            [.. _slots.Values.Where(slot => slot.Initialized && slot.Channel is not null).Select(slot => (WorkerChannel)slot.Channel)]);
         lock (_observationLock)
         {
             _initializedChannels = channels;
@@ -1352,6 +1494,8 @@ internal sealed partial class WorkerChannelRegistry :
         public ChannelSetupContext AttemptedSetupContext { get; set; }
 
         public RpcClientWorkerChannel Channel { get; set; }
+
+        public bool Initialized { get; set; }
 
         // The initial link owns this gate before its slot is published.
         public SemaphoreSlim Gate { get; } = new(0, 1);
@@ -1445,5 +1589,11 @@ internal sealed partial class WorkerChannelRegistry :
 
         [LoggerMessage(9, LogLevel.Information, "Retired idle HTTP worker {WorkerId} after {IdleDuration} with zero ongoing requests.")]
         public static partial void IdleHttpWorkerRetired(ILogger logger, string workerId, TimeSpan idleDuration);
+
+        [LoggerMessage(14, LogLevel.Warning, "The extension payload for worker {WorkerId} was rejected; its link will be removed. Failure type: {ExceptionType}.")]
+        public static partial void ExtensionPayloadRejected(ILogger logger, string workerId, string exceptionType);
+
+        [LoggerMessage(15, LogLevel.Error, "Failed to clean up worker {WorkerId} after extension payload rejection. Failure type: {ExceptionType}.")]
+        public static partial void ExtensionPayloadCleanupFailed(ILogger logger, string workerId, string exceptionType);
     }
 }
