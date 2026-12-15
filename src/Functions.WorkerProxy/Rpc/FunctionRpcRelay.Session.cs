@@ -406,6 +406,13 @@ internal sealed partial class FunctionRpcRelay
             }
 
             LogProtocolMessage(message, forwarded: false);
+            if (message.WorkerInitResponse is { } initialization &&
+                initialization.Result is not
+                { Status: StatusResult.Types.Status.Success or StatusResult.Types.Status.Failure or StatusResult.Types.Status.Cancelled })
+            {
+                throw new InvalidDataException("The worker initialization response must have a known result status.");
+            }
+
             return message;
         }
 
@@ -545,7 +552,7 @@ internal sealed partial class FunctionRpcRelay
                     if (side is FunctionRpcRelaySide.Runtime)
                     {
                         _runtimeWrites.Written(message);
-                        PublishRuntimeInitialization(message);
+                        PublishRuntimeInitializationResult(message);
                     }
 
                     LogProtocolMessage(message, forwarded: true);
@@ -575,20 +582,28 @@ internal sealed partial class FunctionRpcRelay
             }
         }
 
-        private void PublishRuntimeInitialization(StreamingMessage message)
+        private void PublishRuntimeInitializationResult(StreamingMessage message)
         {
-            if (message.WorkerInitResponse is not { Result.Status: StatusResult.Types.Status.Success })
+            StatusResult.Types.Status? status = message.WorkerInitResponse?.Result?.Status;
+            if (status is not (StatusResult.Types.Status.Success or StatusResult.Types.Status.Failure))
             {
                 return;
             }
 
             lock (_stateLock)
             {
-                if (_terminalState is null && _initializationRequestId is not null &&
+                if (_initializationRequestId is not null &&
                     string.Equals(_initializationRequestId, message.RequestId ?? string.Empty, StringComparison.Ordinal))
                 {
                     _initializationRequestId = null;
-                    stateManager.OnRuntimeInitialized(id);
+                    if (status == StatusResult.Types.Status.Success && _terminalState is null)
+                    {
+                        stateManager.OnRuntimeInitialized(id);
+                    }
+                    else if (status == StatusResult.Types.Status.Failure)
+                    {
+                        stateManager.OnWorkerFailureObserved(id, initializationFailure: true);
+                    }
                 }
             }
         }
@@ -739,13 +754,15 @@ internal sealed partial class FunctionRpcRelay
                 }
                 else
                 {
+                    // A canceled transport can still carry a Worker protocol rejection.
                     bool assignmentFailed = terminalState is
                     {
-                        Reason: FunctionRpcRelayTerminationReason.Faulted,
                         Side: FunctionRpcRelaySide.Worker,
                         Exception: InvalidDataException
                     };
-                    stateManager.OnSessionTerminated(id, assignmentFailed, workerStreamFailed);
+                    bool allowExpectedRetirement = terminalState.Reason is FunctionRpcRelayTerminationReason.PeerClosed
+                        or FunctionRpcRelayTerminationReason.Canceled;
+                    stateManager.OnSessionTerminated(id, assignmentFailed, workerStreamFailed, allowExpectedRetirement);
                 }
 
                 _terminalState = terminalState;
@@ -800,6 +817,21 @@ internal sealed partial class FunctionRpcRelay
             }
             catch (Exception exception) when (_completion.Task.IsCompleted)
             {
+                // A pending Worker read can still report its own protocol fault after teardown wins.
+                if (side is FunctionRpcRelaySide.Worker && exception is InvalidDataException &&
+                    string.Equals(operationName, "read", StringComparison.Ordinal))
+                {
+                    lock (_stateLock)
+                    {
+                        if (_workerId is not null && _terminalState is
+                        { Side: FunctionRpcRelaySide.Runtime } or
+                        { Side: FunctionRpcRelaySide.Worker, Reason: FunctionRpcRelayTerminationReason.Canceled })
+                        {
+                            stateManager.OnWorkerFailureObserved(id, initializationFailure: false);
+                        }
+                    }
+                }
+
                 using IDisposable? scope = logger.BeginScope(GetLogContext());
                 Log.SecondaryStreamFailure(logger, exception, id, operationName, side);
             }
