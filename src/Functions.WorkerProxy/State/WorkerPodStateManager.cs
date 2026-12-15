@@ -143,13 +143,14 @@ internal sealed partial class WorkerPodStateManager : IDisposable
     }
 
     /// <summary>
-    /// Gets the assigned in-memory mTLS credentials for Runtime-facing listeners, or <see langword="false"/> before assignment.
+    /// Gets the assigned in-memory mTLS credentials for Runtime-facing listeners, or <see langword="false"/>
+    /// before assignment, after removal has been requested, or after disposal.
     /// </summary>
     public bool TryGetMtlsCredentials([NotNullWhen(true)] out MtlsCredentials? credentials)
     {
         lock (_stateLock)
         {
-            if (_disposed || _mtlsCredentials is null)
+            if (_disposed || _mtlsCredentials is null || _state.RemovalRequested)
             {
                 credentials = null;
                 return false;

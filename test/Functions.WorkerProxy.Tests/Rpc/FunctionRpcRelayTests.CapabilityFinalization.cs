@@ -404,6 +404,7 @@ public partial class FunctionRpcRelayTests
             CreateStartStream("replacement"), timeout.Token);
 
         Assert.Equal(StatusCode.Unavailable, runtimeFailure.StatusCode);
+        Assert.IsType<HttpRequestException>(runtimeFailure.Status.DebugException);
         Assert.Equal(StatusCode.Unavailable, workerFailure.StatusCode);
         Assert.Equal(WorkerAssignmentResult.WorkerTerminated, manager.Assign(failedAssignment));
         Assert.False(manager.State.IsWorkerReady);

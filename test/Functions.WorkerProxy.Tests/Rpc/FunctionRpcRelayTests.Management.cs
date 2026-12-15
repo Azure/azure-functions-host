@@ -340,7 +340,7 @@ public partial class FunctionRpcRelayTests
         StreamingMessage init = new() { RequestId = "replacement-init", WorkerInitRequest = new() { HostVersion = "test-host" } };
         Grpc.Core.RpcException rejected = await replacement.WriteAndReadRejectionAsync(init, timeout.Token);
         Assert.Equal(StatusCode.Unavailable, rejected.StatusCode);
-        Assert.Contains("requested removal", rejected.Status.Detail, StringComparison.Ordinal);
+        Assert.IsType<HttpRequestException>(rejected.Status.DebugException);
         using HttpResponseMessage reassignment = await PutManagementJsonAsync(
             management, "/admin/worker/assignment", ManagementAssignment, timeout.Token);
         await AssertManagementErrorAsync(reassignment, HttpStatusCode.ServiceUnavailable, "WorkerNotReady", timeout.Token);

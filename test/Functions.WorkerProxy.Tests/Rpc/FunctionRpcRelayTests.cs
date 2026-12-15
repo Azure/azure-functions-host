@@ -211,6 +211,7 @@ public partial class FunctionRpcRelayTests
             GrpcRpcException exception = await reconnect.WriteAndReadRejectionAsync(CreateMessage("reconnect"), timeout.Token);
 
             Assert.Equal(StatusCode.Unavailable, exception.StatusCode);
+            Assert.IsType<HttpRequestException>(exception.Status.DebugException);
         }
         finally
         {

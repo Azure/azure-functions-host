@@ -619,8 +619,7 @@ public partial class FunctionRpcRelayTests
             await logger.LogEntered.WaitAsync(timeout.Token);
             Assert.Null(relay.WorkerHttpDestination);
             using HttpClient client = factory.CreateHttpForwardingClient();
-            using HttpResponseMessage response = await client.GetAsync("/invoke", timeout.Token);
-            Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+            await Assert.ThrowsAsync<HttpRequestException>(() => client.GetAsync("/invoke", timeout.Token));
         }
         finally
         {

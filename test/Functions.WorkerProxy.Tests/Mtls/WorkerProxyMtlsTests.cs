@@ -267,7 +267,60 @@ public sealed class WorkerProxyMtlsTests
         Assert.True(manager.TryGetMtlsCredentials(out MtlsCredentials? retained));
         Assert.Same(initial, retained);
 
+        // Once RemovalRequested is set, TryGetMtlsCredentials immediately returns false so new TLS handshakes are rejected.
+        Assert.True(manager.RequestRemoval());
+        Assert.True(manager.State.RemovalRequested);
+        Assert.False(manager.TryGetMtlsCredentials(out _));
+
         manager.Dispose();
         Assert.False(manager.TryGetMtlsCredentials(out _));
+    }
+
+    [Fact]
+    public async Task RemovalRequested_ImmediatelyRejectsNewTlsHandshakesOnGrpcAndHttpListeners()
+    {
+        await using WebApplication worker = await WorkerHttpForwardingTests.StartWorkerAsync(context =>
+        {
+            context.Response.StatusCode = StatusCodes.Status200OK;
+            return context.Response.WriteAsync("ok");
+        });
+        Dictionary<string, string?> configuration = new()
+        {
+            [$"{WorkerProxyOptions.SectionName}:{nameof(WorkerProxyOptions.WorkerHttpEndpoint)}"] =
+                WorkerHttpForwardingTests.GetAddress(worker).AbsoluteUri,
+        };
+        await using WorkerProxyWebApplicationFactory factory = new(configuration, assignDefaultMtls: true);
+        WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
+        using CancellationTokenSource timeout = new(TestTimeout);
+
+        // Before removal, mTLS works on :28080.
+        using (HttpClient beforeRemoval = factory.CreateHttpForwardingClient())
+        {
+            using HttpResponseMessage ok = await beforeRemoval.GetAsync("/before", timeout.Token);
+            Assert.Equal(HttpStatusCode.OK, ok.StatusCode);
+        }
+
+        // Request removal: TryGetMtlsCredentials immediately returns false and new TLS handshakes fail on both :28080 and :50053.
+        Assert.True(manager.RequestRemoval());
+        Assert.False(manager.TryGetMtlsCredentials(out _));
+
+        using (HttpClient afterRemovalHttp = factory.CreateHttpForwardingClient())
+        {
+            await Assert.ThrowsAsync<HttpRequestException>(() => afterRemovalHttp.GetAsync("/after", timeout.Token));
+        }
+
+        using SocketsHttpHandler grpcHandler = factory.CreateRuntimeMtlsHandler();
+        using GrpcChannel channel = GrpcChannel.ForAddress(
+            factory.GetFunctionRpcAddress(FunctionRpcRelaySide.Runtime),
+            new GrpcChannelOptions { HttpHandler = grpcHandler, DisposeHttpClient = false });
+        using AsyncDuplexStreamingCall<StreamingMessage, StreamingMessage> stream =
+            channel.CreateCallInvoker().AsyncDuplexStreamingCall(EventStreamMethod, host: null, new CallOptions(cancellationToken: timeout.Token));
+        Grpc.Core.RpcException grpcRejection = await Assert.ThrowsAsync<Grpc.Core.RpcException>(async () =>
+        {
+            await stream.RequestStream.WriteAsync(new StreamingMessage { RequestId = "after-removal" }, timeout.Token);
+            await stream.ResponseStream.MoveNext(timeout.Token);
+        });
+        Assert.Equal(StatusCode.Unavailable, grpcRejection.StatusCode);
+        Assert.IsType<HttpRequestException>(grpcRejection.Status.DebugException);
     }
 }

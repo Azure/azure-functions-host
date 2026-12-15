@@ -48,8 +48,21 @@ public partial class FunctionRpcRelayTests
         await using RelayClient replacement = CreateClient(factory, side, timeout.Token);
         Grpc.Core.RpcException rejected = await replacement.WriteAndReadRejectionAsync(
             runtimeSide ? CreateMessage("replacement") : CreateStartStream("replacement"), timeout.Token);
-        Assert.Equal(StatusCode.Unavailable, rejected.StatusCode);
-        Assert.Contains(shutdown ? "shutting down" : "requested removal", rejected.Status.Detail, StringComparison.Ordinal);
+        if (!shutdown && runtimeSide)
+        {
+            // Runtime-facing :50053 rejects the TLS handshake immediately once RemovalRequested is set.
+            Assert.Equal(StatusCode.Unavailable, rejected.StatusCode);
+            Assert.IsType<HttpRequestException>(rejected.Status.DebugException);
+            FunctionRpcRelayAttachmentException relayRejected = await Assert.ThrowsAsync<FunctionRpcRelayAttachmentException>(() =>
+                relay.AttachAsync(side, new BlockingStreamReader(), new TestServerStreamWriter(), timeout.Token));
+            Assert.Equal(FunctionRpcRelayAttachmentFailure.PodStateRejected, relayRejected.Failure);
+        }
+        else
+        {
+            Assert.Equal(StatusCode.Unavailable, rejected.StatusCode);
+            Assert.Contains(shutdown ? "shutting down" : "requested removal", rejected.Status.Detail, StringComparison.Ordinal);
+        }
+
         await WaitForLogAsync(() => generator.ProxyRecords.Any(record =>
             string.Equals(record.EventName, "AttachmentRejected", StringComparison.Ordinal)), timeout.Token);
         CapturedProxyLog rejection = Assert.Single(generator.ProxyRecords, record =>
@@ -266,8 +279,16 @@ public partial class FunctionRpcRelayTests
             Grpc.Core.RpcException rejected = await replacement.WriteAndReadRejectionAsync(
                 side == FunctionRpcRelaySide.Worker ? CreateStartStream("replacement") : CreateMessage("replacement"),
                 timeout.Token);
-            Assert.Equal(StatusCode.Unavailable, rejected.StatusCode);
-            Assert.Contains("requested removal", rejected.Status.Detail, StringComparison.Ordinal);
+            if (side == FunctionRpcRelaySide.Runtime)
+            {
+                Assert.Equal(StatusCode.Unavailable, rejected.StatusCode);
+                Assert.IsType<HttpRequestException>(rejected.Status.DebugException);
+            }
+            else
+            {
+                Assert.Equal(StatusCode.Unavailable, rejected.StatusCode);
+                Assert.Contains("requested removal", rejected.Status.Detail, StringComparison.Ordinal);
+            }
         }
 
         Assert.Same(removedState, manager.State);

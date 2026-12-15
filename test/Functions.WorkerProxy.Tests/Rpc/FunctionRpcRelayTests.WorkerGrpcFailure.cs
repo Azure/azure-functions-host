@@ -154,7 +154,7 @@ public partial class FunctionRpcRelayTests
         Assert.Equal(assignedState.SessionId, terminated.Context.ProxySessionId);
         Assert.Equal("test-app", terminated.Context.FunctionAppName);
         await WaitForLogAsync(() => generator.ProxyRecords.Count(record =>
-            string.Equals(record.EventName, "AttachmentRejected", StringComparison.Ordinal)) == 2, timeout.Token);
+            string.Equals(record.EventName, "AttachmentRejected", StringComparison.Ordinal)) == 1, timeout.Token);
         Assert.All(generator.ProxyRecords.Where(record =>
             string.Equals(record.EventName, "AttachmentRejected", StringComparison.Ordinal)),
             record => Assert.Equal("test-app", record.Context!.FunctionAppName));
