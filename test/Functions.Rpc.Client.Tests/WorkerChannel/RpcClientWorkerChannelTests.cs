@@ -2,6 +2,7 @@
 // Licensed under the MIT License. See License.txt in the project root for license information.
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
@@ -175,8 +176,17 @@ public sealed class RpcClientWorkerChannelTests
     {
         _environment.Setup(environment => environment.GetEnvironmentVariable(EnvironmentSettingNames.FunctionsV2CompatibilityModeKey))
             .Returns(v2CompatibilityMode ? "true" : "false");
+        ConcurrentQueue<string> logs = [];
+        Mock<ILogger> logger = new();
+        logger.Setup(value => value.IsEnabled(It.IsAny<LogLevel>())).Returns(true);
+        logger.Setup(value => value.Log(It.IsAny<LogLevel>(), It.IsAny<EventId>(), It.IsAny<It.IsAnyType>(),
+            It.IsAny<Exception>(), It.IsAny<Func<It.IsAnyType, Exception, string>>()))
+            .Callback(new InvocationAction(call => logs.Enqueue((string)((Delegate)call.Arguments[4])
+                .DynamicInvoke(call.Arguments[2], call.Arguments[3]))));
+        Mock<ILoggerFactory> loggerFactory = new();
+        loggerFactory.Setup(value => value.CreateLogger(It.IsAny<string>())).Returns(logger.Object);
         TestDuplexChannel<StreamingMessage> duplexChannel = new();
-        await using RpcClientWorkerChannel channel = CreateChannel(duplexChannel);
+        await using RpcClientWorkerChannel channel = CreateFactory(loggerFactory.Object).Create(WorkerId, duplexChannel);
         Task start = channel.StartAsync(CancellationToken.None);
         StreamingMessage request = await SendStartStreamAndReadInitRequestAsync(duplexChannel);
         WorkerInitResponse response = CreateSuccessfulInitResponse();
@@ -192,6 +202,10 @@ public sealed class RpcClientWorkerChannelTests
         await duplexChannel.SendResponseAsync(new() { WorkerInitResponse = response });
         await start.WaitAsync(TestTimeout);
 
+        string capabilitiesLog = Assert.Single(logs, log => log.StartsWith("Host capabilities:", StringComparison.Ordinal));
+        Assert.Equal($"Host capabilities: {string.Join(", ", request.WorkerInitRequest.Capabilities)}", capabilitiesLog);
+        string workerCapabilitiesLog = Assert.Single(logs, log => log.StartsWith("Worker capabilities:", StringComparison.Ordinal));
+        Assert.Equal($"Worker capabilities: {string.Join(", ", response.Capabilities)}", workerCapabilitiesLog);
         Assert.Equal("1", request.WorkerInitRequest.Capabilities["HostConfiguration"]);
         Assert.Equal("10", request.WorkerInitRequest.Capabilities[RpcWorkerConstants.MultiStream]);
         Assert.Equal(v2CompatibilityMode, request.WorkerInitRequest.Capabilities.ContainsKey(RpcWorkerConstants.V2Compatable));
