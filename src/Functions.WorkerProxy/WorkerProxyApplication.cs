@@ -180,7 +180,7 @@ internal static partial class WorkerProxyApplication
         ResourceBuilder builder = ResourceBuilder.CreateDefault()
             .AddService("Azure.Functions.WorkerProxy", serviceVersion: VersionForLogging, serviceInstanceId: podName);
 
-        // Our SDK build sets no other build metadata, so "1.0.0+<sha>" contains the full revision after '+'.
+        // Our SDK build sets no other build metadata, so "1.0.0-preview.byoc.1+<sha>" contains the full revision after '+'.
         int revisionIndex = InformationalVersion.IndexOf('+');
         if (revisionIndex >= 0 && revisionIndex < InformationalVersion.Length - 1)
         {
