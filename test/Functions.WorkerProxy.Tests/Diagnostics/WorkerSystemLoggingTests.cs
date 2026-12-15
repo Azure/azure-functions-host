@@ -403,7 +403,7 @@ public partial class WorkerSystemLoggingTests
         await using (WorkerProxyWebApplicationFactory factory = new(configureServices: services =>
         {
             services.RemoveAll<IWorkerSystemEventGenerator>();
-            services.AddSingleton<IWorkerSystemEventGenerator>(eventGenerator);
+            services.AddSingleton<IWorkerSystemEventGenerator>(_ => eventGenerator);
         }))
         {
             using HttpClient client = factory.CreateWorkerProxyClient();
@@ -446,7 +446,7 @@ public partial class WorkerSystemLoggingTests
         await using (WorkerProxyWebApplicationFactory factory = new(configureServices: services =>
         {
             services.RemoveAll<IWorkerSystemEventGenerator>();
-            services.AddSingleton<IWorkerSystemEventGenerator>(eventGenerator);
+            services.AddSingleton<IWorkerSystemEventGenerator>(_ => eventGenerator);
         }))
         {
             using HttpClient client = factory.CreateWorkerProxyClient();
