@@ -21,9 +21,13 @@ using NuGet.Versioning;
 
 namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
 {
-    public class ExtensionBundleManager : IExtensionBundleManager
+    public class ExtensionBundleManager : IExtensionBundleManager, IDisposable
     {
         private const string ExtensionBundleClientName = nameof(ExtensionBundleManager);
+        private const int LockRetryCount = 5;
+        private const int LockRetryDelayMs = 20;
+        internal static readonly TimeSpan DefaultMarkerRenewalInterval = TimeSpan.FromDays(1);
+
         private readonly IEnvironment _environment;
         private readonly ExtensionBundleOptions _options;
         private readonly FunctionsHostingConfigOptions _configOption;
@@ -31,9 +35,27 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
         private readonly string _cdnUri;
         private readonly string _platformReleaseChannel;
         private readonly IHttpClientFactory _httpClientFactory;
+        private readonly TimeSpan _markerRenewalInterval;
+        private readonly Func<DateTime> _utcNowProvider;
+        private readonly object _activeBundleSync = new object();
         private string _extensionBundleVersion;
+        private string _activeDownloadedBundlePath;
+        private Timer _markerRenewalTimer;
+        private bool _disposed;
 
         public ExtensionBundleManager(ExtensionBundleOptions options, IEnvironment environment, ILoggerFactory loggerFactory, FunctionsHostingConfigOptions configOption, IHttpClientFactory httpClientFactory)
+            : this(options, environment, loggerFactory, configOption, httpClientFactory, DefaultMarkerRenewalInterval, () => DateTime.UtcNow)
+        {
+        }
+
+        internal ExtensionBundleManager(
+            ExtensionBundleOptions options,
+            IEnvironment environment,
+            ILoggerFactory loggerFactory,
+            FunctionsHostingConfigOptions configOption,
+            IHttpClientFactory httpClientFactory,
+            TimeSpan markerRenewalInterval,
+            Func<DateTime> utcNowProvider)
         {
             _environment = environment ?? throw new ArgumentNullException(nameof(environment));
             _logger = loggerFactory.CreateLogger<ExtensionBundleManager>() ?? throw new ArgumentNullException(nameof(loggerFactory));
@@ -42,6 +64,8 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
             _cdnUri = _environment.GetEnvironmentVariable(EnvironmentSettingNames.ExtensionBundleSourceUri) ?? ScriptConstants.ExtensionBundleDefaultSourceUri;
             _platformReleaseChannel = _environment.GetEnvironmentVariable(EnvironmentSettingNames.AntaresPlatformReleaseChannel) ?? ScriptConstants.LatestPlatformChannelNameUpper;
             _httpClientFactory = httpClientFactory ?? throw new ArgumentNullException(nameof(httpClientFactory));
+            _markerRenewalInterval = markerRenewalInterval;
+            _utcNowProvider = utcNowProvider ?? throw new ArgumentNullException(nameof(utcNowProvider));
         }
 
         public async Task<ExtensionBundleDetails> GetExtensionBundleDetails()
@@ -143,6 +167,16 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
                         bundleMetatdataFile = Path.Combine(bundlePath, ScriptConstants.ExtensionBundleMetadataFile);
                         if (!string.IsNullOrEmpty(bundleMetatdataFile) && FileUtility.FileExists(bundleMetatdataFile))
                         {
+                            if (!string.IsNullOrEmpty(_options.DownloadPath) &&
+                                string.Equals(path, _options.DownloadPath, StringComparison.OrdinalIgnoreCase))
+                            {
+                                if (!TryActivateDownloadedBundle(bundlePath, bundleMetatdataFile))
+                                {
+                                    bundlePath = null;
+                                    continue;
+                                }
+                            }
+
                             _logger.ExtensionBundleFound(bundlePath);
                             break;
                         }
@@ -160,7 +194,7 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
         {
             string bundleMetatdataFile = Path.Combine(_options.DownloadPath, version, ScriptConstants.ExtensionBundleMetadataFile);
             string bundlePath = Path.Combine(_options.DownloadPath, version);
-            if (FileUtility.FileExists(bundleMetatdataFile))
+            if (FileUtility.FileExists(bundleMetatdataFile) && TryActivateDownloadedBundle(bundlePath, bundleMetatdataFile))
             {
                 _logger.LogInformation($"Skipping bundle download since it already exists at path {bundlePath}");
                 return bundlePath;
@@ -183,7 +217,210 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
                 ZipFile.ExtractToDirectory(zipFilePath, bundlePath);
                 _logger.ZipExtractionComplete();
             }
-            return FileUtility.FileExists(bundleMetatdataFile) ? bundlePath : null;
+
+            if (FileUtility.FileExists(bundleMetatdataFile))
+            {
+                TryActivateDownloadedBundle(bundlePath, bundleMetatdataFile);
+                return bundlePath;
+            }
+
+            return null;
+        }
+
+        internal static string GetBundleVersionLockPath(string versionDirectory)
+        {
+            string parentDirectory = Path.GetDirectoryName(versionDirectory);
+            string versionName = Path.GetFileName(versionDirectory);
+            if (string.IsNullOrEmpty(parentDirectory) || string.IsNullOrEmpty(versionName))
+            {
+                return null;
+            }
+
+            return Path.Combine(parentDirectory, $".{versionName}.lock");
+        }
+
+        internal static bool TryAcquireBundleVersionLock(string versionDirectory, out Stream lockStream)
+        {
+            lockStream = null;
+            string lockPath = GetBundleVersionLockPath(versionDirectory);
+            if (string.IsNullOrEmpty(lockPath))
+            {
+                return false;
+            }
+
+            try
+            {
+                lockStream = FileUtility.Instance.File.Open(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is DirectoryNotFoundException)
+            {
+                return false;
+            }
+        }
+
+        private static bool TryAcquireBundleVersionLockWithRetry(string versionDirectory, out Stream lockStream)
+        {
+            for (int attempt = 0; attempt < LockRetryCount; attempt++)
+            {
+                if (TryAcquireBundleVersionLock(versionDirectory, out lockStream))
+                {
+                    return true;
+                }
+
+                if (attempt + 1 < LockRetryCount)
+                {
+                    Thread.Sleep(LockRetryDelayMs);
+                }
+            }
+
+            lockStream = null;
+            return false;
+        }
+
+        private bool TryActivateDownloadedBundle(string bundlePath, string bundleMetadataFile)
+        {
+            if (TryAcquireBundleVersionLockWithRetry(bundlePath, out Stream lockStream))
+            {
+                using (lockStream)
+                {
+                    if (!FileUtility.FileExists(bundleMetadataFile))
+                    {
+                        return false;
+                    }
+
+                    TouchLastUsedMarkerCore(bundlePath);
+                }
+            }
+            else
+            {
+                if (!FileUtility.FileExists(bundleMetadataFile))
+                {
+                    return false;
+                }
+
+                TouchLastUsedMarkerCore(bundlePath);
+            }
+
+            SetActiveDownloadedBundle(bundlePath);
+            return true;
+        }
+
+        private void SetActiveDownloadedBundle(string bundlePath)
+        {
+            lock (_activeBundleSync)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _activeDownloadedBundlePath = bundlePath;
+
+                if (_markerRenewalInterval > TimeSpan.Zero && _markerRenewalTimer == null)
+                {
+                    _markerRenewalTimer = new Timer(OnRenewActiveBundleMarker, null, _markerRenewalInterval, _markerRenewalInterval);
+                }
+            }
+        }
+
+        private void OnRenewActiveBundleMarker(object state)
+        {
+            string activePath;
+            lock (_activeBundleSync)
+            {
+                if (_disposed || string.IsNullOrEmpty(_activeDownloadedBundlePath))
+                {
+                    return;
+                }
+
+                activePath = _activeDownloadedBundlePath;
+            }
+
+            string metadataPath = Path.Combine(activePath, ScriptConstants.ExtensionBundleMetadataFile);
+            if (TryAcquireBundleVersionLockWithRetry(activePath, out Stream lockStream))
+            {
+                using (lockStream)
+                {
+                    if (FileUtility.FileExists(metadataPath))
+                    {
+                        TouchLastUsedMarkerCore(activePath);
+                    }
+                }
+            }
+        }
+
+        internal void TouchLastUsedMarker(string bundlePath)
+        {
+            if (TryAcquireBundleVersionLockWithRetry(bundlePath, out Stream lockStream))
+            {
+                using (lockStream)
+                {
+                    TouchLastUsedMarkerCore(bundlePath);
+                }
+            }
+            else
+            {
+                TouchLastUsedMarkerCore(bundlePath);
+            }
+        }
+
+        private void TouchLastUsedMarkerCore(string bundlePath)
+        {
+            try
+            {
+                string markerPath = Path.Combine(bundlePath, ScriptConstants.ExtensionBundleLastUsedFileName);
+                DateTime utcNow = _utcNowProvider();
+
+                if (FileUtility.Instance.File.Exists(markerPath))
+                {
+                    DateTime lastWriteUtc = FileUtility.Instance.File.GetLastWriteTimeUtc(markerPath);
+                    if (utcNow - lastWriteUtc < TimeSpan.FromHours(1))
+                    {
+                        return;
+                    }
+
+                    FileUtility.Instance.File.SetLastWriteTimeUtc(markerPath, utcNow);
+                }
+                else
+                {
+                    using (FileUtility.Instance.File.Open(markerPath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+                    {
+                    }
+
+                    FileUtility.Instance.File.SetLastWriteTimeUtc(markerPath, utcNow);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.ErrorUpdatingLastUsedMarker(ex, bundlePath);
+            }
+        }
+
+        public void Dispose()
+        {
+            Dispose(true);
+            GC.SuppressFinalize(this);
+        }
+
+        protected virtual void Dispose(bool disposing)
+        {
+            if (!disposing)
+            {
+                return;
+            }
+
+            lock (_activeBundleSync)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _disposed = true;
+                _markerRenewalTimer?.Dispose();
+                _markerRenewalTimer = null;
+            }
         }
 
         private string GetBundleFlavorForCurrentEnvironment()

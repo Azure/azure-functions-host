@@ -128,6 +128,7 @@ namespace Microsoft.Azure.WebJobs.Script
         public const string EnableCorsConfiguration = "FUNCTIONS_ENABLE_CORS_CONFIGURATION";
 
         public const string ExtensionBundleSourceUri = "FUNCTIONS_EXTENSIONBUNDLE_SOURCE_URI";
+        public const string ExtensionBundleCleanupDisabled = "FUNCTIONS_EXTENSIONBUNDLE_CLEANUP_DISABLED";
 
         public const string LinuxNodeIpAddress = "Fabric_NodeIPOrFQDN";
         public const string AzureWebJobsKubernetesSecretName = "AzureWebJobsKubernetesSecretName";

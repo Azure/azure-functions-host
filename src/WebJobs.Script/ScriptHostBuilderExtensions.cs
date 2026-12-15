@@ -224,6 +224,7 @@ namespace Microsoft.Azure.WebJobs.Script
 
                     // Add more validators as needed
                     services.AddHostedService<FunctionAppValidationService>();
+                    services.AddHostedService<ExtensionBundleCleanupService>();
                 }
 
                 services.AddSingleton<ExternalConfigurationStartupValidator>();
