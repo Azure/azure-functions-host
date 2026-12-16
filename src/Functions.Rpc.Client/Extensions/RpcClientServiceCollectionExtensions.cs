@@ -4,6 +4,7 @@
 using System;
 using System.Linq;
 using Azure.Functions.Rpc.Client;
+using Microsoft.Azure.WebJobs.Host.Listeners;
 using Microsoft.Azure.WebJobs.Script;
 using Microsoft.Azure.WebJobs.Script.Configuration;
 using Microsoft.Azure.WebJobs.Script.ExtensionBundle;
@@ -95,7 +96,8 @@ public static class RpcClientServiceCollectionExtensions
     }
 
     /// <summary>
-    /// Adds Client services owned by one ScriptHost child container while borrowing the root-owned channel registry.
+    /// Adds Client services owned by one ScriptHost child container, including worker-gated trigger listeners, while borrowing
+    /// the root-owned channel registry.
     /// </summary>
     /// <param name="services">The service collection to update.</param>
     /// <param name="rootServiceProvider">The root provider that owns the Client channel registry.</param>
@@ -127,6 +129,8 @@ public static class RpcClientServiceCollectionExtensions
         services.AddRpcScriptHostCoreServices();
         services.Configure<FunctionMetadataOptions>(options => options.UseWorkerRuntimeFromMetadata = true);
         services.UseGroupNeutralFunctionListeners();
+        services.AddSingleton<WorkerGatedListenerManager>();
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IListenerDecorator, WorkerGatedListenerDecorator>());
 
         return services;
     }
