@@ -519,6 +519,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Managment
             const string prefix = "\u00e9";
             SetHttpTriggerRoute(prefix);
             var baseline = await _functionsSyncManager.GetTriggersAsync();
+            ResetMockFileSystem();
             int size = ScriptConstants.MaxTriggersStringLength + bytesOverLimit;
             SetHttpTriggerRoute(prefix + new string('x', size - Encoding.UTF8.GetByteCount(baseline.Content)));
 
