@@ -42,6 +42,14 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
             }
         }
 
+        public enum WorkflowsCdnMode
+        {
+            Available,
+            IndexNotFound,
+            ZipNotFound,
+            Throws
+        }
+
         [Fact]
         public void TryLocateExtensionBundle_BundleDoesNotMatch_ReturnsFalse()
         {
@@ -418,7 +426,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
         [InlineData("1.199.0", "1.194.47")] // cap not on disk: highest version at or below the cap
         [InlineData("1.100.0.16", "1.100.0.16")] // four-part versions
         [InlineData("1.300.0", "1.200.12")] // cap above every version
-        [InlineData("1.0.0", "1.200.12")] // no version at or below the cap: cap ignored
+        [InlineData("1.0.0", null)] // no version at or below the cap in this list: caller tries the next location
         [InlineData("not-a-version", "1.200.12")] // invalid cap: cap ignored
         public void LimitMaxVersion_WorkflowsBundle(string hostConfigVersion, string expectedVersion)
         {
@@ -475,6 +483,94 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
 
             hostingConfiguration.Features.Remove(ScriptConstants.MaximumWorkflowsBundleV1Version);
             Assert.Equal("1.200.12", workflowsManager.FindBestVersionMatch(VersionRange.Parse("[1.*, 2.0.0)"), GetWorkflowsVersionsList(), ScriptConstants.WorkFlowExtensionBundleId, hostingConfiguration));
+        }
+
+        [Fact]
+        public async Task WorkflowsCap_NotMetInProbingPath_UsesDownloadCache()
+        {
+            using var root = new WorkflowsBundleFolders();
+            root.AddVersions(root.ProbingPath, "1.199.0", "1.200.12");
+            root.AddVersions(root.DownloadPath, "1.194.47");
+            var cdn = new WorkflowsCdnHandler(WorkflowsCdnMode.Available, "1.194.47", "1.200.12");
+
+            var manager = GetWorkflowsBundleManager(root, "1.194.47", cdn);
+            string path = await manager.GetExtensionBundlePath(new HttpClient(cdn));
+
+            Assert.Equal(Path.Combine(root.DownloadPath, "1.194.47"), path);
+            Assert.Equal(0, cdn.RequestCount);
+        }
+
+        [Fact]
+        public async Task WorkflowsCap_NotMetLocally_DownloadsCappedVersionFromCdn()
+        {
+            using var root = new WorkflowsBundleFolders();
+            root.AddVersions(root.ProbingPath, "1.200.12");
+            var cdn = new WorkflowsCdnHandler(WorkflowsCdnMode.Available, "1.194.31", "1.194.47", "1.200.12");
+
+            var manager = GetWorkflowsBundleManager(root, "1.194.47", cdn);
+            string path = await manager.GetExtensionBundlePath(new HttpClient(cdn));
+
+            Assert.Equal(Path.Combine(root.DownloadPath, "1.194.47"), path);
+            Assert.True(File.Exists(Path.Combine(path, ScriptConstants.ExtensionBundleMetadataFile)));
+        }
+
+        [Theory]
+        [InlineData(WorkflowsCdnMode.IndexNotFound)]
+        [InlineData(WorkflowsCdnMode.Throws)]
+        [InlineData(WorkflowsCdnMode.ZipNotFound)]
+        public async Task WorkflowsCap_NotMetAnywhere_UsesUncappedLocalBundle(WorkflowsCdnMode mode)
+        {
+            using var root = new WorkflowsBundleFolders();
+            root.AddVersions(root.ProbingPath, "1.194.47", "1.200.12");
+            var cdn = new WorkflowsCdnHandler(mode, "1.0.0", "1.200.12");
+
+            var manager = GetWorkflowsBundleManager(root, "1.0.0", cdn);
+            string path = await manager.GetExtensionBundlePath(new HttpClient(cdn));
+
+            Assert.Equal(Path.Combine(root.ProbingPath, "1.200.12"), path);
+        }
+
+        [Theory]
+        [InlineData(WorkflowsCdnMode.IndexNotFound)]
+        [InlineData(WorkflowsCdnMode.Throws)]
+        public async Task WorkflowsCap_NotMetAnywhere_DetailsReportUncappedVersion(WorkflowsCdnMode mode)
+        {
+            using var root = new WorkflowsBundleFolders();
+            root.AddVersions(root.ProbingPath, "1.200.12");
+            var cdn = new WorkflowsCdnHandler(mode, "1.200.12");
+
+            var manager = GetWorkflowsBundleManager(root, "1.0.0", cdn);
+            var details = await manager.GetExtensionBundleDetails();
+
+            Assert.Equal("1.200.12", details.Version);
+        }
+
+        [Theory]
+        [InlineData(null, "1.200.12")]
+        [InlineData("1.194.47", "1.194.47")]
+        [InlineData("not-a-version", "1.200.12")]
+        public async Task WorkflowsCap_MetInProbingPath_DoesNotCallCdn(string cap, string expectedVersion)
+        {
+            using var root = new WorkflowsBundleFolders();
+            root.AddVersions(root.ProbingPath, "1.194.31", "1.194.47", "1.200.12");
+            var cdn = new WorkflowsCdnHandler(WorkflowsCdnMode.Throws);
+
+            var manager = GetWorkflowsBundleManager(root, cap, cdn);
+            string path = await manager.GetExtensionBundlePath(new HttpClient(cdn));
+
+            Assert.Equal(Path.Combine(root.ProbingPath, expectedVersion), path);
+            Assert.Equal(0, cdn.RequestCount);
+        }
+
+        [Fact]
+        public async Task NoWorkflowsCap_CdnFailure_StillThrows()
+        {
+            // Without a cap the CDN error handling is unchanged: nothing local matches, so the CDN error surfaces.
+            using var root = new WorkflowsBundleFolders();
+            var cdn = new WorkflowsCdnHandler(WorkflowsCdnMode.Throws);
+
+            var manager = GetWorkflowsBundleManager(root, null, cdn);
+            await Assert.ThrowsAsync<HttpRequestException>(() => manager.GetExtensionBundlePath(new HttpClient(cdn)));
         }
 
         [Theory]
@@ -785,6 +881,28 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
             return new List<string>() { "1.194.31", "1.200.12", "1.100.0.16", "1.194.47", "2.0.0" };
         }
 
+        private ExtensionBundleManager GetWorkflowsBundleManager(WorkflowsBundleFolders folders, string cap, HttpMessageHandler cdn)
+        {
+            var options = new ExtensionBundleOptions
+            {
+                Id = ScriptConstants.WorkFlowExtensionBundleId,
+                Version = VersionRange.Parse("[1.*, 2.0.0)", true),
+                DownloadPath = folders.DownloadPath
+            };
+            options.ProbingPaths.Add(folders.ProbingPath);
+
+            var hostingConfiguration = new FunctionsHostingConfigOptions();
+            if (cap is not null)
+            {
+                hostingConfiguration.Features.Add(ScriptConstants.MaximumWorkflowsBundleV1Version, cap);
+            }
+
+            var httpClientFactory = new Mock<IHttpClientFactory>();
+            httpClientFactory.Setup(f => f.CreateClient(It.IsAny<string>())).Returns(() => new HttpClient(cdn, disposeHandler: false));
+
+            return new ExtensionBundleManager(options, GetTestAppServiceEnvironment(), MockNullLoggerFactory.CreateLoggerFactory(), hostingConfiguration, httpClientFactory.Object);
+        }
+
         private Mock<ILogger> GetVerifiableMockLogger(string stringToVerify, LogLevel logLevel)
         {
             var mockLogger = new Mock<ILogger>();
@@ -1053,6 +1171,95 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
             public ILogger CreateLogger(string categoryName) => logger;
 
             public void Dispose() { }
+        }
+
+        // Real temp folders for a probing path and a download cache, so the probing loop runs against the file system.
+        private sealed class WorkflowsBundleFolders : IDisposable
+        {
+            private readonly string _root = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+
+            public WorkflowsBundleFolders()
+            {
+                ProbingPath = Path.Combine(_root, "FuncExtensionBundles", ScriptConstants.WorkFlowExtensionBundleId);
+                DownloadPath = Path.Combine(_root, "data", ScriptConstants.WorkFlowExtensionBundleId);
+                Directory.CreateDirectory(ProbingPath);
+                Directory.CreateDirectory(DownloadPath);
+            }
+
+            public string ProbingPath { get; }
+
+            public string DownloadPath { get; }
+
+            public void AddVersions(string path, params string[] versions)
+            {
+                foreach (string version in versions)
+                {
+                    Directory.CreateDirectory(Path.Combine(path, version));
+                    File.WriteAllText(Path.Combine(path, version, ScriptConstants.ExtensionBundleMetadataFile), "{}");
+                }
+            }
+
+            public void Dispose()
+            {
+                if (Directory.Exists(_root))
+                {
+                    Directory.Delete(_root, recursive: true);
+                }
+            }
+        }
+
+        // Serves the workflows bundle index and zips, or fails in the requested way.
+        private sealed class WorkflowsCdnHandler : HttpMessageHandler
+        {
+            private readonly WorkflowsCdnMode _mode;
+            private readonly string[] _versions;
+            private int _requestCount;
+
+            public WorkflowsCdnHandler(WorkflowsCdnMode mode, params string[] versions)
+            {
+                _mode = mode;
+                _versions = versions;
+            }
+
+            public int RequestCount => _requestCount;
+
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                Interlocked.Increment(ref _requestCount);
+                if (_mode == WorkflowsCdnMode.Throws)
+                {
+                    throw new HttpRequestException("CDN unavailable");
+                }
+
+                string path = request.RequestUri.AbsolutePath;
+                if (path.EndsWith(ScriptConstants.ExtensionBundleVersionIndexFile))
+                {
+                    return Task.FromResult(_mode == WorkflowsCdnMode.IndexNotFound
+                        ? new HttpResponseMessage(HttpStatusCode.NotFound)
+                        : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("[" + string.Join(",", _versions.Select(v => $"\"{v}\"")) + "]") });
+                }
+
+                if (_mode == WorkflowsCdnMode.Available
+                    && _versions.Any(v => path.Contains($"{ScriptConstants.WorkFlowExtensionBundleId}.{v}_")))
+                {
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(CreateBundleZip()) });
+                }
+
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            }
+
+            private static byte[] CreateBundleZip()
+            {
+                using var stream = new MemoryStream();
+                using (var archive = new ZipArchive(stream, ZipArchiveMode.Create, leaveOpen: true))
+                {
+                    var entry = archive.CreateEntry(ScriptConstants.ExtensionBundleMetadataFile);
+                    using var writer = new StreamWriter(entry.Open());
+                    writer.Write("{}");
+                }
+
+                return stream.ToArray();
+            }
         }
     }
 }
