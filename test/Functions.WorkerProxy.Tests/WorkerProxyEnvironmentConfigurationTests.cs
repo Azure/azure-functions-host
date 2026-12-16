@@ -50,6 +50,7 @@ public class WorkerProxyEnvironmentConfigurationTests
         using EnvironmentVariableScope workerGrpcPort = new("WORKERPROXY__WORKERGRPCPORT", "0");
         using EnvironmentVariableScope httpPort = new("WORKERPROXY__HTTPPORT", "0");
         using EnvironmentVariableScope podName = new("WEBSITE_POD_NAME", "environment-worker-pod");
+        using EnvironmentVariableScope containerKey = new(ManagementTokenTestData.KeySetting, ManagementTokenTestData.Key);
         using EnvironmentVariableScope urls = new("ASPNETCORE_URLS", $"http://127.0.0.1:{ambientPort}");
         using EnvironmentVariableScope dotnetSetting = new("DOTNET_WORKER_PROXY_TEST_SETTING", "preserved");
         await using WebApplication app = WorkerProxyApplication.Build([]);

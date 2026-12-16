@@ -13,6 +13,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Azure.Functions.Mtls.Tests;
 using Azure.Functions.Rpc.Client;
+using Azure.Functions.WorkerProxy.Tests;
 using Grpc.Net.Client;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.Azure.WebJobs.Script;
@@ -48,6 +49,7 @@ public sealed class WorkerLinkTransportIntegrationTests
         await using WebApplication proxy = ProxyApplication.Build(
         [
             "--WEBSITE_POD_NAME", "worker-proxy-test",
+            "--CONTAINER_ENCRYPTION_KEY", ManagementTokenTestData.Key,
             "--WorkerProxy:ManagementPort", "0",
             "--WorkerProxy:RuntimeGrpcPort", "0",
             "--WorkerProxy:WorkerGrpcPort", "0",
@@ -58,6 +60,7 @@ public sealed class WorkerLinkTransportIntegrationTests
         ProxyEndpoints endpoints = proxy.Services.GetRequiredService<ProxyEndpoints>();
         TestMtlsPair pair = TestRegionalCa.DefaultPair;
         using HttpClient management = new() { BaseAddress = Loopback(endpoints.GetManagementAddress()) };
+        management.DefaultRequestHeaders.Add(ManagementTokenTestData.HeaderName, ManagementTokenTestData.Create("worker-proxy-test"));
         using HttpResponseMessage assignment = await HttpClientJsonExtensions.PutAsJsonAsync(management, "/admin/worker/assignment", new
         {
             startupMode = "Preconfigured",
@@ -167,6 +170,7 @@ public sealed class WorkerLinkTransportIntegrationTests
         await using WebApplication proxy = ProxyApplication.Build(
         [
             "--WEBSITE_POD_NAME", "worker-schemeless-test",
+            "--CONTAINER_ENCRYPTION_KEY", ManagementTokenTestData.Key,
             "--WorkerProxy:ManagementPort", "0",
             "--WorkerProxy:RuntimeGrpcPort", "0",
             "--WorkerProxy:WorkerGrpcPort", "0",
@@ -177,6 +181,7 @@ public sealed class WorkerLinkTransportIntegrationTests
         ProxyEndpoints endpoints = proxy.Services.GetRequiredService<ProxyEndpoints>();
         TestMtlsPair pair = TestRegionalCa.DefaultPair;
         using HttpClient management = new() { BaseAddress = Loopback(endpoints.GetManagementAddress()) };
+        management.DefaultRequestHeaders.Add(ManagementTokenTestData.HeaderName, ManagementTokenTestData.Create("worker-schemeless-test"));
         using HttpResponseMessage assignment = await HttpClientJsonExtensions.PutAsJsonAsync(management, "/admin/worker/assignment", new
         {
             startupMode = "Preconfigured",

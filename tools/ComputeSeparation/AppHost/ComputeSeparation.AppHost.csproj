@@ -22,6 +22,10 @@
 
   <ItemGroup>
     <Compile Include="..\LocalMtlsAuthority.cs" Link="LocalMtlsAuthority.cs" />
+    <Compile Include="..\ManagementToken.cs" Link="ManagementToken.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\..\..\src\Functions.Host\Functions.Host.csproj" />
     <ProjectReference Include="..\..\..\src\Functions.WorkerProxy\Functions.WorkerProxy.csproj" />
     <ProjectReference Include="..\FakePlatform\FakePlatform.csproj" />

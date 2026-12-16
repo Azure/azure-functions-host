@@ -50,6 +50,8 @@ if (multipleWorkers && (useContainers || autoLink))
 
 string workerId = builder.Configuration["ComputeSeparation:WorkerId"] ?? $"aspire-{Guid.NewGuid():N}";
 string podName = builder.Configuration["ComputeSeparation:PodName"] ?? "worker-pod-1";
+// Each WorkerProxy validates platform management requests with its own container key.
+string workerProxyKey = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
 using HarnessRunDirectory? runDirectory = useContainers ? null : new();
 string repositoryRoot = Path.GetFullPath(Path.Combine(builder.AppHostDirectory, "..", "..", ".."));
 await using ContainerTopology? topology = useContainers ? new(repositoryRoot) : null;
@@ -91,6 +93,7 @@ if (topology is not null)
         .WithEnvironment("COMPUTE_NETWORK_NAME", topology.NetworkName)
         .WithEnvironment("WORKER_PROXY_ALIAS", topology.ProxyAlias)
         .WithEnvironment("WORKER_POD_NAME", podName)
+        .WithEnvironment("WORKER_PROXY_CONTAINER_KEY", workerProxyKey)
         .WithEnvironment("WORKER_ID", workerId)
         .WithEnvironment("WORKER_REQUEST_ID", Guid.NewGuid().ToString())
         .WithEnvironment(ComposeSession.ProjectNameVariable, topology.WorkerPod.ProjectName)
@@ -207,6 +210,7 @@ else
             ? builder.Configuration["ComputeSeparation:SecondWorker:WorkerId"] ?? $"aspire-{Guid.NewGuid():N}"
             : workerId;
         string workerPodName = secondWorker ? "worker-pod-2" : podName;
+        string containerKey = secondWorker ? Convert.ToHexString(RandomNumberGenerator.GetBytes(32)) : workerProxyKey;
         IResourceBuilder<ProjectResource> proxy = builder.AddProject<Projects.Functions_WorkerProxy>(proxyName, launchProfileName: null)
             .WithHttpEndpoint(targetPort: GetOptionalPort(builder.Configuration, $"{configurationPrefix}:ManagementPort"), name: ManagementEndpointName)
             .WithHttpsEndpoint(targetPort: GetOptionalPort(builder.Configuration, $"{configurationPrefix}:RuntimeGrpcPort"), name: RuntimeGrpcEndpointName)
@@ -218,6 +222,7 @@ else
         {
             // Each proxy represents a separate pod, with its own worker connection and runtime-facing endpoints.
             context.EnvironmentVariables["WEBSITE_POD_NAME"] = workerPodName;
+            context.EnvironmentVariables["CONTAINER_ENCRYPTION_KEY"] = containerKey;
             context.EnvironmentVariables["WORKERPROXY__MANAGEMENTPORT"] =
                 proxy.GetEndpoint(ManagementEndpointName).Property(EndpointProperty.TargetPort);
             context.EnvironmentVariables["WORKERPROXY__RUNTIMEGRPCPORT"] =
@@ -272,7 +277,9 @@ else
             .WithEnvironment($"FakePlatform__WorkerProxies__{index}__ManagementUri", proxy.GetEndpoint(ManagementEndpointName))
             .WithEnvironment($"FakePlatform__WorkerProxies__{index}__HttpProxyEndpoint", proxy.GetEndpoint(HttpEndpointName))
             .WithEnvironment($"FakePlatform__WorkerProxies__{index}__WorkerGrpcEndpoint", proxy.GetEndpoint(RuntimeGrpcEndpointName))
-            .WithEnvironment($"FakePlatform__WorkerProxies__{index}__WorkerId", linkedWorkerId);
+            .WithEnvironment($"FakePlatform__WorkerProxies__{index}__WorkerId", linkedWorkerId)
+            .WithEnvironment($"FakePlatform__WorkerProxies__{index}__PodName", workerPodName)
+            .WithEnvironment($"FakePlatform__WorkerProxies__{index}__ContainerEncryptionKey", containerKey);
 
         return proxy;
     }
@@ -287,6 +294,8 @@ if (autoLink)
         workerHttpEndpoint,
         platformEndpoint,
         workerId,
+        podName,
+        workerProxyKey,
         HostContainerName,
         hostEncryptionKey,
         dependencies,

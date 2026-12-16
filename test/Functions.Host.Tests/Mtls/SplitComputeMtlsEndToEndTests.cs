@@ -23,6 +23,7 @@ using Azure.Functions.Host.Models;
 using Azure.Functions.Host.WorkerLink;
 using Azure.Functions.Mtls.Tests;
 using Azure.Functions.Rpc.Client;
+using Azure.Functions.WorkerProxy.Tests;
 using Grpc.Net.Client;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -236,6 +237,7 @@ public sealed class SplitComputeMtlsEndToEndTests
         await using WebApplication proxy = ProxyApplication.Build(
         [
             "--WEBSITE_POD_NAME", "worker-negative-test",
+            "--CONTAINER_ENCRYPTION_KEY", ManagementTokenTestData.Key,
             "--WorkerProxy:ManagementPort", "0",
             "--WorkerProxy:RuntimeGrpcPort", "0",
             "--WorkerProxy:WorkerGrpcPort", "0",
@@ -247,6 +249,7 @@ public sealed class SplitComputeMtlsEndToEndTests
         ProxyEndpoints endpoints = proxy.Services.GetRequiredService<ProxyEndpoints>();
 
         using HttpClient management = new() { BaseAddress = Loopback(endpoints.GetManagementAddress()) };
+        management.DefaultRequestHeaders.Add(ManagementTokenTestData.HeaderName, ManagementTokenTestData.Create("worker-negative-test"));
         using HttpResponseMessage assignResponse = await HttpClientJsonExtensions.PutAsJsonAsync(management, "/admin/worker/assignment", new
         {
             startupMode = "Preconfigured",
@@ -306,6 +309,7 @@ public sealed class SplitComputeMtlsEndToEndTests
         await using WebApplication proxy = ProxyApplication.Build(
         [
             "--WEBSITE_POD_NAME", "worker-plain-nocert-test",
+            "--CONTAINER_ENCRYPTION_KEY", ManagementTokenTestData.Key,
             "--WorkerProxy:ManagementPort", "0",
             "--WorkerProxy:RuntimeGrpcPort", "0",
             "--WorkerProxy:WorkerGrpcPort", "0",
@@ -332,6 +336,7 @@ public sealed class SplitComputeMtlsEndToEndTests
 
         // Now assign WorkerProxy.
         using HttpClient management = new() { BaseAddress = Loopback(endpoints.GetManagementAddress()) };
+        management.DefaultRequestHeaders.Add(ManagementTokenTestData.HeaderName, ManagementTokenTestData.Create("worker-plain-nocert-test"));
         using HttpResponseMessage assigned = await HttpClientJsonExtensions.PutAsJsonAsync(management, "/admin/worker/assignment", new
         {
             startupMode = "Preconfigured",
@@ -662,6 +667,7 @@ public sealed class SplitComputeMtlsEndToEndTests
         List<string> proxyArgs =
         [
             "--WEBSITE_POD_NAME", "worker-mtls-e2e",
+            "--CONTAINER_ENCRYPTION_KEY", ManagementTokenTestData.Key,
             "--WorkerProxy:ManagementPort", "0",
             "--WorkerProxy:RuntimeGrpcPort", "0",
             "--WorkerProxy:WorkerGrpcPort", "0",
@@ -684,6 +690,7 @@ public sealed class SplitComputeMtlsEndToEndTests
         Uri httpsHttpEndpoint = Loopback(endpoints.GetHttpAddress());
 
         using HttpClient management = new() { BaseAddress = Loopback(endpoints.GetManagementAddress()) };
+        management.DefaultRequestHeaders.Add(ManagementTokenTestData.HeaderName, ManagementTokenTestData.Create("worker-mtls-e2e"));
         Dictionary<string, string> workerEnv = verifyEarlyTokenProxy
             ? new Dictionary<string, string> { ["IDENTITY_HEADER"] = LocalTokenSecret }
             : [];

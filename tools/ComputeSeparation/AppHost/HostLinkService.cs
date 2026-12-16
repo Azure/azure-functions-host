@@ -25,6 +25,8 @@ internal sealed partial class HostLinkService(
     ReferenceExpression proxyHttpEndpoint,
     EndpointReference? platformEndpoint,
     string workerId,
+    string workerPodName,
+    string workerProxyKey,
     string runtimePodName,
     string? hostEncryptionKey,
     string[] dependencies,
@@ -167,7 +169,7 @@ internal sealed partial class HostLinkService(
         {
             Content = JsonContent.Create(new { encryptedContext = LocalMtlsAuthority.EncryptAssignmentContext(key, context) }),
         };
-        request.Headers.Authorization = new("Bearer", LocalMtlsAuthority.CreateAdminToken(key, runtimePodName));
+        request.Headers.Authorization = new("Bearer", ManagementToken.Create(key, ManagementToken.AppServiceIssuer, runtimePodName));
 
         using HttpResponseMessage response = await client.SendAsync(request, cancellationToken);
         await EnsureSuccessAsync("The Host rejected specialization for", response, cancellationToken);
@@ -181,6 +183,8 @@ internal sealed partial class HostLinkService(
             ?? throw new InvalidOperationException("The WorkerProxy HTTP endpoint was not allocated.");
         Uri proxyHttpUri = new(proxyHttpAddress);
         using HttpClient client = new() { BaseAddress = new Uri(proxyAddress), Timeout = Timeout.InfiniteTimeSpan };
+        client.DefaultRequestHeaders.Add(ManagementToken.HeaderName,
+            ManagementToken.Create(Convert.FromHexString(workerProxyKey), ManagementToken.LegionIssuer, workerPodName));
         var assignment = new
         {
             startupMode = "Preconfigured",

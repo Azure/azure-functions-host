@@ -1,12 +1,10 @@
 // Copyright (c) .NET Foundation. All rights reserved.
 // Licensed under the MIT License. See License.txt in the project root for license information.
 
-using System.Buffers.Text;
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
-using System.Text.Json;
 
 namespace Azure.Functions.ComputeSeparation;
 
@@ -60,21 +58,6 @@ internal sealed class LocalMtlsAuthority : IDisposable
         byte[] cipherText = aes.EncryptCbc(Encoding.UTF8.GetBytes(value), aes.IV);
 
         return $"{Convert.ToBase64String(aes.IV)}.{Convert.ToBase64String(cipherText)}";
-    }
-
-    // Creates a short-lived token the Host accepts for admin requests: a JWT signed (HS256) with the shared key.
-    public static string CreateAdminToken(byte[] key, string hostContainerName)
-    {
-        string header = Base64Url.EncodeToString("""{"alg":"HS256","typ":"JWT"}"""u8);
-        string payload = Base64Url.EncodeToString(JsonSerializer.SerializeToUtf8Bytes(new
-        {
-            iss = "https://appservice.core.azurewebsites.net",
-            aud = hostContainerName,
-            exp = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeSeconds(),
-        }));
-        string signature = Base64Url.EncodeToString(HMACSHA256.HashData(key, Encoding.ASCII.GetBytes($"{header}.{payload}")));
-
-        return $"{header}.{payload}.{signature}";
     }
 
     public void Dispose()

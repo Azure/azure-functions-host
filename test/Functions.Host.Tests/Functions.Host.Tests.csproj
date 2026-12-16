@@ -36,6 +36,7 @@
     <Compile Include="..\Functions.Rpc.Client.Tests\Mtls\TestRegionalCa.cs" Link="Mtls\TestRegionalCa.cs" />
     <ProjectReference Include="..\..\src\Functions.Host\Functions.Host.csproj" />
     <ProjectReference Include="..\..\src\Functions.WorkerProxy\Functions.WorkerProxy.csproj" Aliases="WorkerProxy" />
+    <Compile Include="..\Functions.WorkerProxy.Tests\ManagementTokenTestData.cs" Link="ManagementTokenTestData.cs" />
   </ItemGroup>
 
 </Project>

@@ -13,6 +13,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 
 namespace Azure.Functions.WorkerProxy.Tests;
 
@@ -30,6 +31,7 @@ internal sealed class WorkerProxyWebApplicationFactory : WebApplicationFactory<g
     {
         Dictionary<string, string?> values = configurationValues is null ? [] : new Dictionary<string, string?>(configurationValues);
         values.TryAdd("WEBSITE_POD_NAME", "test-worker-pod");
+        values.TryAdd(ManagementTokenTestData.KeySetting, ManagementTokenTestData.Key);
         values.TryAdd($"{WorkerProxyOptions.SectionName}:{nameof(WorkerProxyOptions.ManagementPort)}", "0");
         values.TryAdd($"{WorkerProxyOptions.SectionName}:{nameof(WorkerProxyOptions.RuntimeGrpcPort)}", "0");
         values.TryAdd($"{WorkerProxyOptions.SectionName}:{nameof(WorkerProxyOptions.WorkerGrpcPort)}", "0");
@@ -52,11 +54,21 @@ internal sealed class WorkerProxyWebApplicationFactory : WebApplicationFactory<g
         builder.ConfigureServices(services => _configureServices?.Invoke(services));
     }
 
-    public HttpClient CreateWorkerProxyClient()
+    public HttpClient CreateWorkerProxyClient(bool authenticate = true)
     {
         EnsureAssignedIfConfigured();
-        return new HttpClient { BaseAddress = NormalizeAddress(GetEndpoints().GetManagementAddress()) };
+        HttpClient client = new() { BaseAddress = NormalizeAddress(GetEndpoints().GetManagementAddress()) };
+        if (authenticate)
+        {
+            client.DefaultRequestHeaders.Add(ManagementTokenTestData.HeaderName, CreateSiteToken());
+        }
+
+        return client;
     }
+
+    public string CreateSiteToken() => ManagementTokenTestData.Create(
+        Services.GetRequiredService<IOptions<WorkerProxyOptions>>().Value.PodName,
+        _configurationValues[ManagementTokenTestData.KeySetting]);
 
     public Uri GetFunctionRpcAddress(FunctionRpcRelaySide side)
     {

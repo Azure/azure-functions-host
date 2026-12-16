@@ -91,10 +91,28 @@ simulate.MapPost("/worker/{workerProxyName}/assign", async (
         mtlsAuthority.GetOrCreateWorkerMtls(workerProxy.Name),
         MaxHttpConcurrency: 16,
         HttpProxyEndpoint: $"{workerProxy.HttpProxyEndpoint.Host}:{workerProxy.HttpProxyEndpoint.Port}");
-    using HttpResponseMessage response = await clients.CreateClient(workerProxy.Name)
-        .PutAsJsonAsync("/admin/worker/assignment", assignment, cancellationToken);
+    using HttpRequestMessage request = CreateWorkerProxyRequest(workerProxy, HttpMethod.Put, "/admin/worker/assignment");
+    request.Content = JsonContent.Create(assignment);
+    using HttpResponseMessage response = await clients.CreateClient(workerProxy.Name).SendAsync(request, cancellationToken);
 
     return await ToResultAsync("worker assign", response, cancellationToken);
+});
+
+// Called by a developer to read the worker pod state on the WorkerProxy (GET /admin/worker/state).
+simulate.MapGet("/worker/{workerProxyName}/state", async (string workerProxyName, IHttpClientFactory clients, CancellationToken cancellationToken) =>
+{
+    WorkerProxyOptions? workerProxy = Array.Find(options.WorkerProxies,
+        proxy => string.Equals(proxy.Name, workerProxyName, StringComparison.Ordinal));
+    if (workerProxy is null)
+    {
+        Log.UnknownWorkerProxy(logger, workerProxyName);
+        return Results.NotFound($"Unknown worker proxy '{workerProxyName}'.");
+    }
+
+    using HttpRequestMessage request = CreateWorkerProxyRequest(workerProxy, HttpMethod.Get, "/admin/worker/state");
+    using HttpResponseMessage response = await clients.CreateClient(workerProxy.Name).SendAsync(request, cancellationToken);
+
+    return await ToResultAsync("worker state", response, cancellationToken);
 });
 
 // Called by AppHost or a developer, before the link, to assign the placeholder Host to the sample app
@@ -117,7 +135,7 @@ simulate.MapPost("/host/assign", async (
     {
         Content = JsonContent.Create(new HostAssignmentRequest(LocalMtlsAuthority.EncryptAssignmentContext(key, context))),
     };
-    request.Headers.Authorization = new("Bearer", LocalMtlsAuthority.CreateAdminToken(key, options.HostContainerName));
+    request.Headers.Authorization = new("Bearer", ManagementToken.Create(key, ManagementToken.AppServiceIssuer, options.HostContainerName));
 
     using HttpResponseMessage response = await clients.CreateClient(HostClient).SendAsync(request, cancellationToken);
     return await ToResultAsync("host assign", response, cancellationToken);
@@ -154,6 +172,16 @@ async Task<IResult> ToResultAsync(string operation, HttpResponseMessage response
     return Results.Content(body, response.Content.Headers.ContentType?.ToString(), statusCode: (int)response.StatusCode);
 }
 
+// WorkerProxy authenticates management requests with a site token signed by that pod's own container key.
+static HttpRequestMessage CreateWorkerProxyRequest(WorkerProxyOptions workerProxy, HttpMethod method, string path)
+{
+    HttpRequestMessage request = new(method, path);
+    request.Headers.Add(ManagementToken.HeaderName, ManagementToken.Create(
+        Convert.FromHexString(workerProxy.ContainerEncryptionKey), ManagementToken.LegionIssuer, workerProxy.PodName));
+
+    return request;
+}
+
 internal partial class Program
 {
     // The app name used for assignments and the Host's site name (WEBSITE_SITE_NAME).
@@ -188,6 +216,11 @@ internal partial class Program
         public required Uri WorkerGrpcEndpoint { get; init; }
 
         public required string WorkerId { get; init; }
+
+        // The proxy's pod name (WEBSITE_POD_NAME) and hex CONTAINER_ENCRYPTION_KEY, which authenticate management requests.
+        public required string PodName { get; init; }
+
+        public required string ContainerEncryptionKey { get; init; }
 
         public string? IdentityHeader { get; init; }
     }

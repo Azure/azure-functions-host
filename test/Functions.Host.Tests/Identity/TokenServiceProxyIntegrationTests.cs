@@ -16,6 +16,7 @@ using Azure.Core;
 using Azure.Functions.Host.Identity;
 using Azure.Functions.Mtls.Tests;
 using Azure.Functions.Rpc.Client;
+using Azure.Functions.WorkerProxy.Tests;
 using Azure.Identity;
 using Google.Protobuf;
 using Grpc.Net.Client;
@@ -578,6 +579,7 @@ public sealed class TokenServiceProxyIntegrationTests
             WebApplication proxy = ProxyApplication.Build(
             [
                 "--WEBSITE_POD_NAME", "token-proxy-test",
+                "--CONTAINER_ENCRYPTION_KEY", ManagementTokenTestData.Key,
                 "--WorkerProxy:ManagementPort", "0",
                 "--WorkerProxy:RuntimeGrpcPort", "0",
                 "--WorkerProxy:WorkerGrpcPort", "0",
@@ -595,7 +597,8 @@ public sealed class TokenServiceProxyIntegrationTests
                     BaseAddress = new UriBuilder(proxy.Services.GetRequiredService<ProxyEndpoints>().GetManagementAddress())
                     {
                         Host = IPAddress.Loopback.ToString()
-                    }.Uri
+                    }.Uri,
+                    DefaultRequestHeaders = { { ManagementTokenTestData.HeaderName, ManagementTokenTestData.Create("token-proxy-test") } }
                 };
                 TestMtlsPair pair = TestRegionalCa.DefaultPair;
                 using HttpResponseMessage accepted = await HttpClientJsonExtensions.PutAsJsonAsync(management, "/admin/worker/assignment", new

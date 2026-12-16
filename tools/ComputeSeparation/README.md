@@ -192,6 +192,12 @@ early stop do not satisfy acceptance. Only this run's resources are cleaned up; 
 WorkerProxy uses `WEBSITE_POD_NAME`, falling back to `CONTAINER_NAME`, for pod identity.
 AppHost supplies `WEBSITE_POD_NAME` locally from `ComputeSeparation:PodName`.
 
+AppHost also generates a random `CONTAINER_ENCRYPTION_KEY` for each WorkerProxy on every run. WorkerProxy management routes
+require an `x-ms-site-token` JWT signed with that key, issued by `https://legion.core.azurewebsites.net`, with the proxy's pod
+name as its audience. The fake platform, and AppHost's direct assignment in container mode, sign each WorkerProxy request
+that way, as the platform does. Requests sent directly to a WorkerProxy management route without that token return `401`;
+only `GET /admin/instance/ready` is anonymous.
+
 In project mode, the `fake-platform` resource is a local stand-in for the platform. It sends the assign and link requests to the WorkerProxy and Host, and receives Host state through a prototype AppServer endpoint.
 
 Open the `fake-platform` console logs in the dashboard to watch the assign and link calls in order. The fake is not wired in container mode.
@@ -279,7 +285,7 @@ The happy path, in order:
 | 3 | Host | Platform | `PUT /admin/workers/{workerId}` | Links the worker through the WorkerProxy `https://` runtime gRPC endpoint. The body must include `runtimeIdentity`; the harness sends local values with the Host container name as its pod name. |
 | 4 | Host | Client | `GET /api/hello` | Invokes the function through Host -> WorkerProxy -> worker over TLS 1.3 mTLS (`:50053` and `:28080`). |
 
-`GET /admin/worker/state` on the WorkerProxy reports the pod state at any time. The `project` and `project-identity` profiles send steps 1 to 3 through the fake platform automatically; `project-placeholder-manual` leaves steps 1 to 3 to you.
+`GET /admin/worker/state` on the WorkerProxy reports the pod state at any time; send it through the fake platform's `GET /simulate/worker/{workerProxyName}/state` so it carries the site token. The `project` and `project-identity` profiles send steps 1 to 3 through the fake platform automatically; `project-placeholder-manual` leaves steps 1 to 3 to you.
 
 ### Test-only
 
@@ -288,6 +294,7 @@ Simulation routes live under `/simulate`, so they are never confused with the re
 | Endpoint on | Request | Effect |
 | --- | --- | --- |
 | Fake platform | `POST /simulate/worker/{workerProxyName}/assign` | Sends step 1 to the named WorkerProxy and returns its response. |
+| Fake platform | `GET /simulate/worker/{workerProxyName}/state` | Reads the named WorkerProxy's `GET /admin/worker/state` and returns its response. |
 | Fake platform | `POST /simulate/host/assign` | Sends step 2 to the Host and returns its response; see [Placeholder mode](#placeholder-mode). |
 | Fake platform | `POST /simulate/worker/{workerProxyName}/link` | Sends step 3 to the Host using the named proxy's worker ID and runtime gRPC endpoint. |
 | Fake platform | `GET /simulate/host/state` | Reads the latest prototype Host state publication, or returns `204` before one arrives. |
@@ -345,7 +352,7 @@ The dashboard has two independent resources, each backed by its own Compose proj
 
 Stopping `worker-pod-1` removes only that pod's containers, leaving the same Host and network running. Stopping `runtime` stops the Host but keeps the network until AppHost shutdown. A small adapter runs these Compose groups because Aspire's native containers do not support the Proxy/worker shared-network arrangement.
 
-`worker-pod.compose.yaml` is reusable for additional pods: each needs its own Compose project, Proxy alias, pod name (`WORKER_POD_NAME`, passed to WorkerProxy as `WEBSITE_POD_NAME`), worker/request identities, and management port, while joining the runtime's network. These values are visible in the resource environments. Aspire does not currently create additional container pods automatically; use the multiple-worker project profile above for the manual late-link flow.
+`worker-pod.compose.yaml` is reusable for additional pods: each needs its own Compose project, Proxy alias, pod name (`WORKER_POD_NAME`, passed to WorkerProxy as `WEBSITE_POD_NAME`), container key (`WORKER_PROXY_CONTAINER_KEY`, passed as `CONTAINER_ENCRYPTION_KEY`), worker/request identities, and management port, while joining the runtime's network. These values are visible in the resource environments. Aspire does not currently create additional container pods automatically; use the multiple-worker project profile above for the manual late-link flow.
 
 Stop AppHost to stop the local run; normal shutdown removes worker pods before the runtime and its network. If AppHost is forcibly terminated, remove its `functions-aspire-...` groups in Docker Desktop. Relinking restarted workers is not automated; start a new AppHost session for another end-to-end run.
 

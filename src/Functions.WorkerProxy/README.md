@@ -1,3 +1,15 @@
+# Management authentication
+
+Every WorkerProxy management route on port 80 (`PUT /admin/worker/assignment`, `POST /admin/infra/instanceState`, `GET /admin/worker/state` and `GET /admin/worker/ready`) requires an `x-ms-site-token` header. Only the liveness route `GET /admin/instance/ready` is anonymous. Site tokens apply only to the management listener.
+
+The token is the platform's existing container site token:
+
+- An HS256 JWT signed with **this container's own** `CONTAINER_ENCRYPTION_KEY`: 64 hexadecimal characters, or base64, decoding to at least 32 bytes. WorkerProxy never falls back to an app or runtime key.
+- Issuer `https://legion.core.azurewebsites.net`, and an audience equal to this pod's name (`WEBSITE_POD_NAME`, falling back to `CONTAINER_NAME`). Both comparisons are case-insensitive, as in the Host's site-token validation.
+- `exp` is required and `nbf` is optional, with a five-minute clock tolerance. The platform backdates `nbf` by one minute and sets `exp` ten minutes ahead; `iat` is not required.
+
+A missing or invalid token returns an empty `401` before the request is processed, so a rejected assignment does not change pod state. WorkerProxy fails to start when `CONTAINER_ENCRYPTION_KEY` is missing or invalid. Rejections are logged as warnings that name only a safe failure category (`MissingToken`, `MalformedToken`, `Signature`, `Issuer`, `Audience` or `Lifetime`), never the token or key. The token authenticates the caller; it does not encrypt or bind the request body.
+
 # Token Service proxy configuration
 
 The compute-separated `Functions.Host` and `Functions.WorkerProxy` can forward managed-identity HTTP requests over their existing Host-initiated gRPC stream. The Token Service runs only in the Host environment; no worker-pod Token Service or additional cross-pod Token Service listener is needed. The feature is **disabled by default** and must be enabled on both products. These settings supplement existing worker registration, listener, and Host-link configuration.
@@ -108,4 +120,4 @@ For a local mock-backed run:
 dotnet run --project tools\ComputeSeparation\AppHost\ComputeSeparation.AppHost.csproj --launch-profile project-identity
 ```
 
-See the [compute-separation harness guide](../../tools/ComputeSeparation/README.md#debug-the-complete-first-start-flow) for mock controls and debugging. Host/WorkerProxy communication on `:50053` (gRPC) and `:28080` (HTTP forwarding) uses Regional-CA TLS 1.3 mTLS configured via `workerMtls` (Host specialization) and `mtls` (`PUT /admin/worker/assignment`). Production still requires platform settings and management-endpoint authorization/revocation integration. Real Token Service interoperability, all-language qualification, and persistent transport across customer-only restarts remain separate qualification/lifecycle work; this feature does not redesign registration, assignment, or restart ownership.
+See the [compute-separation harness guide](../../tools/ComputeSeparation/README.md#debug-the-complete-first-start-flow) for mock controls and debugging. Management routes on `:80` authenticate the platform with `x-ms-site-token` (see [Management authentication](#management-authentication)), and Host/WorkerProxy communication on `:50053` (gRPC) and `:28080` (HTTP forwarding) uses Regional-CA TLS 1.3 mTLS configured via `workerMtls` (Host specialization) and `mtls` (`PUT /admin/worker/assignment`). Production still requires platform settings and revocation integration. Real Token Service interoperability, all-language qualification, and persistent transport across customer-only restarts remain separate qualification/lifecycle work; this feature does not redesign registration, assignment, or restart ownership.
