@@ -1,4 +1,4 @@
-﻿// Copyright (c) .NET Foundation. All rights reserved.
+// Copyright (c) .NET Foundation. All rights reserved.
 // Licensed under the MIT License. See License.txt in the project root for license information.
 
 using System;
@@ -338,6 +338,11 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
 
             var matchingVersion = ResolvePlatformReleaseChannelVersion(bundleVersions);
 
+            if (string.Equals(bundleId, ScriptConstants.WorkFlowExtensionBundleId, StringComparison.OrdinalIgnoreCase))
+            {
+                return ApplyMaximumWorkflowsBundleVersion(matchingVersion, bundleVersions, configOption)?.ToString();
+            }
+
             if (bundleId != ScriptConstants.DefaultExtensionBundleId)
             {
                 return matchingVersion?.ToString();
@@ -364,6 +369,42 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
             }
 
             return matchingVersion?.ToString();
+        }
+
+        // Applies the maximum workflows (Logic Apps) bundle version from hosting configuration. The platform uses this cap to
+        // roll a stamp back to an earlier bundle version that is still on disk. Unlike the default bundle cap, this picks the
+        // highest version in this location that is at or below the cap, instead of substituting the cap value itself. If the
+        // cap is not valid or no version at or below it exists, the cap is ignored so that a bad value cannot stop the host.
+        private NuGetVersion ApplyMaximumWorkflowsBundleVersion(NuGetVersion matchingVersion, IList<NuGetVersion> orderedByDescBundles, FunctionsHostingConfigOptions configOption)
+        {
+            string configuredMaximum = configOption?.MaximumWorkflowsBundleV1Version;
+            if (matchingVersion == null
+                || string.IsNullOrEmpty(configuredMaximum)
+                || matchingVersion.Major != ScriptConstants.WorkflowsExtensionBundleV1MajorVersion)
+            {
+                return matchingVersion;
+            }
+
+            if (!NuGetVersion.TryParse(configuredMaximum, out NuGetVersion maximumVersion))
+            {
+                _logger.LogWarning("Ignoring maximum workflows extension bundle version '{maximumVersion}' from hosting configuration because it is not a valid version. Bundle version {selectedVersion} will be used.", configuredMaximum, matchingVersion);
+                return matchingVersion;
+            }
+
+            if (matchingVersion <= maximumVersion)
+            {
+                return matchingVersion;
+            }
+
+            var cappedVersion = orderedByDescBundles.FirstOrDefault(v => v <= maximumVersion);
+            if (cappedVersion == null)
+            {
+                _logger.LogWarning("No workflows extension bundle version at or below the maximum version {maximumVersion} from hosting configuration was found. Bundle version {selectedVersion} will be used.", maximumVersion, matchingVersion);
+                return matchingVersion;
+            }
+
+            _logger.LogInformation("Applying maximum workflows extension bundle version {maximumVersion} from hosting configuration. Bundle version {cappedVersion} will be used instead of {selectedVersion}.", maximumVersion, cappedVersion, matchingVersion);
+            return cappedVersion;
         }
 
         private NuGetVersion ResolvePlatformReleaseChannelVersion(IList<NuGetVersion> orderedByDescBundles) => _platformReleaseChannel.ToUpper() switch

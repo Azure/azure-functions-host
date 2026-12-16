@@ -413,6 +413,71 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
         }
 
         [Theory]
+        [InlineData(null, "1.200.12")] // no cap: highest version wins
+        [InlineData("1.194.47", "1.194.47")] // cap matches a version on disk
+        [InlineData("1.199.0", "1.194.47")] // cap not on disk: highest version at or below the cap
+        [InlineData("1.100.0.16", "1.100.0.16")] // four-part versions
+        [InlineData("1.300.0", "1.200.12")] // cap above every version
+        [InlineData("1.0.0", "1.200.12")] // no version at or below the cap: cap ignored
+        [InlineData("not-a-version", "1.200.12")] // invalid cap: cap ignored
+        public void LimitMaxVersion_WorkflowsBundle(string hostConfigVersion, string expectedVersion)
+        {
+            var range = VersionRange.Parse("[1.*, 2.0.0)");
+            var hostingConfiguration = new FunctionsHostingConfigOptions();
+            if (hostConfigVersion is not null)
+            {
+                hostingConfiguration.Features.Add(ScriptConstants.MaximumWorkflowsBundleV1Version, hostConfigVersion);
+            }
+
+            var options = GetTestExtensionBundleOptions(ScriptConstants.WorkFlowExtensionBundleId, "[1.*, 2.0.0)");
+            var manager = GetExtensionBundleManager(options, GetTestAppServiceEnvironment());
+
+            var resolvedVersion = manager.FindBestVersionMatch(range, GetWorkflowsVersionsList(), ScriptConstants.WorkFlowExtensionBundleId, hostingConfiguration);
+
+            Assert.Equal(expectedVersion, resolvedVersion);
+        }
+
+        [Theory]
+        [InlineData(ScriptConstants.StandardPlatformChannelNameUpper, null, "1.194.47")] // channel picks n-1
+        [InlineData(ScriptConstants.StandardPlatformChannelNameUpper, "1.194.40", "1.194.31")] // cap lowers the channel choice
+        [InlineData(ScriptConstants.StandardPlatformChannelNameUpper, "1.200.12", "1.194.47")] // cap does not raise the channel choice
+        [InlineData(ScriptConstants.LatestPlatformChannelNameUpper, "1.194.47", "1.194.47")]
+        public void LimitMaxVersion_WorkflowsBundle_WithReleaseChannel(string platformReleaseChannelName, string hostConfigVersion, string expectedVersion)
+        {
+            var range = VersionRange.Parse("[1.*, 2.0.0)");
+            var hostingConfiguration = new FunctionsHostingConfigOptions();
+            if (hostConfigVersion is not null)
+            {
+                hostingConfiguration.Features.Add(ScriptConstants.MaximumWorkflowsBundleV1Version, hostConfigVersion);
+            }
+
+            var options = GetTestExtensionBundleOptions(ScriptConstants.WorkFlowExtensionBundleId, "[1.*, 2.0.0)");
+            var manager = GetExtensionBundleManager(options, GetTestAppServiceEnvironment(platformReleaseChannelName));
+
+            var resolvedVersion = manager.FindBestVersionMatch(range, GetWorkflowsVersionsList(), ScriptConstants.WorkFlowExtensionBundleId, hostingConfiguration);
+
+            Assert.Equal(expectedVersion, resolvedVersion);
+        }
+
+        [Fact]
+        public void LimitMaxVersion_CapsDoNotCrossBundleIds()
+        {
+            var hostingConfiguration = new FunctionsHostingConfigOptions();
+            hostingConfiguration.Features.Add(ScriptConstants.MaximumWorkflowsBundleV1Version, "1.194.47");
+            hostingConfiguration.Features.Add(ScriptConstants.MaximumBundleV4Version, "4.1.0");
+
+            var workflowsManager = GetExtensionBundleManager(GetTestExtensionBundleOptions(ScriptConstants.WorkFlowExtensionBundleId, "[1.*, 2.0.0)"), GetTestAppServiceEnvironment());
+            var defaultManager = GetExtensionBundleManager(GetTestExtensionBundleOptions(BundleId, "[4.*, 5.0.0)"), GetTestAppServiceEnvironment());
+
+            // The default bundle ignores the workflows cap, and the workflows bundle ignores the default bundle caps.
+            Assert.Equal("4.1.0", defaultManager.FindBestVersionMatch(VersionRange.Parse("[4.*, 5.0.0)"), GetLargeVersionsList(), ScriptConstants.DefaultExtensionBundleId, hostingConfiguration));
+            Assert.Equal("1.194.47", workflowsManager.FindBestVersionMatch(VersionRange.Parse("[1.*, 2.0.0)"), GetWorkflowsVersionsList(), ScriptConstants.WorkFlowExtensionBundleId, hostingConfiguration));
+
+            hostingConfiguration.Features.Remove(ScriptConstants.MaximumWorkflowsBundleV1Version);
+            Assert.Equal("1.200.12", workflowsManager.FindBestVersionMatch(VersionRange.Parse("[1.*, 2.0.0)"), GetWorkflowsVersionsList(), ScriptConstants.WorkFlowExtensionBundleId, hostingConfiguration));
+        }
+
+        [Theory]
         [InlineData(ScriptConstants.LatestPlatformChannelNameUpper, "[4.*, 5.0.0)", "4.2.0", "4.2.0")]
         [InlineData(ScriptConstants.StandardPlatformChannelNameUpper, "[4.*, 5.0.0)", "4.2.0", "4.2.0")]
         [InlineData(ScriptConstants.ExtendedPlatformChannelNameUpper, "[4.*, 5.0.0)", "4.2.0", "4.2.0")]
@@ -713,6 +778,11 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
         {
             return new List<string>()
             { "3.7.0", "3.10.0", "3.11.0", "3.15.0", "3.14.0", "2.16.0", "3.13.0", "3.12.0", "3.9.1", "2.12.1", "2.18.0", "3.16.0", "2.19.0", "3.17.0", "4.0.2", "2.20.0", "3.18.0", "4.1.0", "4.2.0", "2.21.0", "3.19.0", "3.19.2", "4.3.0", "3.20.0" };
+        }
+
+        private IList<string> GetWorkflowsVersionsList()
+        {
+            return new List<string>() { "1.194.31", "1.200.12", "1.100.0.16", "1.194.47", "2.0.0" };
         }
 
         private Mock<ILogger> GetVerifiableMockLogger(string stringToVerify, LogLevel logLevel)

@@ -156,6 +156,17 @@ namespace Microsoft.Azure.WebJobs.Script.Config
         }
 
         /// <summary>
+        /// Gets the highest version of the workflows (Logic Apps) extension bundle v1 supported.
+        /// </summary>
+        internal string MaximumWorkflowsBundleV1Version
+        {
+            get
+            {
+                return GetFeature(ScriptConstants.MaximumWorkflowsBundleV1Version);
+            }
+        }
+
+        /// <summary>
         /// Gets a value indicating whether the host should revert the worker shutdown behavior in the WebHostWorkerChannelManager.
         /// </summary>
         internal bool RevertWorkerShutdownBehavior
