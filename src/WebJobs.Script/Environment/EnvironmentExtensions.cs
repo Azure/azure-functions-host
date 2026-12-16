@@ -389,33 +389,32 @@ namespace Microsoft.Azure.WebJobs.Script
         }
 
         /// <summary>
-        /// Gets where this Flex Consumption app's sync triggers payload is stored, based on the
-        /// <see cref="FunctionsFlexSyncTriggersStore"/> environment variable: <c>Cosmos</c> has the platform store it in Cosmos
-        /// only, <c>SqlAndCosmos</c> (or <c>true</c>) also publishes it to SQL. Any other value, or an app that isn't
-        /// Flex Consumption, publishes to SQL only.
+        /// Gets a value indicating whether the host should notify the platform when triggers are synchronized, so the
+        /// platform can store the sync triggers payload. True for Flex Consumption workers in the <c>http</c> function
+        /// group, which take every ARM key/function write and explicit synctriggers call, and for workers with no
+        /// function group (serving split runtime pods, which take the same calls). The platform decides whether it
+        /// stores the payload and whether that store must succeed.
         /// </summary>
         /// <param name="environment">The environment to verify.</param>
-        /// <returns>The store mode; <see cref="FlexSyncTriggersStoreMode.Sql"/> unless the app is Flex Consumption and the setting selects the platform.</returns>
-        public static FlexSyncTriggersStoreMode GetFlexSyncTriggersStoreMode(this IEnvironment environment)
+        /// <returns><see langword="true"/> if platform notification is enabled; otherwise, <see langword="false"/>.</returns>
+        public static bool ShouldNotifyPlatformOnSync(this IEnvironment environment)
         {
-            if (!environment.IsFlexConsumptionSku())
-            {
-                return FlexSyncTriggersStoreMode.Sql;
-            }
+            return environment.IsFlexConsumptionSku()
+                && (!environment.TryGetFunctionsTargetGroup(out string group)
+                    || string.Equals(group, FunctionGroups.Http, StringComparison.OrdinalIgnoreCase));
+        }
 
-            string value = environment.GetEnvironmentVariable(FunctionsFlexSyncTriggersStore);
-            if (string.Equals(value, nameof(FlexSyncTriggersStoreMode.Cosmos), StringComparison.OrdinalIgnoreCase))
-            {
-                return FlexSyncTriggersStoreMode.Cosmos;
-            }
-
-            if (string.Equals(value, nameof(FlexSyncTriggersStoreMode.SqlAndCosmos), StringComparison.OrdinalIgnoreCase)
-                || string.Equals(value, bool.TrueString, StringComparison.OrdinalIgnoreCase))
-            {
-                return FlexSyncTriggersStoreMode.SqlAndCosmos;
-            }
-
-            return FlexSyncTriggersStoreMode.Sql;
+        /// <summary>
+        /// Gets a value indicating whether the platform stores the sync triggers payload instead of the host publishing
+        /// it to SQL. The platform sets <c>FUNCTIONS_SYNC_TRIGGERS_SQL_DISABLED=1</c> only on Flex Consumption workers
+        /// whose payload it stores as the only copy.
+        /// </summary>
+        /// <param name="environment">The environment to verify.</param>
+        /// <returns><see langword="true"/> if the SQL publish is disabled; otherwise, <see langword="false"/>.</returns>
+        public static bool IsSyncTriggersSqlDisabled(this IEnvironment environment)
+        {
+            return environment.IsFlexConsumptionSku()
+                && string.Equals(environment.GetEnvironmentVariable(EnvironmentSettingNames.FunctionsSyncTriggersSqlDisabled), "1", StringComparison.Ordinal);
         }
 
         /// <summary>

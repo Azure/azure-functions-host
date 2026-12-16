@@ -66,6 +66,8 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Managment
         private bool _secretsEnabled;
         private JObject _testHostOptions;
         private string _sku = ScriptConstants.DynamicSku;
+        private string _targetGroup;
+        private string _sqlDisabled;
 
         public FunctionsSyncManagerTests()
         {
@@ -155,7 +157,8 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Managment
             _mockEnvironment.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.AzureWebsiteSlotName)).Returns((string)null);
             _mockEnvironment.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.AzureWebJobsFeatureFlags)).Returns((string)null);
             _mockEnvironment.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.AzureWebsiteSku)).Returns(() => _sku);
-            _mockEnvironment.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.FunctionsFlexSyncTriggersStore)).Returns((string)null);
+            _mockEnvironment.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.FunctionsTargetGroup)).Returns(() => _targetGroup);
+            _mockEnvironment.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.FunctionsSyncTriggersSqlDisabled)).Returns(() => _sqlDisabled);
             _mockEnvironment.Setup(p => p.Platform).Returns(System.Runtime.InteropServices.OSPlatform.Windows);
 
             _hostNameProvider = new HostNameProvider(_mockEnvironment.Object);
@@ -549,12 +552,18 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Managment
             }
         }
 
-        [Fact]
-        public async Task TrySyncTriggers_FlexSyncTriggersStoreDisabled_DoesNotNotifyPlatform()
+        [Theory]
+        [InlineData(ScriptConstants.DynamicSku, FunctionGroups.Http, false)]
+        [InlineData(ScriptConstants.FlexConsumptionSku, null, true)]
+        [InlineData(ScriptConstants.FlexConsumptionSku, FunctionGroups.Durable, false)]
+        [InlineData(ScriptConstants.FlexConsumptionSku, FunctionGroups.Http, true)]
+        public async Task TrySyncTriggers_NotifiesPlatform_OnlyOnFlexHttpWorkers(string sku, string targetGroup, bool expectNotify)
         {
-            _sku = ScriptConstants.FlexConsumptionSku;
+            _sku = sku;
+            _targetGroup = targetGroup;
 
             var meshServiceClientMock = new Mock<IMeshServiceClient>(MockBehavior.Strict);
+            meshServiceClientMock.Setup(p => p.NotifyTriggersChanged()).Returns(Task.CompletedTask);
             var syncManager = CreateFunctionsSyncManager(meshServiceClientMock.Object);
 
             using (var env = new TestScopedEnvironmentVariable(_vars))
@@ -562,45 +571,47 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Managment
                 var syncResult = await syncManager.TrySyncTriggersAsync();
 
                 Assert.True(syncResult.Success, $"SyncTriggers should return success true. Error: '{syncResult.Error}'");
-                meshServiceClientMock.Verify(p => p.NotifyTriggersChanged(), Times.Never());
+                Assert.False(syncResult.PlatformStoreFailed);
+                Assert.Equal(1, _mockHttpHandler.RequestCount);
+                meshServiceClientMock.Verify(
+                    p => p.NotifyTriggersChanged(),
+                    expectNotify ? Times.Once() : Times.Never());
             }
         }
 
         [Theory]
-        [InlineData(PlatformTriggersStoreStatus.Stored, null)]
-        [InlineData(PlatformTriggersStoreStatus.Skipped, null)]
-        [InlineData(PlatformTriggersStoreStatus.Failed, "Platform triggers store failed.")]
-        [InlineData(PlatformTriggersStoreStatus.Timeout, "Platform triggers store timed out.")]
-        [InlineData(PlatformTriggersStoreStatus.NotConfirmed, "Platform triggers store not confirmed.")]
-        public async Task TrySyncTriggers_FlexSyncTriggersStore_FailsOnlyWhenStoreNotConfirmed(PlatformTriggersStoreStatus status, string expectedError)
+        [InlineData(HttpStatusCode.BadGateway, true)]
+        [InlineData(HttpStatusCode.GatewayTimeout, true)]
+        [InlineData(HttpStatusCode.InternalServerError, false)]
+        public async Task TrySyncTriggers_FlexHttpWorker_FailsOnlyWhenPlatformStoreFails(HttpStatusCode platformStatus, bool expectStoreFailed)
         {
             _sku = ScriptConstants.FlexConsumptionSku;
-            _mockEnvironment.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.FunctionsFlexSyncTriggersStore))
-                .Returns(bool.TrueString);
+            _targetGroup = FunctionGroups.Http;
 
             var meshServiceClientMock = new Mock<IMeshServiceClient>(MockBehavior.Strict);
-            meshServiceClientMock.Setup(p => p.NotifyTriggersChanged()).ReturnsAsync(status);
+            meshServiceClientMock.Setup(p => p.NotifyTriggersChanged())
+                .ThrowsAsync(new HttpRequestException("simulated platform response", null, platformStatus));
             var syncManager = CreateFunctionsSyncManager(meshServiceClientMock.Object);
 
             using (var env = new TestScopedEnvironmentVariable(_vars))
             {
                 var syncResult = await syncManager.TrySyncTriggersAsync();
 
+                // The SQL publish happens either way; only a 502 or 504 from the platform fails the sync.
                 Assert.Equal(1, _mockHttpHandler.RequestCount);
-                Assert.Equal(expectedError == null, syncResult.Success);
-                Assert.Equal(expectedError, syncResult.Error);
-                meshServiceClientMock.Verify(p => p.NotifyTriggersChanged(), Times.Once());
+                Assert.Equal(!expectStoreFailed, syncResult.Success);
+                Assert.Equal(expectStoreFailed, syncResult.PlatformStoreFailed);
+                Assert.Equal(expectStoreFailed ? "Platform didn't store the triggers payload." : null, syncResult.Error);
             }
         }
 
         [Fact]
-        public async Task TrySyncTriggers_FlexSyncTriggersStore_NotifiesInParallelWithPublish()
+        public async Task TrySyncTriggers_FlexHttpWorker_NotifiesInParallelWithPublish()
         {
             _sku = ScriptConstants.FlexConsumptionSku;
-            _mockEnvironment.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.FunctionsFlexSyncTriggersStore))
-                .Returns(bool.TrueString);
+            _targetGroup = FunctionGroups.Http;
 
-            var notification = new TaskCompletionSource<PlatformTriggersStoreStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var notification = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var meshServiceClientMock = new Mock<IMeshServiceClient>(MockBehavior.Strict);
             meshServiceClientMock.Setup(p => p.NotifyTriggersChanged()).Returns(notification.Task);
             var syncManager = CreateFunctionsSyncManager(meshServiceClientMock.Object);
@@ -613,40 +624,17 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Managment
                 await TestHelpers.Await(() => _mockHttpHandler.RequestCount == 1, timeout: 5000);
                 Assert.False(syncTask.IsCompleted);
 
-                notification.SetResult(PlatformTriggersStoreStatus.Stored);
+                notification.SetResult();
                 var syncResult = await syncTask;
                 Assert.True(syncResult.Success, $"SyncTriggers should return success true. Error: '{syncResult.Error}'");
             }
         }
 
         [Fact]
-        public async Task TrySyncTriggers_FlexSyncTriggersStore_PublishFails_ReportsPublishError()
+        public async Task TrySyncTriggers_FlexHttpWorker_BackgroundSyncDoesNotNotify()
         {
             _sku = ScriptConstants.FlexConsumptionSku;
-            _mockEnvironment.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.FunctionsFlexSyncTriggersStore))
-                .Returns(bool.TrueString);
-
-            var meshServiceClientMock = new Mock<IMeshServiceClient>(MockBehavior.Strict);
-            meshServiceClientMock.Setup(p => p.NotifyTriggersChanged()).ReturnsAsync(PlatformTriggersStoreStatus.Stored);
-            var syncManager = CreateFunctionsSyncManager(meshServiceClientMock.Object);
-
-            using (var env = new TestScopedEnvironmentVariable(_vars))
-            {
-                _mockHttpHandler.MockStatusCode = HttpStatusCode.InternalServerError;
-                var syncResult = await syncManager.TrySyncTriggersAsync();
-
-                Assert.False(syncResult.Success);
-                Assert.Equal("SyncTriggers call failed (StatusCode=InternalServerError).", syncResult.Error);
-                meshServiceClientMock.Verify(p => p.NotifyTriggersChanged(), Times.Once());
-            }
-        }
-
-        [Fact]
-        public async Task TrySyncTriggers_FlexSyncTriggersStore_BackgroundSyncDoesNotNotify()
-        {
-            _sku = ScriptConstants.FlexConsumptionSku;
-            _mockEnvironment.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.FunctionsFlexSyncTriggersStore))
-                .Returns(bool.TrueString);
+            _targetGroup = FunctionGroups.Http;
 
             var meshServiceClientMock = new Mock<IMeshServiceClient>(MockBehavior.Strict);
             var syncManager = CreateFunctionsSyncManager(meshServiceClientMock.Object);
@@ -668,54 +656,52 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Managment
             }
         }
 
-        [Theory]
-        [InlineData(PlatformTriggersStoreStatus.Stored, null)]
-        [InlineData(PlatformTriggersStoreStatus.Skipped, null)]
-        [InlineData(PlatformTriggersStoreStatus.Failed, "Platform triggers store failed.")]
-        [InlineData(PlatformTriggersStoreStatus.Timeout, "Platform triggers store timed out.")]
-        public async Task TrySyncTriggers_FlexSyncTriggersStoreCosmos_NotifiesWithoutSqlPublish(PlatformTriggersStoreStatus status, string expectedError)
+        [Fact]
+        public async Task TrySyncTriggers_SqlDisabled_SkipsPublishAndBackgroundSync()
         {
             _sku = ScriptConstants.FlexConsumptionSku;
-            _mockEnvironment.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.FunctionsFlexSyncTriggersStore))
-                .Returns(nameof(FlexSyncTriggersStoreMode.Cosmos));
+            _targetGroup = FunctionGroups.Http;
+            _sqlDisabled = "1";
 
             var meshServiceClientMock = new Mock<IMeshServiceClient>(MockBehavior.Strict);
-            meshServiceClientMock.Setup(p => p.NotifyTriggersChanged()).ReturnsAsync(status);
+            meshServiceClientMock.Setup(p => p.NotifyTriggersChanged()).Returns(Task.CompletedTask);
             var syncManager = CreateFunctionsSyncManager(meshServiceClientMock.Object);
 
             using (var env = new TestScopedEnvironmentVariable(_vars))
             {
+                // Foreground: the platform is notified and stores the payload; nothing is published to SQL.
                 var syncResult = await syncManager.TrySyncTriggersAsync();
-
+                Assert.True(syncResult.Success, $"SyncTriggers should return success true. Error: '{syncResult.Error}'");
                 Assert.Equal(0, _mockHttpHandler.RequestCount);
-                Assert.Equal(expectedError == null, syncResult.Success);
-                Assert.Equal(expectedError, syncResult.Error);
+                meshServiceClientMock.Verify(p => p.NotifyTriggersChanged(), Times.Once());
+
+                // Background: nothing to do without the SQL publish.
+                syncResult = await syncManager.TrySyncTriggersAsync(isBackgroundSync: true);
+                Assert.True(syncResult.Success, $"SyncTriggers should return success true. Error: '{syncResult.Error}'");
+                Assert.Equal(0, _mockHttpHandler.RequestCount);
                 meshServiceClientMock.Verify(p => p.NotifyTriggersChanged(), Times.Once());
             }
         }
 
         [Fact]
-        public async Task TrySyncTriggers_FlexSyncTriggersStoreCosmos_BackgroundSyncDoesNothing()
+        public async Task TrySyncTriggers_SqlDisabled_PlatformUnreachable_FailsTheSync()
         {
             _sku = ScriptConstants.FlexConsumptionSku;
-            _mockEnvironment.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.FunctionsFlexSyncTriggersStore))
-                .Returns(nameof(FlexSyncTriggersStoreMode.Cosmos));
+            _targetGroup = FunctionGroups.Http;
+            _sqlDisabled = "1";
 
             var meshServiceClientMock = new Mock<IMeshServiceClient>(MockBehavior.Strict);
+            meshServiceClientMock.Setup(p => p.NotifyTriggersChanged())
+                .ThrowsAsync(new HttpRequestException("simulated mesh failure"));
             var syncManager = CreateFunctionsSyncManager(meshServiceClientMock.Object);
 
             using (var env = new TestScopedEnvironmentVariable(_vars))
             {
-                // No stored hash, so a background sync would normally publish; with Cosmos it neither publishes nor notifies.
-                var hashBlob = await syncManager.GetHashBlobAsync();
-                await hashBlob.DeleteIfExistsAsync();
-
-                var syncResult = await syncManager.TrySyncTriggersAsync(isBackgroundSync: true);
-
-                Assert.True(syncResult.Success, $"SyncTriggers should return success true. Error: '{syncResult.Error}'");
+                // The platform's store is the only copy, so a failed notification fails the sync.
+                var syncResult = await syncManager.TrySyncTriggersAsync();
+                Assert.False(syncResult.Success);
+                Assert.True(syncResult.PlatformStoreFailed);
                 Assert.Equal(0, _mockHttpHandler.RequestCount);
-                meshServiceClientMock.Verify(p => p.NotifyTriggersChanged(), Times.Never());
-                Assert.False(await hashBlob.ExistsAsync());
             }
         }
 

@@ -40,7 +40,6 @@ namespace Microsoft.Azure.WebJobs.Script
         public const string ContainerName = "CONTAINER_NAME";
         public const string WebsitePodName = "WEBSITE_POD_NAME";
         public const string LegionServiceHost = "LEGION_SERVICE_HOST";
-        public const string FunctionsFlexSyncTriggersStore = "FUNCTIONS_FLEX_SYNC_TRIGGERS_STORE";
         public const string WebSiteHomeStampName = "WEBSITE_HOME_STAMPNAME";
         public const string WebSiteStampDeploymentId = "WEBSITE_STAMP_DEPLOYMENT_ID";
         public const string WebSiteAuthEncryptionKey = "WEBSITE_AUTH_ENCRYPTION_KEY";
@@ -85,6 +84,7 @@ namespace Microsoft.Azure.WebJobs.Script
         public const string FunctionsTimeZone = "TZ";
         public const string FunctionsWebsiteTimeZone = "WEBSITE_TIME_ZONE";
         public const string FunctionsTargetGroup = "FUNCTIONS_TARGET_GROUP";
+        public const string FunctionsSyncTriggersSqlDisabled = "FUNCTIONS_SYNC_TRIGGERS_SQL_DISABLED";
         public const string WebsiteArmResourceId = "WEBSITE_ARM_RESOURCE_ID";
         public const string FunctionsDisableInProc = "FUNCTIONS_DISABLE_INPROC";
         public const string ResourceGroup = "WEBSITE_RESOURCE_GROUP";

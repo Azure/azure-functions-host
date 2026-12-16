@@ -53,9 +53,9 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Management
             return Task.CompletedTask;
         }
 
-        public Task<PlatformTriggersStoreStatus> NotifyTriggersChanged()
+        public Task NotifyTriggersChanged()
         {
-            return Task.FromResult(PlatformTriggersStoreStatus.NotConfirmed);
+            return Task.CompletedTask;
         }
     }
 }

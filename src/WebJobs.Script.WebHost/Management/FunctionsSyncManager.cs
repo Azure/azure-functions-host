@@ -5,6 +5,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
@@ -123,13 +124,16 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Management
             {
                 await _syncSemaphore.WaitAsync();
 
-                // Flex only (every other plan gets Sql and keeps the code path below unchanged): the platform stores the
-                // payload and confirms the store. Only foreground syncs (ARM operations and explicit synctriggers) notify,
-                // SqlAndCosmos in parallel with the publish. The sync fails when the platform can't confirm a store it
-                // should have made. Cosmos doesn't publish to SQL, so its background syncs do nothing.
-                var storeMode = _environment.GetFlexSyncTriggersStoreMode();
-                if (isBackgroundSync && storeMode == FlexSyncTriggersStoreMode.Cosmos)
+                if (_environment.IsSyncTriggersSqlDisabled())
                 {
+                    // The platform stores the payload on foreground syncs and pulls it from the host itself, so the
+                    // hash blob and payload (with secrets) aren't read here. Background syncs only republish to SQL,
+                    // so they do nothing.
+                    if (!isBackgroundSync && _environment.ShouldNotifyPlatformOnSync() && !await NotifyPlatformTriggersStoreAsync())
+                    {
+                        SetPlatformStoreFailed(result);
+                    }
+
                     return result;
                 }
 
@@ -153,10 +157,6 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Management
                     return result;
                 }
 
-                var triggersStoreTask = storeMode != FlexSyncTriggersStoreMode.Sql && !isBackgroundSync
-                    ? NotifyPlatformTriggersStoreAsync()
-                    : null;
-
                 bool shouldSyncTriggers = true;
                 string newHash = null;
                 if (isBackgroundSync && hashBlobClient != null)
@@ -165,8 +165,13 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Management
                     shouldSyncTriggers = newHash != null;
                 }
 
-                if (shouldSyncTriggers && storeMode != FlexSyncTriggersStoreMode.Cosmos)
+                if (shouldSyncTriggers)
                 {
+                    // Foreground syncs (ARM operations and explicit synctriggers) on Flex Consumption serving workers
+                    // notify the platform, in parallel with the SQL publish.
+                    var platformStoreTask = !isBackgroundSync && _environment.ShouldNotifyPlatformOnSync()
+                        ? NotifyPlatformTriggersStoreAsync()
+                        : Task.FromResult(true);
                     var (success, error) = await SetTriggersAsync(payload.Content);
                     if (success && newHash != null)
                     {
@@ -174,21 +179,12 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Management
                     }
                     result.Success = success;
                     result.Error = error;
-                }
 
-                if (triggersStoreTask != null)
-                {
-                    var storeStatus = await triggersStoreTask;
-
-                    // Stored and Skipped (the platform deliberately doesn't store, e.g. storage off or the worker isn't
-                    // on the live package; a retry wouldn't change it) are success. Failed, Timeout and NotConfirmed
-                    // fail the sync (explicit synctriggers returns 500) so the caller retries.
-                    if (result.Success
-                        && storeStatus != PlatformTriggersStoreStatus.Stored
-                        && storeStatus != PlatformTriggersStoreStatus.Skipped)
+                    if (!await platformStoreTask)
                     {
-                        result.Success = false;
-                        result.Error = $"Platform triggers store {DescribeTriggersStoreStatus(storeStatus)}.";
+                        // The platform's store had to succeed and didn't: fail the sync, and key and function writes,
+                        // so the caller retries.
+                        SetPlatformStoreFailed(result);
                     }
                 }
             }
@@ -332,41 +328,57 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Management
         }
 
         /// <summary>
-        /// Notifies the platform that triggers were synchronized and returns its report of the triggers store.
-        /// A failure to notify is logged and reported as <see cref="PlatformTriggersStoreStatus.NotConfirmed"/>.
+        /// Notifies the platform that triggers were synchronized, so it can store the payload. The platform owns the
+        /// store mode and answers 502 (not stored) or 504 (no confirmation in time) only when its store must succeed.
+        /// With the SQL publish enabled any other failure is logged and doesn't fail the sync; with it disabled the
+        /// platform's store is the only copy, so any failure fails the sync.
         /// </summary>
         /// <remarks>
         /// Exposed as <see langword="internal"/> for direct unit testing.
         /// </remarks>
-        internal async Task<PlatformTriggersStoreStatus> NotifyPlatformTriggersStoreAsync()
+        /// <returns><see langword="false"/> if the platform reported that it didn't store the payload; otherwise, <see langword="true"/>.</returns>
+        internal async Task<bool> NotifyPlatformTriggersStoreAsync()
         {
             try
             {
-                var status = await _meshServiceClient.NotifyTriggersChanged();
-                if (status == PlatformTriggersStoreStatus.Stored)
-                {
-                    _logger.LogInformation("Platform triggers store {status}.", status);
-                }
-                else
-                {
-                    _logger.LogWarning("Platform triggers store {status}.", status);
-                }
-
-                return status;
+                await _meshServiceClient.NotifyTriggersChanged();
+                _logger.LogInformation("Platform notified of triggers change.");
+                return true;
+            }
+            catch (HttpRequestException exc) when (exc.StatusCode is HttpStatusCode.BadGateway or HttpStatusCode.GatewayTimeout)
+            {
+                _logger.LogWarning(exc, "Platform didn't store the triggers payload (StatusCode={statusCode}).", exc.StatusCode);
+                return false;
             }
             catch (Exception exc) when (!exc.IsFatal())
             {
                 _logger.LogWarning(exc, "Failed to notify platform of triggers change.");
-                return PlatformTriggersStoreStatus.NotConfirmed;
+                return !_environment.IsSyncTriggersSqlDisabled();
             }
         }
 
-        private static string DescribeTriggersStoreStatus(PlatformTriggersStoreStatus status) => status switch
+        /// <inheritdoc />
+        public async Task<TriggersOperationResult> TryNotifyPlatformTriggersStoreAsync()
         {
-            PlatformTriggersStoreStatus.NotConfirmed => "not confirmed",
-            PlatformTriggersStoreStatus.Timeout => "timed out",
-            _ => status.ToString().ToLowerInvariant(),
-        };
+            var result = new TriggersOperationResult
+            {
+                Success = true
+            };
+
+            if (_environment.ShouldNotifyPlatformOnSync() && !await NotifyPlatformTriggersStoreAsync())
+            {
+                SetPlatformStoreFailed(result);
+            }
+
+            return result;
+        }
+
+        private static void SetPlatformStoreFailed(TriggersOperationResult result)
+        {
+            result.Success = false;
+            result.Error = "Platform didn't store the triggers payload.";
+            result.PlatformStoreFailed = true;
+        }
 
         internal async Task<BlobClient> GetHashBlobAsync()
         {

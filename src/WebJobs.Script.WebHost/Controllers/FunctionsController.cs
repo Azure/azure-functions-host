@@ -190,11 +190,18 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Controllers
         [HttpDelete]
         [Route("admin/functions/{name}")]
         [Authorize(Policy = PolicyNames.AdminAuthLevel)]
-        public async Task<IActionResult> Delete(string name, [FromServices] IFileMonitoringService fileMonitoringService)
+        public async Task<IActionResult> Delete(string name, [FromServices] IFileMonitoringService fileMonitoringService, [FromServices] IFunctionsSyncManager functionsSyncManager)
         {
             (var found, var function) = await _functionsManager.TryGetFunction(name, Request);
             if (!found)
             {
+                // A retried delete finds nothing to delete, so repeat the platform store in case it failed on the first attempt.
+                var storeResult = await functionsSyncManager.TryNotifyPlatformTriggersStoreAsync();
+                if (storeResult.PlatformStoreFailed)
+                {
+                    return StatusCode(StatusCodes.Status500InternalServerError, storeResult.Error);
+                }
+
                 return NotFound();
             }
 
