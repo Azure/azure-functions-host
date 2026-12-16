@@ -20,6 +20,7 @@ internal sealed class ContainerTopology : IAsyncDisposable
         {
             ["COMPUTE_NETWORK_NAME"] = NetworkName,
             ["COMPUTE_HOST_PORT"] = "0",
+            ["COMPUTE_ENCRYPTION_KEY"] = "cleanup",
             ["AZURITE_BLOB_PORT"] = "0",
             ["AZURITE_QUEUE_PORT"] = "0"
         });

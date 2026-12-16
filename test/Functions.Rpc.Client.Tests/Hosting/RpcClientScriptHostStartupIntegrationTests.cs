@@ -654,12 +654,7 @@ public class RpcClientScriptHostStartupIntegrationTests
                 webBuilder.Configure(_ => { });
             }).Build();
 
-            TestMtlsPair pair = TestRegionalCa.DefaultPair;
-            Host.Services.GetRequiredService<IRuntimeMtlsCredentialProvider>().SetCredentials(
-                pair.RuntimeLeaf.CertificatePem,
-                pair.RuntimeLeaf.PrivateKeyPem,
-                [pair.CaCertificatePem],
-                pair.WorkerSpiffeId);
+            MtlsValidationTests.LoadDefaultRuntimeCredentials(Host.Services);
         }
 
         public string ScriptPath { get; }
@@ -701,10 +696,7 @@ public class RpcClientScriptHostStartupIntegrationTests
             string workerId, string language = "dotnet-isolated", RpcHostConfiguration? hostConfiguration = null,
             int maxHttpConcurrency = 10, string functionGroupName = "http")
         {
-            TestMtlsPair pair = TestRegionalCa.DefaultPair;
-            MtlsCredentialData serverData = new(pair.WorkerLeaf.CertificatePem, pair.WorkerLeaf.PrivateKeyPem, [pair.CaCertificatePem], pair.RuntimeSpiffeId);
-            Assert.True(MtlsCredentials.TryLoad(serverData, out MtlsCredentials? loadedCredentials, out _));
-            MtlsCredentials credentials = loadedCredentials!;
+            MtlsCredentials credentials = MtlsValidationTests.LoadDefaultWorkerCredentials();
             WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
             builder.Logging.ClearProviders();
             builder.WebHost.ConfigureKestrel(options =>

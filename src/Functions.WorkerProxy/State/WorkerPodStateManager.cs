@@ -576,11 +576,15 @@ internal sealed partial class WorkerPodStateManager : IDisposable
     /// <summary>
     /// Records or replays assignment atomically with worker readiness and terminal state.
     /// </summary>
-    public WorkerAssignmentResult Assign(WorkerAssignment assignment)
+    /// <remarks>
+    /// Ownership of <paramref name="loadedMtls"/> transfers to this manager on acceptance and is disposed
+    /// otherwise. When omitted (unit tests constructing <see cref="WorkerAssignment"/> directly), credentials
+    /// are loaded once from <see cref="WorkerAssignment.Mtls"/>.
+    /// </remarks>
+    public WorkerAssignmentResult Assign(WorkerAssignment assignment, MtlsCredentials? loadedMtls = null)
     {
         ArgumentNullException.ThrowIfNull(assignment);
 
-        MtlsCredentials? loadedMtls = null;
         try
         {
             lock (_stateLock)
@@ -592,9 +596,15 @@ internal sealed partial class WorkerPodStateManager : IDisposable
                 }
             }
 
-            if (!MtlsCredentials.TryLoad(assignment.Mtls, out loadedMtls, out MtlsValidationFailure failure))
+            if (loadedMtls is null && !MtlsCredentials.TryLoad(
+                assignment.Mtls.LeafCertificatePem,
+                assignment.Mtls.LeafPrivateKeyPem,
+                assignment.Mtls.CaTrustBundlePem,
+                assignment.Mtls.ExpectedPeerSpiffeId,
+                out loadedMtls,
+                out string? invalidField))
             {
-                throw new ArgumentException(MtlsValidationMessages.GetMessage(failure), nameof(assignment));
+                throw new ArgumentException($"Assignment mtls.{invalidField} is invalid.", nameof(assignment));
             }
 
             lock (_stateLock)

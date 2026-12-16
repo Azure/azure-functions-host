@@ -5,10 +5,11 @@
 
 using System;
 using System.Collections.Generic;
-using System.Collections.Immutable;
 using System.Diagnostics.CodeAnalysis;
+using System.Net.Security;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Threading;
 
 namespace Azure.Functions.Mtls;
 
@@ -17,10 +18,8 @@ namespace Azure.Functions.Mtls;
 /// </summary>
 internal sealed class MtlsCredentials : IDisposable
 {
-    private const string CertificatePemLabel = "CERTIFICATE";
-    private const string Pkcs8PrivateKeyPemLabel = "PRIVATE KEY";
-    private const string EcPrivateKeyPemLabel = "EC PRIVATE KEY";
-    private const string RsaPrivateKeyPemLabel = "RSA PRIVATE KEY";
+    private SslStreamCertificateContext? _serverCertificateContext;
+    private X509ChainPolicy? _serverChainPolicy;
 
     private MtlsCredentials(
         X509Certificate2 leafCertificate,
@@ -39,123 +38,67 @@ internal sealed class MtlsCredentials : IDisposable
     public string ExpectedPeerSpiffeId { get; }
 
     /// <summary>
-    /// Validates raw mTLS wire fields and constructs immutable <see cref="MtlsCredentialData"/> when valid.
+    /// Checks structural presence of the required mTLS wire fields without performing cryptographic parsing.
     /// </summary>
-    public static bool TryValidateFields(
+    public static bool TryValidatePresence(
         string? leafCertificatePem,
         string? leafPrivateKeyPem,
         IReadOnlyList<string?>? caTrustBundlePem,
         string? expectedPeerSpiffeId,
-        [NotNullWhen(true)] out MtlsCredentialData? data,
-        out MtlsValidationFailure failure)
+        [NotNullWhen(false)] out string? invalidField)
     {
-        data = null;
-
         if (string.IsNullOrWhiteSpace(leafCertificatePem))
         {
-            failure = MtlsValidationFailure.MissingLeafCertificate;
+            invalidField = "leafCertificatePem";
             return false;
         }
 
         if (string.IsNullOrWhiteSpace(leafPrivateKeyPem))
         {
-            failure = MtlsValidationFailure.MissingLeafPrivateKey;
+            invalidField = "leafPrivateKeyPem";
             return false;
         }
 
-        if (caTrustBundlePem is null)
+        if (caTrustBundlePem is null || caTrustBundlePem.Count == 0)
         {
-            failure = MtlsValidationFailure.MissingCaTrustBundle;
+            invalidField = "caTrustBundlePem";
             return false;
         }
 
-        if (caTrustBundlePem.Count == 0)
-        {
-            failure = MtlsValidationFailure.EmptyCaTrustBundle;
-            return false;
-        }
-
-        ImmutableArray<string>.Builder caBuilder = ImmutableArray.CreateBuilder<string>(caTrustBundlePem.Count);
         for (int i = 0; i < caTrustBundlePem.Count; i++)
         {
-            string? entry = caTrustBundlePem[i];
-            if (string.IsNullOrWhiteSpace(entry))
+            if (string.IsNullOrWhiteSpace(caTrustBundlePem[i]))
             {
-                failure = MtlsValidationFailure.MissingCaCertificateEntry;
+                invalidField = "caTrustBundlePem";
                 return false;
             }
-
-            caBuilder.Add(entry);
         }
 
         if (string.IsNullOrWhiteSpace(expectedPeerSpiffeId))
         {
-            failure = MtlsValidationFailure.MissingExpectedPeerSpiffeId;
+            invalidField = "expectedPeerSpiffeId";
             return false;
         }
 
-        if (!MtlsCertificateValidator.IsValidSpiffeId(expectedPeerSpiffeId))
-        {
-            failure = MtlsValidationFailure.InvalidExpectedPeerSpiffeId;
-            return false;
-        }
-
-        data = new MtlsCredentialData(
-            leafCertificatePem,
-            leafPrivateKeyPem,
-            caBuilder.MoveToImmutable(),
-            expectedPeerSpiffeId);
-        failure = MtlsValidationFailure.None;
+        invalidField = null;
 
         return true;
     }
 
     /// <summary>
-    /// Validates that the supplied credential data parses cleanly into usable X.509 credentials without retaining handles.
-    /// </summary>
-    public static bool TryValidate(MtlsCredentialData? data, out MtlsValidationFailure failure)
-    {
-        if (!TryLoad(data, out MtlsCredentials? credentials, out failure))
-        {
-            return false;
-        }
-
-        credentials.Dispose();
-
-        return true;
-    }
-
-    /// <summary>
-    /// Loads leaf certificate, private key, and CA trust bundle completely in memory.
+    /// Loads leaf certificate, private key, and CA trust bundle completely in memory in a single pass.
     /// </summary>
     public static bool TryLoad(
-        MtlsCredentialData? data,
+        string? leafCertificatePem,
+        string? leafPrivateKeyPem,
+        IReadOnlyList<string?>? caTrustBundlePem,
+        string? expectedPeerSpiffeId,
         [NotNullWhen(true)] out MtlsCredentials? credentials,
-        out MtlsValidationFailure failure)
+        [NotNullWhen(false)] out string? invalidField)
     {
         credentials = null;
-
-        if (data is null)
+        if (!TryValidatePresence(leafCertificatePem, leafPrivateKeyPem, caTrustBundlePem, expectedPeerSpiffeId, out invalidField))
         {
-            failure = MtlsValidationFailure.MissingCredentials;
-            return false;
-        }
-
-        if (!MtlsCertificateValidator.IsValidSpiffeId(data.ExpectedPeerSpiffeId))
-        {
-            failure = MtlsValidationFailure.InvalidExpectedPeerSpiffeId;
-            return false;
-        }
-
-        if (!HasSinglePemBlock(data.LeafCertificatePem, CertificatePemLabel))
-        {
-            failure = MtlsValidationFailure.InvalidLeafCertificate;
-            return false;
-        }
-
-        if (!HasSinglePrivateKeyPemBlock(data.LeafPrivateKeyPem))
-        {
-            failure = MtlsValidationFailure.InvalidLeafPrivateKey;
             return false;
         }
 
@@ -166,59 +109,49 @@ internal sealed class MtlsCredentials : IDisposable
         {
             try
             {
-                using X509Certificate2 parsedCert = X509Certificate2.CreateFromPem(data.LeafCertificatePem);
+                leafCertificate = LoadLeafCertificateWithPrivateKey(leafCertificatePem!, leafPrivateKeyPem!);
             }
             catch (Exception exception) when (exception is ArgumentException or CryptographicException)
             {
-                failure = MtlsValidationFailure.InvalidLeafCertificate;
-                return false;
-            }
-
-            try
-            {
-                leafCertificate = LoadLeafCertificateWithPrivateKey(data.LeafCertificatePem, data.LeafPrivateKeyPem);
-            }
-            catch (Exception exception) when (exception is ArgumentException or CryptographicException)
-            {
-                failure = IsPrivateKeyParseable(data.LeafPrivateKeyPem)
-                    ? MtlsValidationFailure.LeafKeyMismatch
-                    : MtlsValidationFailure.InvalidLeafPrivateKey;
+                invalidField = "leafCertificatePem";
                 return false;
             }
 
             if (!leafCertificate.HasPrivateKey)
             {
-                failure = MtlsValidationFailure.LeafKeyMismatch;
+                invalidField = "leafPrivateKeyPem";
                 DisposeAll(leafCertificate, trustBundle);
                 return false;
             }
 
-            for (int i = 0; i < data.CaTrustBundlePem.Length; i++)
+            for (int i = 0; i < caTrustBundlePem!.Count; i++)
             {
-                string caPem = data.CaTrustBundlePem[i];
-                if (!HasSinglePemBlock(caPem, CertificatePemLabel))
-                {
-                    failure = MtlsValidationFailure.InvalidCaCertificate;
-                    DisposeAll(leafCertificate, trustBundle);
-                    return false;
-                }
-
+                X509Certificate2Collection parsed = [];
                 try
                 {
-                    X509Certificate2 caCert = X509Certificate2.CreateFromPem(caPem);
-                    trustBundle.Add(caCert);
+                    parsed.ImportFromPem(caTrustBundlePem[i]!);
+                    if (parsed.Count != 1)
+                    {
+                        DisposeCollection(parsed);
+                        invalidField = "caTrustBundlePem";
+                        DisposeAll(leafCertificate, trustBundle);
+                        return false;
+                    }
+
+                    trustBundle.Add(parsed[0]);
                 }
                 catch (Exception exception) when (exception is ArgumentException or CryptographicException)
                 {
-                    failure = MtlsValidationFailure.InvalidCaCertificate;
+                    DisposeCollection(parsed);
+                    invalidField = "caTrustBundlePem";
                     DisposeAll(leafCertificate, trustBundle);
                     return false;
                 }
             }
 
-            credentials = new MtlsCredentials(leafCertificate, trustBundle, data.ExpectedPeerSpiffeId);
+            credentials = new MtlsCredentials(leafCertificate, trustBundle, expectedPeerSpiffeId!);
             leafCertificate = null;
-            failure = MtlsValidationFailure.None;
+            invalidField = null;
 
             return true;
         }
@@ -227,6 +160,33 @@ internal sealed class MtlsCredentials : IDisposable
             DisposeAll(leafCertificate, trustBundle);
             throw;
         }
+    }
+
+    internal SslStreamCertificateContext GetServerCertificateContext()
+    {
+        SslStreamCertificateContext? context = Volatile.Read(ref _serverCertificateContext);
+        if (context is null)
+        {
+            SslStreamCertificateContext created = SslStreamCertificateContext.Create(
+                LeafCertificate,
+                additionalCertificates: null,
+                offline: true);
+            context = Interlocked.CompareExchange(ref _serverCertificateContext, created, null) ?? created;
+        }
+
+        return context;
+    }
+
+    internal X509ChainPolicy GetServerChainPolicy()
+    {
+        X509ChainPolicy? policy = Volatile.Read(ref _serverChainPolicy);
+        if (policy is null)
+        {
+            X509ChainPolicy created = MtlsCertificateValidator.CreateChainPolicy(TrustBundle, MtlsCertificateValidator.ClientAuthOid);
+            policy = Interlocked.CompareExchange(ref _serverChainPolicy, created, null) ?? created;
+        }
+
+        return policy;
     }
 
     public void Dispose()
@@ -262,64 +222,19 @@ internal sealed class MtlsCredentials : IDisposable
         }
     }
 
-    private static bool IsPrivateKeyParseable(string keyPem)
-    {
-        try
-        {
-            using ECDsa ecdsa = ECDsa.Create();
-            ecdsa.ImportFromPem(keyPem);
-            return true;
-        }
-        catch (Exception exception) when (exception is ArgumentException or CryptographicException)
-        {
-        }
-
-        try
-        {
-            using RSA rsa = RSA.Create();
-            rsa.ImportFromPem(keyPem);
-            return true;
-        }
-        catch (Exception exception) when (exception is ArgumentException or CryptographicException)
-        {
-            return false;
-        }
-    }
-
-    private static bool HasSinglePrivateKeyPemBlock(string pem)
-    {
-        return HasSinglePemBlock(pem, Pkcs8PrivateKeyPemLabel)
-            || HasSinglePemBlock(pem, EcPrivateKeyPemLabel)
-            || HasSinglePemBlock(pem, RsaPrivateKeyPemLabel);
-    }
-
-    private static bool HasSinglePemBlock(string pem, string expectedLabel)
-    {
-        ReadOnlySpan<char> span = pem.AsSpan();
-        if (!PemEncoding.TryFind(span, out PemFields fields))
-        {
-            return false;
-        }
-
-        if (!span[fields.Label].Equals(expectedLabel.AsSpan(), StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        ReadOnlySpan<char> prefix = span[..fields.Location.Start];
-        ReadOnlySpan<char> suffix = span[fields.Location.End..];
-
-        return prefix.IsWhiteSpace() && suffix.IsWhiteSpace();
-    }
-
     private static void DisposeAll(X509Certificate2? leafCertificate, X509Certificate2Collection trustBundle)
     {
         leafCertificate?.Dispose();
-        foreach (X509Certificate2 caCert in trustBundle)
+        DisposeCollection(trustBundle);
+    }
+
+    private static void DisposeCollection(X509Certificate2Collection collection)
+    {
+        foreach (X509Certificate2 certificate in collection)
         {
-            caCert.Dispose();
+            certificate.Dispose();
         }
 
-        trustBundle.Clear();
+        collection.Clear();
     }
 }

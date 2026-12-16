@@ -9,6 +9,9 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Models
     /// <summary>
     /// Mutual TLS credentials delivered during Runtime specialization for split-compute WorkerProxy connections.
     /// </summary>
+    /// <remarks>
+    /// Used only in compute-separation mode (<c>Azure.Functions.Host</c>); ignored by the standard WebHost.
+    /// </remarks>
     public sealed class WorkerMtlsContext
     {
         /// <summary>
@@ -27,7 +30,7 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Models
         /// Gets or sets the PEM-encoded Regional CA trust bundle certificate(s) used to verify peer WorkerProxy certificates.
         /// </summary>
         [JsonProperty("caTrustBundlePem")]
-        public IList<string> CaTrustBundlePem { get; set; }
+        public List<string> CaTrustBundlePem { get; set; }
 
         /// <summary>
         /// Gets or sets the exact SPIFFE URI SAN expected on peer WorkerProxy certificates.

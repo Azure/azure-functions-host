@@ -35,8 +35,6 @@ public static class RpcClientServiceCollectionExtensions
         ThrowIfRegistered<IRpcClientFactory>(services, nameof(AddRpcClientServices));
 
         services.AddSingleton<RuntimeMtlsCredentialProvider>();
-        services.AddSingleton<IRuntimeMtlsCredentialProvider>(
-            static provider => provider.GetRequiredService<RuntimeMtlsCredentialProvider>());
         services.AddDefaultHttpProxyService(
             static provider => new MtlsHttpProxyHandler(provider.GetRequiredService<RuntimeMtlsCredentialProvider>()));
         services.AddSingleton<IWorkerHostConfigurationParser, WorkerHostConfigurationParser>();

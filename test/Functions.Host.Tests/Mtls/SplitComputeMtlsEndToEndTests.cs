@@ -17,7 +17,9 @@ using System.Security.Claims;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Azure.Functions.Host.Controllers;
 using Azure.Functions.Host.Identity;
+using Azure.Functions.Host.Models;
 using Azure.Functions.Host.WorkerLink;
 using Azure.Functions.Mtls.Tests;
 using Azure.Functions.Rpc.Client;
@@ -58,7 +60,7 @@ using ProxyApplication = WorkerProxy::Azure.Functions.WorkerProxy.WorkerProxyApp
 using ProxyEndpoints = WorkerProxy::Azure.Functions.WorkerProxy.WorkerProxyEndpointConfiguration;
 using ProxySide = WorkerProxy::Azure.Functions.WorkerProxy.Rpc.FunctionRpcRelaySide;
 
-namespace Azure.Functions.Host.Tests.Mtls;
+namespace Azure.Functions.Host.Tests;
 
 public sealed class SplitComputeMtlsEndToEndTests
 {
@@ -129,6 +131,8 @@ public sealed class SplitComputeMtlsEndToEndTests
     [InlineData("multipleUriSans_worker")]
     [InlineData("roleConfusion_serverAuthAsClient")]
     [InlineData("roleConfusion_clientAuthAsServer")]
+    [InlineData("noEku_runtime")]
+    [InlineData("noEku_worker")]
     [InlineData("caAsLeaf_runtime")]
     [InlineData("caAsLeaf_worker")]
     public async Task NegativeFailClosed_InvalidPeerCertificatesRejectedOnBothGrpc50053AndHttp28080(string scenario)
@@ -205,6 +209,12 @@ public sealed class SplitComputeMtlsEndToEndTests
             case "roleConfusion_clientAuthAsServer":
                 workerLeaf = trustedCa.CreateLeaf(spiffeIds: [workerSpiffe], ekus: [TestRegionalCa.ClientAuthOid]);
                 break;
+            case "noEku_runtime":
+                runtimeLeaf = trustedCa.CreateLeaf(spiffeIds: [runtimeSpiffe], ekus: []);
+                break;
+            case "noEku_worker":
+                workerLeaf = trustedCa.CreateLeaf(spiffeIds: [workerSpiffe], ekus: []);
+                break;
             case "caAsLeaf_runtime":
                 runtimeLeaf = trustedCa.CreateLeaf(spiffeIds: [runtimeSpiffe], ekus: [TestRegionalCa.ClientAuthOid], isCa: true);
                 break;
@@ -257,11 +267,13 @@ public sealed class SplitComputeMtlsEndToEndTests
         Assert.Equal(HttpStatusCode.Created, assignResponse.StatusCode);
 
         await using ServiceProvider runtimeServices = CreateRuntimeServices();
-        runtimeServices.GetRequiredService<IRuntimeMtlsCredentialProvider>().SetCredentials(
-            runtimeLeaf.CertificatePem,
-            runtimeLeaf.PrivateKeyPem,
-            [trustedCa.CaCertificatePem],
-            expectedWorkerSpiffe);
+        ClientInstanceManager.LoadMtlsCredentials(runtimeServices, new WorkerMtlsContext
+        {
+            LeafCertificatePem = runtimeLeaf.CertificatePem,
+            LeafPrivateKeyPem = runtimeLeaf.PrivateKeyPem,
+            CaTrustBundlePem = [trustedCa.CaCertificatePem],
+            ExpectedPeerSpiffeId = expectedWorkerSpiffe,
+        });
 
         // 1. :50053 gRPC must fail closed.
         IWorkerChannelRegistry registry = runtimeServices.GetRequiredService<IWorkerChannelRegistry>();
@@ -308,11 +320,7 @@ public sealed class SplitComputeMtlsEndToEndTests
 
         // 1. Unassigned WorkerProxy rejects TLS on both :50053 and :28080.
         await using ServiceProvider runtimeServices = CreateRuntimeServices();
-        runtimeServices.GetRequiredService<IRuntimeMtlsCredentialProvider>().SetCredentials(
-            pair.RuntimeLeaf.CertificatePem,
-            pair.RuntimeLeaf.PrivateKeyPem,
-            [pair.CaCertificatePem],
-            pair.WorkerSpiffeId);
+        LoadDefaultRuntimeMtls(runtimeServices);
 
         IWorkerChannelRegistry registry = runtimeServices.GetRequiredService<IWorkerChannelRegistry>();
         IHttpProxyService httpProxy = runtimeServices.GetRequiredService<IHttpProxyService>();
@@ -412,15 +420,14 @@ public sealed class SplitComputeMtlsEndToEndTests
         runtimeServices.AddLogging();
         runtimeServices.AddRpcClientServices();
         await using ServiceProvider provider = runtimeServices.BuildServiceProvider();
-        IRuntimeMtlsCredentialProvider credentialProvider = provider.GetRequiredService<IRuntimeMtlsCredentialProvider>();
-        ClientInstanceManager splitInstanceManager = new(
+        ClientInstanceManager splitInstanceManager = ActivatorUtilities.CreateInstance<ClientInstanceManager>(
+            provider,
             CreateHttpClientFactory(),
             webHostEnv,
             splitEnv,
             loggerFactory.CreateLogger<ClientInstanceManager>(),
             Mock.Of<IMetricsLogger>(),
-            Mock.Of<IMeshServiceClient>(),
-            credentialProvider);
+            Mock.Of<IMeshServiceClient>());
         StartupContextProvider startupContextProvider = new(splitEnv, loggerFactory.CreateLogger<StartupContextProvider>());
         InstanceController controller = CreatePlatformAuthorizedInstanceController(
             splitEnv, splitInstanceManager, loggerFactory, startupContextProvider);
@@ -438,9 +445,8 @@ public sealed class SplitComputeMtlsEndToEndTests
         ObjectResult missingBadRequest = Assert.IsType<ObjectResult>(missingResult);
         Assert.Equal(StatusCodes.Status400BadRequest, missingBadRequest.StatusCode);
         Assert.True(webHostEnv.InStandbyMode);
-        Assert.False(credentialProvider.IsReady);
 
-        // 2. Malformed workerMtls returns 400 without echoing key material.
+        // 2. Structurally malformed workerMtls returns 400 without echoing key material.
         IActionResult malformedResult = await controller.Assign(new HostAssignmentRequest
         {
             AssignmentContext = new HostAssignmentContext
@@ -450,7 +456,7 @@ public sealed class SplitComputeMtlsEndToEndTests
                 Environment = new Dictionary<string, string>(),
                 WorkerMtls = new WorkerMtlsContext
                 {
-                    LeafCertificatePem = "invalid-pem",
+                    LeafCertificatePem = "   ",
                     LeafPrivateKeyPem = pair.RuntimeLeaf.PrivateKeyPem,
                     CaTrustBundlePem = [pair.CaCertificatePem],
                     ExpectedPeerSpiffeId = pair.WorkerSpiffeId,
@@ -461,7 +467,6 @@ public sealed class SplitComputeMtlsEndToEndTests
         Assert.Equal(StatusCodes.Status400BadRequest, malformedBadRequest.StatusCode);
         Assert.DoesNotContain(privateKeyFragment, malformedBadRequest.Value?.ToString() ?? string.Empty, StringComparison.Ordinal);
         Assert.True(webHostEnv.InStandbyMode);
-        Assert.False(credentialProvider.IsReady);
 
         // 3. Warmup request skips workerMtls validation and stays in standby.
         IActionResult warmupResult = await controller.Assign(new HostAssignmentRequest
@@ -476,7 +481,6 @@ public sealed class SplitComputeMtlsEndToEndTests
         });
         Assert.IsType<AcceptedResult>(warmupResult);
         Assert.True(webHostEnv.InStandbyMode);
-        Assert.False(credentialProvider.IsReady);
 
         // 4. Valid encrypted workerMtls succeeds (202), loads credentials asynchronously, and never leaks into Environment or logs.
         HostAssignmentContext validContext = new()
@@ -497,12 +501,11 @@ public sealed class SplitComputeMtlsEndToEndTests
         IActionResult validResult = await controller.Assign(new HostAssignmentRequest { EncryptedContext = encrypted });
         Assert.IsType<AcceptedResult>(validResult);
 
-        while (webHostEnv.InStandbyMode || !credentialProvider.IsReady)
+        while (webHostEnv.InStandbyMode)
         {
             await Task.Delay(10, timeout.Token);
         }
 
-        Assert.True(credentialProvider.IsReady);
         Assert.Equal("hello", splitEnv.GetEnvironmentVariable("APP_SETTING"));
         Assert.DoesNotContain(splitEnv.AllVariables, pair =>
             pair.Key.Contains("mtls", StringComparison.OrdinalIgnoreCase)
@@ -546,6 +549,65 @@ public sealed class SplitComputeMtlsEndToEndTests
         }
 
         Assert.Equal("1", nonSplitEnv.GetEnvironmentVariable("CV2_SETTING"));
+    }
+
+    [Fact]
+    public async Task Specialization_StartContextWithInvalidWorkerMtls_FaultsReadinessSoLinkFailsFastWith503()
+    {
+        using CancellationTokenSource timeout = new(TestTimeout);
+        RecordingLoggerProvider loggerProvider = new();
+        using LoggerFactory loggerFactory = new([loggerProvider]);
+        InMemoryEnvironment splitEnv = new();
+        splitEnv.SetEnvironmentVariable(EnvironmentSettingNames.AzureWebsitePlaceholderMode, "1");
+        ScriptWebHostEnvironment webHostEnv = new(splitEnv);
+        await using ServiceProvider provider = CreateRuntimeServices();
+        ClientInstanceManager splitInstanceManager = ActivatorUtilities.CreateInstance<ClientInstanceManager>(
+            provider,
+            CreateHttpClientFactory(),
+            webHostEnv,
+            splitEnv,
+            loggerFactory.CreateLogger<ClientInstanceManager>(),
+            Mock.Of<IMetricsLogger>(),
+            Mock.Of<IMeshServiceClient>());
+
+        // Start-context path calls AssignInstanceAsync directly (skipping ValidateContext).
+        bool started = splitInstanceManager.StartAssignment(new HostAssignmentContext
+        {
+            SiteId = 7,
+            SiteName = "split-fault-app",
+            Environment = new Dictionary<string, string>(),
+            WorkerMtls = null,
+        });
+        Assert.True(started);
+
+        // LinkWorker must fail fast with 503 WorkerUnavailable instead of waiting for LinkTimeout (30s).
+        IWorkerChannelRegistry registry = provider.GetRequiredService<IWorkerChannelRegistry>();
+        WorkerLinkController linkController = new(NullLogger<WorkerLinkController>.Instance, registry);
+        IActionResult linkResult = await linkController.LinkWorker(
+            "worker-fault-fast",
+            new WorkerLinkRequest
+            {
+                WorkerGrpcEndpoint = "100.86.1.2:50053",
+                RuntimeIdentity = new("ns", "runtime-pod", new("split-fault-app", 7, "stamp-a")),
+            },
+            timeout.Token).WaitAsync(TimeSpan.FromSeconds(5));
+
+        ObjectResult unavailable = Assert.IsType<ObjectResult>(linkResult);
+        Assert.Equal(StatusCodes.Status503ServiceUnavailable, unavailable.StatusCode);
+        WorkerLinkErrorResponse envelope = Assert.IsType<WorkerLinkErrorResponse>(unavailable.Value);
+        Assert.Equal("WorkerUnavailable", envelope.Error.Code);
+    }
+
+    internal static void LoadDefaultRuntimeMtls(IServiceProvider services)
+    {
+        TestMtlsPair pair = TestRegionalCa.DefaultPair;
+        ClientInstanceManager.LoadMtlsCredentials(services, new WorkerMtlsContext
+        {
+            LeafCertificatePem = pair.RuntimeLeaf.CertificatePem,
+            LeafPrivateKeyPem = pair.RuntimeLeaf.PrivateKeyPem,
+            CaTrustBundlePem = [pair.CaCertificatePem],
+            ExpectedPeerSpiffeId = pair.WorkerSpiffeId,
+        });
     }
 
     [Fact]
@@ -646,11 +708,13 @@ public sealed class SplitComputeMtlsEndToEndTests
         Assert.Equal(HttpStatusCode.Created, assigned.StatusCode);
 
         await using ServiceProvider runtimeServices = CreateRuntimeServices(enableTokenServiceProxy: verifyEarlyTokenProxy);
-        runtimeServices.GetRequiredService<IRuntimeMtlsCredentialProvider>().SetCredentials(
-            runtimeLeaf.CertificatePem,
-            runtimeLeaf.PrivateKeyPem,
-            runtimeTrustBundle,
-            expectedWorkerSpiffe);
+        ClientInstanceManager.LoadMtlsCredentials(runtimeServices, new WorkerMtlsContext
+        {
+            LeafCertificatePem = runtimeLeaf.CertificatePem,
+            LeafPrivateKeyPem = runtimeLeaf.PrivateKeyPem,
+            CaTrustBundlePem = [.. runtimeTrustBundle],
+            ExpectedPeerSpiffeId = expectedWorkerSpiffe,
+        });
 
         IWorkerChannelRegistry registry = runtimeServices.GetRequiredService<IWorkerChannelRegistry>();
         Task<WorkerLinkResult> linkTask = registry.LinkAsync("worker-mtls-e2e", httpsGrpcEndpoint, null, cancellationToken);
@@ -682,6 +746,7 @@ public sealed class SplitComputeMtlsEndToEndTests
 
         WorkerLinkResult linked = await linkTask.WaitAsync(cancellationToken);
         Assert.True(linked.IsNewLink);
+        await registry.WaitForFirstInitializedAsync(cancellationToken);
         Assert.Single(registry.GetInitializedChannels());
 
         // Forward HTTP invocation over mTLS :28080 through Runtime's real IHttpProxyService (DefaultHttpProxyService + MtlsHttpProxyHandler).

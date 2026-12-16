@@ -8,4 +8,8 @@
     <IsPackable>false</IsPackable>
   </PropertyGroup>
 
+  <ItemGroup>
+    <Compile Include="..\LocalMtlsAuthority.cs" Link="LocalMtlsAuthority.cs" />
+  </ItemGroup>
+
 </Project>

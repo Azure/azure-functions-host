@@ -37,9 +37,6 @@ public sealed class RpcClientServiceCollectionExtensionsTests
         AssertSingleton<IWorkerHostConfigurationParser, WorkerHostConfigurationParser>(services);
         Assert.DoesNotContain(services, descriptor => descriptor.ServiceType == typeof(WorkerHostConfigurationParser));
         AssertSingleton<RuntimeMtlsCredentialProvider, RuntimeMtlsCredentialProvider>(services);
-        ServiceDescriptor mtlsProvider = Assert.Single(services.Where(descriptor => descriptor.ServiceType == typeof(IRuntimeMtlsCredentialProvider)));
-        Assert.Equal(ServiceLifetime.Singleton, mtlsProvider.Lifetime);
-        Assert.NotNull(mtlsProvider.ImplementationFactory);
         ServiceDescriptor httpProxy = Assert.Single(services.Where(descriptor => descriptor.ServiceType == typeof(IHttpProxyService)));
         Assert.Equal(ServiceLifetime.Singleton, httpProxy.Lifetime);
         Assert.NotNull(httpProxy.ImplementationFactory);
@@ -57,8 +54,7 @@ public sealed class RpcClientServiceCollectionExtensionsTests
         Assert.True(serviceProvider.GetRequiredService<IOptions<FunctionMetadataOptions>>().Value.UseWorkerRuntimeFromMetadata);
         Assert.Equal("Microsoft.Azure.WebJobs.Script.Http.DefaultHttpProxyService",
             serviceProvider.GetRequiredService<IHttpProxyService>().GetType().FullName);
-        Assert.Same(serviceProvider.GetRequiredService<RuntimeMtlsCredentialProvider>(),
-            serviceProvider.GetRequiredService<IRuntimeMtlsCredentialProvider>());
+        Assert.NotNull(serviceProvider.GetRequiredService<RuntimeMtlsCredentialProvider>());
 
         InvalidOperationException exception = Assert.Throws<InvalidOperationException>(() => services.AddRpcClientServices());
         Assert.Contains(nameof(RpcClientServiceCollectionExtensions.AddRpcClientServices), exception.Message, StringComparison.Ordinal);

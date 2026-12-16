@@ -30,7 +30,7 @@ internal sealed class WorkerProxyEndpointConfiguration(
     WorkerPodStateManager stateManager) : IConfigureOptions<KestrelServerOptions>
 {
     private const string PlaintextListenerScheme = "http";
-    internal const string HttpListenerScheme = "https";
+    internal const string RuntimeFacingScheme = "https";
 
     private ListenOptions? _management;
     private ListenOptions? _runtime;
@@ -144,14 +144,14 @@ internal sealed class WorkerProxyEndpointConfiguration(
 
     internal Uri GetHttpAddress()
     {
-        return GetAddress(_http, "HTTP forwarding", HttpListenerScheme);
+        return GetAddress(_http, "HTTP forwarding", RuntimeFacingScheme);
     }
 
     internal Uri GetRelayAddress(FunctionRpcRelaySide side)
     {
         return side switch
         {
-            FunctionRpcRelaySide.Runtime => GetAddress(_runtime, "runtime", HttpListenerScheme),
+            FunctionRpcRelaySide.Runtime => GetAddress(_runtime, "runtime", RuntimeFacingScheme),
             FunctionRpcRelaySide.Worker => GetAddress(_worker, "worker", PlaintextListenerScheme),
             _ => throw new ArgumentOutOfRangeException(nameof(side), side, "Unknown relay side.")
         };

@@ -64,7 +64,7 @@ internal sealed class WorkerAssignment
         Uri? resolvedHttpProxyEndpoint = null;
         if (httpProxyEndpoint is not null
             && !WorkerHttpProxyEndpointResolver.TryResolve(
-                httpProxyEndpoint, WorkerProxyEndpointConfiguration.HttpListenerScheme, out resolvedHttpProxyEndpoint))
+                httpProxyEndpoint, WorkerProxyEndpointConfiguration.RuntimeFacingScheme, out resolvedHttpProxyEndpoint))
         {
             throw new ArgumentException("The HTTP proxy endpoint must be a scheme-less authority.", nameof(httpProxyEndpoint));
         }

@@ -40,16 +40,7 @@ internal sealed class TestFunctionRpcServer : IAsyncDisposable
 
     internal static async Task<TestFunctionRpcServer> StartAsync(bool mapService = true, MtlsCredentialData? serverMtls = null)
     {
-        TestMtlsPair pair = TestRegionalCa.DefaultPair;
-        MtlsCredentialData credentialData = serverMtls ?? new MtlsCredentialData(
-            pair.WorkerLeaf.CertificatePem,
-            pair.WorkerLeaf.PrivateKeyPem,
-            [pair.CaCertificatePem],
-            pair.RuntimeSpiffeId);
-        if (!MtlsCredentials.TryLoad(credentialData, out MtlsCredentials? credentials, out MtlsValidationFailure failure))
-        {
-            throw new InvalidOperationException($"Failed to load test server mTLS credentials: {failure}");
-        }
+        MtlsCredentials credentials = MtlsValidationTests.LoadDefaultWorkerCredentials(serverMtls);
 
         WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();

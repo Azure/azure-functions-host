@@ -179,12 +179,7 @@ public class FunctionRpcDuplexChannelIntegrationTests
     }
 
     private static RpcClientFactory CreateClientFactory()
-    {
-        TestMtlsPair pair = TestRegionalCa.DefaultPair;
-        RuntimeMtlsCredentialProvider provider = new();
-        provider.SetCredentials(pair.RuntimeLeaf.CertificatePem, pair.RuntimeLeaf.PrivateKeyPem, [pair.CaCertificatePem], pair.WorkerSpiffeId);
-        return new(NullLogger<RpcClientFactory>.Instance, provider);
-    }
+        => new(NullLogger<RpcClientFactory>.Instance, MtlsValidationTests.CreateDefaultRuntimeProvider());
 
     private static FunctionRpcDuplexChannelFactory CreateChannelFactory(IRpcClientFactory clientFactory)
         => new(clientFactory, NullLogger<FunctionRpcDuplexChannelFactory>.Instance);

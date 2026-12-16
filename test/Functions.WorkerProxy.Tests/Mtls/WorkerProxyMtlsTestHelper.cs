@@ -85,9 +85,15 @@ internal static class WorkerProxyMtlsTestHelper
             [pair.CaCertificatePem],
             pair.WorkerSpiffeId);
 
-        if (!MtlsCredentials.TryLoad(data, out MtlsCredentials? credentials, out MtlsValidationFailure failure))
+        if (!MtlsCredentials.TryLoad(
+            data.LeafCertificatePem,
+            data.LeafPrivateKeyPem,
+            data.CaTrustBundlePem,
+            data.ExpectedPeerSpiffeId,
+            out MtlsCredentials? credentials,
+            out string? invalidField))
         {
-            throw new System.InvalidOperationException($"Failed to load test runtime mTLS credentials: {failure}");
+            throw new System.InvalidOperationException($"Failed to load test runtime mTLS credentials ({invalidField}).");
         }
 
         SocketsHttpHandler handler = new()

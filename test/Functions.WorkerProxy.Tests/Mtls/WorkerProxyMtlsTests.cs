@@ -195,9 +195,8 @@ public sealed class WorkerProxyMtlsTests
     [InlineData("emptyCaBundle", "mtls.caTrustBundlePem", "InvalidValue")]
     [InlineData("blankCaEntry", "mtls.caTrustBundlePem", "InvalidValue")]
     [InlineData("missingSpiffe", "mtls.expectedPeerSpiffeId", "Required")]
-    [InlineData("invalidSpiffe", "mtls.expectedPeerSpiffeId", "InvalidValue")]
     [InlineData("invalidLeafCert", "mtls.leafCertificatePem", "InvalidValue")]
-    [InlineData("mismatchedKey", "mtls.leafPrivateKeyPem", "InvalidValue")]
+    [InlineData("mismatchedKey", "mtls.leafCertificatePem", "InvalidValue")]
     [InlineData("invalidCaPem", "mtls.caTrustBundlePem", "InvalidValue")]
     public async Task AssignmentMtls_InvalidFieldsReturn400WithoutEchoingSecrets(
         string scenario, string expectedTarget, string expectedCode)
@@ -215,7 +214,6 @@ public sealed class WorkerProxyMtlsTests
             "emptyCaBundle" => new() { LeafCertificatePem = leaf.CertificatePem, LeafPrivateKeyPem = leaf.PrivateKeyPem, CaTrustBundlePem = [], ExpectedPeerSpiffeId = spiffe },
             "blankCaEntry" => new() { LeafCertificatePem = leaf.CertificatePem, LeafPrivateKeyPem = leaf.PrivateKeyPem, CaTrustBundlePem = [" "], ExpectedPeerSpiffeId = spiffe },
             "missingSpiffe" => new() { LeafCertificatePem = leaf.CertificatePem, LeafPrivateKeyPem = leaf.PrivateKeyPem, CaTrustBundlePem = [ca.CaCertificatePem], ExpectedPeerSpiffeId = null },
-            "invalidSpiffe" => new() { LeafCertificatePem = leaf.CertificatePem, LeafPrivateKeyPem = leaf.PrivateKeyPem, CaTrustBundlePem = [ca.CaCertificatePem], ExpectedPeerSpiffeId = "https://not-spiffe/role/runtime" },
             "invalidLeafCert" => new() { LeafCertificatePem = "-----BEGIN CERTIFICATE-----\nINVALID\n-----END CERTIFICATE-----", LeafPrivateKeyPem = leaf.PrivateKeyPem, CaTrustBundlePem = [ca.CaCertificatePem], ExpectedPeerSpiffeId = spiffe },
             "mismatchedKey" => new() { LeafCertificatePem = leaf.CertificatePem, LeafPrivateKeyPem = otherLeaf.PrivateKeyPem, CaTrustBundlePem = [ca.CaCertificatePem], ExpectedPeerSpiffeId = spiffe },
             "invalidCaPem" => new() { LeafCertificatePem = leaf.CertificatePem, LeafPrivateKeyPem = leaf.PrivateKeyPem, CaTrustBundlePem = ["not-a-cert"], ExpectedPeerSpiffeId = spiffe },

@@ -77,11 +77,7 @@ public sealed class WorkerLinkTransportIntegrationTests
         Assert.Equal(HttpStatusCode.Created, assignment.StatusCode);
 
         await using ServiceProvider services = CreateRuntimeServices();
-        services.GetRequiredService<IRuntimeMtlsCredentialProvider>().SetCredentials(
-            pair.RuntimeLeaf.CertificatePem,
-            pair.RuntimeLeaf.PrivateKeyPem,
-            [pair.CaCertificatePem],
-            pair.WorkerSpiffeId);
+        SplitComputeMtlsEndToEndTests.LoadDefaultRuntimeMtls(services);
         IWorkerChannelRegistry registry = services.GetRequiredService<IWorkerChannelRegistry>();
         await using WorkerLinkTestHost host = await WorkerLinkTestHost.StartAsync(token, registry, useKestrel: true);
         using GrpcChannel workerChannel = GrpcChannel.ForAddress(Loopback(endpoints.GetRelayAddress(ProxySide.Worker)));
@@ -200,11 +196,7 @@ public sealed class WorkerLinkTransportIntegrationTests
         Assert.Equal(HttpStatusCode.Created, assignment.StatusCode);
 
         await using ServiceProvider services = CreateRuntimeServices();
-        services.GetRequiredService<IRuntimeMtlsCredentialProvider>().SetCredentials(
-            pair.RuntimeLeaf.CertificatePem,
-            pair.RuntimeLeaf.PrivateKeyPem,
-            [pair.CaCertificatePem],
-            pair.WorkerSpiffeId);
+        SplitComputeMtlsEndToEndTests.LoadDefaultRuntimeMtls(services);
         IWorkerChannelRegistry registry = services.GetRequiredService<IWorkerChannelRegistry>();
         await using WorkerLinkTestHost host = await WorkerLinkTestHost.StartAsync(token, registry, useKestrel: true);
         using GrpcChannel workerChannel = GrpcChannel.ForAddress(Loopback(endpoints.GetRelayAddress(ProxySide.Worker)));
@@ -235,6 +227,7 @@ public sealed class WorkerLinkTransportIntegrationTests
 
         using HttpResponseMessage created = await link;
         Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        await registry.WaitForFirstInitializedAsync(token);
         Assert.Single(registry.GetInitializedChannels());
 
         // Retrying with explicit https://host:port (with or without trailing slash) is equivalent to host:port.

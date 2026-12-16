@@ -106,10 +106,7 @@ public sealed partial class WorkerChannelRegistryTests
     {
         TaskCompletionSource responseStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource finishResponse = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        TestMtlsPair pair = TestRegionalCa.DefaultPair;
-        MtlsCredentialData serverData = new(pair.WorkerLeaf.CertificatePem, pair.WorkerLeaf.PrivateKeyPem, [pair.CaCertificatePem], pair.RuntimeSpiffeId);
-        Assert.True(MtlsCredentials.TryLoad(serverData, out MtlsCredentials serverCredentials, out _));
-        using MtlsCredentials ownedServerCredentials = serverCredentials;
+        using MtlsCredentials ownedServerCredentials = MtlsValidationTests.LoadDefaultWorkerCredentials();
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.Logging.ClearProviders();
         builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0, listen =>
@@ -131,11 +128,7 @@ public sealed partial class WorkerChannelRegistryTests
             .AddLogging()
             .AddRpcClientServices()
             .BuildServiceProvider();
-        proxyServices.GetRequiredService<IRuntimeMtlsCredentialProvider>().SetCredentials(
-            pair.RuntimeLeaf.CertificatePem,
-            pair.RuntimeLeaf.PrivateKeyPem,
-            [pair.CaCertificatePem],
-            pair.WorkerSpiffeId);
+        MtlsValidationTests.LoadDefaultRuntimeCredentials(proxyServices);
         RegistryHarness harness = new();
         await using WorkerChannelRegistry registry = harness.Registry;
         ChannelControl selected = new("http-always", functionGroupName: "http", isAlwaysReady: true, maxHttpConcurrency: 10)

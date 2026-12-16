@@ -147,26 +147,6 @@ internal sealed class TestRegionalCa : IDisposable
         return new TestLeafKeyPair(leafCert.ExportCertificatePem(), leafKey.ExportPkcs8PrivateKeyPem());
     }
 
-    public static X509Certificate2 LoadCertificateWithPrivateKeyForTest(string certPem, string keyPem)
-    {
-        X509Certificate2 pemCert = X509Certificate2.CreateFromPem(certPem, keyPem);
-        if (!OperatingSystem.IsWindows())
-        {
-            return pemCert;
-        }
-
-        byte[] pfxBytes = pemCert.Export(X509ContentType.Pkcs12);
-        try
-        {
-            return X509CertificateLoader.LoadPkcs12(pfxBytes, password: null);
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(pfxBytes);
-            pemCert.Dispose();
-        }
-    }
-
     public static ImmutableArray<string> TrustBundle(params string[] caPems)
     {
         return ImmutableArray.Create(caPems);

@@ -17,8 +17,6 @@ namespace Azure.Functions.Mtls;
 /// </summary>
 internal static class MtlsCertificateValidator
 {
-    private const string SpiffeScheme = "spiffe";
-    private const string SpiffePrefix = "spiffe://";
     private const string SubjectAlternativeNameOid = "2.5.29.17";
     private static readonly Asn1Tag UriSanTag = new(TagClass.ContextSpecific, tagValue: 6, isConstructed: false);
 
@@ -33,32 +31,6 @@ internal static class MtlsCertificateValidator
     public static readonly Oid ClientAuthOid = new("1.3.6.1.5.5.7.3.2", "Client Authentication");
 
     /// <summary>
-    /// Checks whether a string is a syntactically valid SPIFFE ID URI with a trust domain and workload path.
-    /// </summary>
-    public static bool IsValidSpiffeId(string? value)
-    {
-        if (string.IsNullOrWhiteSpace(value)
-            || !string.Equals(value, value.Trim(), StringComparison.Ordinal)
-            || !value.StartsWith(SpiffePrefix, StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        if (!Uri.TryCreate(value, UriKind.Absolute, out Uri? uri))
-        {
-            return false;
-        }
-
-        return string.Equals(uri.Scheme, SpiffeScheme, StringComparison.Ordinal)
-            && !string.IsNullOrEmpty(uri.Host)
-            && uri.Port == -1
-            && string.IsNullOrEmpty(uri.UserInfo)
-            && string.IsNullOrEmpty(uri.Query)
-            && string.IsNullOrEmpty(uri.Fragment)
-            && uri.AbsolutePath.Length > 1;
-    }
-
-    /// <summary>
     /// Builds an in-memory custom-root <see cref="X509ChainPolicy"/> scoped exclusively to the pod's Regional CA trust bundle.
     /// </summary>
     public static X509ChainPolicy CreateChainPolicy(X509Certificate2Collection trustBundle, Oid requiredPeerEku)
@@ -71,6 +43,7 @@ internal static class MtlsCertificateValidator
             TrustMode = X509ChainTrustMode.CustomRootTrust,
             RevocationMode = X509RevocationMode.NoCheck,
             DisableCertificateDownloads = true,
+            // Default is true: instructs X509Chain to validate against live UTC time rather than a fixed VerificationTime.
             VerificationTimeIgnored = true,
         };
         policy.CustomTrustStore.AddRange(trustBundle);
@@ -91,14 +64,13 @@ internal static class MtlsCertificateValidator
         return new SslClientAuthenticationOptions
         {
             EnabledSslProtocols = SslProtocols.Tls13,
-            CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
             ClientCertificates = new X509CertificateCollection { leafCertificate },
             // Set both ClientCertificates and LocalCertificateSelectionCallback so SslStream never filters
             // out the leaf certificate based on server issuer-DN hints.
             LocalCertificateSelectionCallback = (_, _, _, _, _) => leafCertificate,
             CertificateChainPolicy = CreateChainPolicy(credentials.TrustBundle, ServerAuthOid),
-            RemoteCertificateValidationCallback = (_, certificate, chain, sslPolicyErrors) =>
-                ValidatePeerCertificate(certificate, chain, sslPolicyErrors, credentials.ExpectedPeerSpiffeId, ServerAuthOid),
+            RemoteCertificateValidationCallback = (_, certificate, _, sslPolicyErrors) =>
+                ValidatePeerCertificate(certificate, sslPolicyErrors, credentials.ExpectedPeerSpiffeId, ServerAuthOid),
         };
     }
 
@@ -111,23 +83,21 @@ internal static class MtlsCertificateValidator
 
         return new SslServerAuthenticationOptions
         {
-            ServerCertificate = credentials.LeafCertificate,
+            ServerCertificateContext = credentials.GetServerCertificateContext(),
             ClientCertificateRequired = true,
             EnabledSslProtocols = SslProtocols.Tls13,
-            CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
-            CertificateChainPolicy = CreateChainPolicy(credentials.TrustBundle, ClientAuthOid),
-            RemoteCertificateValidationCallback = (_, certificate, chain, sslPolicyErrors) =>
-                ValidatePeerCertificate(certificate, chain, sslPolicyErrors, credentials.ExpectedPeerSpiffeId, ClientAuthOid),
+            CertificateChainPolicy = credentials.GetServerChainPolicy(),
+            RemoteCertificateValidationCallback = (_, certificate, _, sslPolicyErrors) =>
+                ValidatePeerCertificate(certificate, sslPolicyErrors, credentials.ExpectedPeerSpiffeId, ClientAuthOid),
         };
     }
 
     /// <summary>
     /// Validates the peer leaf certificate after <see cref="X509ChainPolicy"/> verification:
-    /// rejects all errors except name mismatch, verifies non-CA leaf and required EKU, and enforces an exact single SPIFFE URI SAN.
+    /// rejects all errors except name mismatch, verifies non-CA leaf and required EKU presence, and enforces an exact single SPIFFE URI SAN.
     /// </summary>
     public static bool ValidatePeerCertificate(
         X509Certificate? certificate,
-        X509Chain? chain,
         SslPolicyErrors sslPolicyErrors,
         string expectedPeerSpiffeId,
         Oid requiredPeerEku)
@@ -162,8 +132,7 @@ internal static class MtlsCertificateValidator
                 }
             }
 
-            if (extension is X509SubjectAlternativeNameExtension
-                || string.Equals(extension.Oid?.Value, SubjectAlternativeNameOid, StringComparison.Ordinal))
+            if (string.Equals(extension.Oid?.Value, SubjectAlternativeNameOid, StringComparison.Ordinal))
             {
                 if (!TryReadSingleUriSan(extension.RawData, ref matchedUri))
                 {

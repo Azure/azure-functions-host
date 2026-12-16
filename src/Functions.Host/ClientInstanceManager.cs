@@ -2,15 +2,16 @@
 // Licensed under the MIT License. See License.txt in the project root for license information.
 
 using System;
-using System.Collections.Generic;
 using System.Net.Http;
 using System.Threading.Tasks;
+using Azure.Functions.Mtls;
 using Azure.Functions.Rpc.Client;
 using Microsoft.Azure.WebJobs.Script;
 using Microsoft.Azure.WebJobs.Script.Diagnostics;
 using Microsoft.Azure.WebJobs.Script.WebHost;
 using Microsoft.Azure.WebJobs.Script.WebHost.Management;
 using Microsoft.Azure.WebJobs.Script.WebHost.Models;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 namespace Azure.Functions.Host;
@@ -21,7 +22,7 @@ namespace Azure.Functions.Host;
 /// </summary>
 internal sealed class ClientInstanceManager : LegionInstanceManager
 {
-    private readonly IRuntimeMtlsCredentialProvider _mtlsCredentials;
+    private readonly RuntimeMtlsCredentialProvider _mtlsCredentials;
 
     public ClientInstanceManager(
         IHttpClientFactory httpClientFactory,
@@ -30,7 +31,7 @@ internal sealed class ClientInstanceManager : LegionInstanceManager
         ILogger<ClientInstanceManager> logger,
         IMetricsLogger metricsLogger,
         IMeshServiceClient meshServiceClient,
-        IRuntimeMtlsCredentialProvider mtlsCredentials)
+        RuntimeMtlsCredentialProvider mtlsCredentials)
         : base(httpClientFactory, webHostEnvironment, environment, logger, metricsLogger, meshServiceClient)
     {
         _mtlsCredentials = mtlsCredentials ?? throw new ArgumentNullException(nameof(mtlsCredentials));
@@ -55,15 +56,14 @@ internal sealed class ClientInstanceManager : LegionInstanceManager
             return Task.FromResult("workerMtls is required in split-compute mode.");
         }
 
-        IReadOnlyList<string?>? trustBundle = CopyTrustBundleOrNull(mtls.CaTrustBundlePem);
-        if (!_mtlsCredentials.TryValidate(
+        if (!MtlsCredentials.TryValidatePresence(
             mtls.LeafCertificatePem,
             mtls.LeafPrivateKeyPem,
-            trustBundle,
+            mtls.CaTrustBundlePem,
             mtls.ExpectedPeerSpiffeId,
-            out string? error))
+            out string? invalidField))
         {
-            return Task.FromResult(error);
+            return Task.FromResult($"workerMtls.{invalidField} is required.");
         }
 
         return Task.FromResult<string>(null!);
@@ -74,37 +74,25 @@ internal sealed class ClientInstanceManager : LegionInstanceManager
     {
         ArgumentNullException.ThrowIfNull(assignmentContext);
 
-        if (assignmentContext.IsWarmupRequest)
-        {
-            return Task.FromResult<string>(null!);
-        }
-
-        WorkerMtlsContext mtls = assignmentContext.WorkerMtls
-            ?? throw new InvalidOperationException("workerMtls is required in split-compute mode.");
-
-        IReadOnlyList<string?>? trustBundle = CopyTrustBundleOrNull(mtls.CaTrustBundlePem);
-        _mtlsCredentials.SetCredentials(
-            mtls.LeafCertificatePem,
-            mtls.LeafPrivateKeyPem,
-            trustBundle,
-            mtls.ExpectedPeerSpiffeId);
+        WorkerMtlsContext? mtls = assignmentContext.WorkerMtls;
+        _mtlsCredentials.Load(
+            mtls?.LeafCertificatePem,
+            mtls?.LeafPrivateKeyPem,
+            mtls?.CaTrustBundlePem,
+            mtls?.ExpectedPeerSpiffeId);
 
         return Task.FromResult<string>(null!);
     }
 
-    private static IReadOnlyList<string?>? CopyTrustBundleOrNull(IList<string>? source)
+    internal static void LoadMtlsCredentials(IServiceProvider services, WorkerMtlsContext mtls)
     {
-        if (source is null)
-        {
-            return null;
-        }
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(mtls);
 
-        string?[] copy = new string?[source.Count];
-        for (int i = 0; i < source.Count; i++)
-        {
-            copy[i] = source[i];
-        }
-
-        return copy;
+        services.GetRequiredService<RuntimeMtlsCredentialProvider>().Load(
+            mtls.LeafCertificatePem,
+            mtls.LeafPrivateKeyPem,
+            mtls.CaTrustBundlePem,
+            mtls.ExpectedPeerSpiffeId);
     }
 }

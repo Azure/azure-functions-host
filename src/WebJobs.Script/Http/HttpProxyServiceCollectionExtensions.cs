@@ -35,7 +35,7 @@ public static class HttpProxyServiceCollectionExtensions
     /// <param name="services">The service collection to update.</param>
     /// <param name="primaryHandlerFactory">Creates the primary handler owned by the HTTP invocation proxy.</param>
     /// <returns>The supplied service collection.</returns>
-    public static IServiceCollection AddDefaultHttpProxyService(
+    internal static IServiceCollection AddDefaultHttpProxyService(
         this IServiceCollection services,
         Func<IServiceProvider, HttpMessageHandler> primaryHandlerFactory)
     {

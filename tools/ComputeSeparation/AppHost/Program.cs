@@ -53,6 +53,7 @@ string podName = builder.Configuration["ComputeSeparation:PodName"] ?? "worker-p
 using HarnessRunDirectory? runDirectory = useContainers ? null : new();
 string repositoryRoot = Path.GetFullPath(Path.Combine(builder.AppHostDirectory, "..", "..", ".."));
 await using ContainerTopology? topology = useContainers ? new(repositoryRoot) : null;
+string hostEncryptionKey = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
 EndpointReference hostEndpoint;
 EndpointReference proxyManagementEndpoint;
 EndpointReference? platformEndpoint = null;
@@ -74,6 +75,7 @@ if (topology is not null)
         .WithHttpEndpoint(name: QueueEndpointName, env: "AZURITE_QUEUE_PORT")
         .WithHttpHealthCheck("/admin/instance/http-health", endpointName: HttpEndpointName)
         .WithEnvironment("COMPUTE_NETWORK_NAME", topology.NetworkName)
+        .WithEnvironment("COMPUTE_ENCRYPTION_KEY", hostEncryptionKey)
         .WithEnvironment(ComposeSession.ProjectNameVariable, topology.Runtime.ProjectName)
         .WithEnvironment(context => context.EnvironmentVariables[ComposeSession.GenerationVariable] = topology.Runtime.Generation)
         .OnBeforeResourceStarted((_, _, cancellationToken) => topology.Runtime.BeforeStartAsync(cancellationToken))
@@ -111,8 +113,8 @@ if (topology is not null)
     hostEndpoint = runtime.GetEndpoint(HttpEndpointName);
     hostStorageConnection = CreateStorageConnection(runtime.GetEndpoint(BlobEndpointName), runtime.GetEndpoint(QueueEndpointName));
     proxyManagementEndpoint = workerPod.GetEndpoint(ManagementEndpointName);
-    workerGrpcEndpoint = ReferenceExpression.Create($"http://{topology.ProxyAlias}:50053");
-    workerHttpEndpoint = ReferenceExpression.Create($"http://{topology.ProxyAlias}:28080");
+    workerGrpcEndpoint = ReferenceExpression.Create($"https://{topology.ProxyAlias}:50053");
+    workerHttpEndpoint = ReferenceExpression.Create($"https://{topology.ProxyAlias}:28080");
     dependencies = ["runtime", "worker-pod-1"];
 }
 else
@@ -172,16 +174,12 @@ else
 
     functionsHost.WithEnvironment("MESH_INIT_URI", fakePlatform.GetEndpoint(HttpEndpointName));
 
-    if (builder.Configuration.GetValue("ComputeSeparation:PlaceholderMode", false))
-    {
-        // The platform assigns the app once; each worker is then assigned and linked independently.
-        string encryptionKey = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
-        functionsHost
-            .WithEnvironment("WEBSITE_PLACEHOLDER_MODE", "1")
-            .WithEnvironment("WEBSITE_SITE_NAME", "aspire-sample-app")
-            .WithEnvironment("CONTAINER_ENCRYPTION_KEY", encryptionKey);
-        fakePlatform.WithEnvironment("FakePlatform__EncryptionKey", encryptionKey);
-    }
+    // The Host starts in placeholder mode in all profiles so specialization delivers workerMtls credentials.
+    functionsHost
+        .WithEnvironment("WEBSITE_PLACEHOLDER_MODE", "1")
+        .WithEnvironment("WEBSITE_SITE_NAME", "aspire-sample-app")
+        .WithEnvironment("CONTAINER_ENCRYPTION_KEY", hostEncryptionKey);
+    fakePlatform.WithEnvironment("FakePlatform__EncryptionKey", hostEncryptionKey);
 
     IResourceBuilder<ProjectResource> proxyProject = AddProjectWorker(secondWorker: false);
     if (multipleWorkers)
@@ -211,9 +209,9 @@ else
         string workerPodName = secondWorker ? "worker-pod-2" : podName;
         IResourceBuilder<ProjectResource> proxy = builder.AddProject<Projects.Functions_WorkerProxy>(proxyName, launchProfileName: null)
             .WithHttpEndpoint(targetPort: GetOptionalPort(builder.Configuration, $"{configurationPrefix}:ManagementPort"), name: ManagementEndpointName)
-            .WithHttpEndpoint(targetPort: GetOptionalPort(builder.Configuration, $"{configurationPrefix}:RuntimeGrpcPort"), name: RuntimeGrpcEndpointName)
+            .WithHttpsEndpoint(targetPort: GetOptionalPort(builder.Configuration, $"{configurationPrefix}:RuntimeGrpcPort"), name: RuntimeGrpcEndpointName)
             .WithHttpEndpoint(targetPort: GetOptionalPort(builder.Configuration, $"{configurationPrefix}:WorkerGrpcPort"), name: WorkerGrpcEndpointName)
-            .WithHttpEndpoint(targetPort: GetOptionalPort(builder.Configuration, $"{configurationPrefix}:HttpPort"), name: HttpEndpointName)
+            .WithHttpsEndpoint(targetPort: GetOptionalPort(builder.Configuration, $"{configurationPrefix}:HttpPort"), name: HttpEndpointName)
             .WithHttpHealthCheck("/admin/instance/ready", endpointName: ManagementEndpointName);
 
         proxy.WithEnvironment(context =>
@@ -290,10 +288,10 @@ if (autoLink)
         platformEndpoint,
         workerId,
         HostContainerName,
+        hostEncryptionKey,
         dependencies,
         services.GetRequiredService<ResourceNotificationService>(),
-        services.GetRequiredService<Microsoft.Extensions.Logging.ILogger<HostLinkService>>(),
-        linkBeforeAssignment: tokenServiceProxyScenario));
+        services.GetRequiredService<Microsoft.Extensions.Logging.ILogger<HostLinkService>>()));
     builder.Services.AddHostedService(services => services.GetRequiredService<HostLinkService>());
     if (verifyQueue)
     {

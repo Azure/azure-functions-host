@@ -190,8 +190,9 @@ public class RpcClientFactoryTests
     public void HttpHandlerUsesTransportLivenessAndMtlsDefaults()
     {
         TestMtlsPair pair = TestRegionalCa.DefaultPair;
-        MtlsCredentialData data = new(pair.RuntimeLeaf.CertificatePem, pair.RuntimeLeaf.PrivateKeyPem, [pair.CaCertificatePem], pair.WorkerSpiffeId);
-        Assert.True(MtlsCredentials.TryLoad(data, out MtlsCredentials credentials, out _));
+        Assert.True(MtlsCredentials.TryLoad(
+            pair.RuntimeLeaf.CertificatePem, pair.RuntimeLeaf.PrivateKeyPem, [pair.CaCertificatePem], pair.WorkerSpiffeId,
+            out MtlsCredentials credentials, out _));
         using (credentials)
         {
             using SocketsHttpHandler handler = RpcClientFactory.CreateHttpHandler(credentials);
@@ -250,12 +251,7 @@ public class RpcClientFactoryTests
     }
 
     private static RuntimeMtlsCredentialProvider CreateReadyProvider()
-    {
-        TestMtlsPair pair = TestRegionalCa.DefaultPair;
-        RuntimeMtlsCredentialProvider provider = new();
-        provider.SetCredentials(pair.RuntimeLeaf.CertificatePem, pair.RuntimeLeaf.PrivateKeyPem, [pair.CaCertificatePem], pair.WorkerSpiffeId);
-        return provider;
-    }
+        => MtlsValidationTests.CreateDefaultRuntimeProvider();
 
     private static RpcClientFactory CreateFactory()
         => new(NullLogger<RpcClientFactory>.Instance, CreateReadyProvider());

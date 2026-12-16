@@ -279,12 +279,7 @@ public sealed partial class WorkerChannelRegistryTests
     }
 
     private static RpcClientFactory CreateGrpcClientFactory()
-    {
-        TestMtlsPair pair = TestRegionalCa.DefaultPair;
-        RuntimeMtlsCredentialProvider provider = new();
-        provider.SetCredentials(pair.RuntimeLeaf.CertificatePem, pair.RuntimeLeaf.PrivateKeyPem, [pair.CaCertificatePem], pair.WorkerSpiffeId);
-        return new(NullLogger<RpcClientFactory>.Instance, provider);
-    }
+        => new(NullLogger<RpcClientFactory>.Instance, MtlsValidationTests.CreateDefaultRuntimeProvider());
 
     private static WorkerChannelRegistry CreateGrpcRegistry(RpcClientFactory clientFactory, TimeSpan? linkTimeout = null)
     {

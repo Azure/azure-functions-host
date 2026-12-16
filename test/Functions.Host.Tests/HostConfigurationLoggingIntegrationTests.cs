@@ -68,12 +68,13 @@ public sealed class HostConfigurationLoggingIntegrationTests
                 : ByteString.Empty,
         };
         TestMtlsPair pair = TestRegionalCa.DefaultPair;
-        ProxyMtlsCredentialData serverData = new(
+        Assert.True(ProxyMtlsCredentials.TryLoad(
             pair.WorkerLeaf.CertificatePem,
             pair.WorkerLeaf.PrivateKeyPem,
             [pair.CaCertificatePem],
-            pair.RuntimeSpiffeId);
-        Assert.True(ProxyMtlsCredentials.TryLoad(serverData, out ProxyMtlsCredentials? serverCredentials, out _));
+            pair.RuntimeSpiffeId,
+            out ProxyMtlsCredentials? serverCredentials,
+            out _));
         using ProxyMtlsCredentials ownedServerCredentials = serverCredentials!;
         WorkerService service = new(delivery);
         WebApplicationBuilder workerBuilder = WebApplication.CreateSlimBuilder();
@@ -100,11 +101,7 @@ public sealed class HostConfigurationLoggingIntegrationTests
             await using (HostFactory factory = new(scriptPath, directory))
             {
                 IServiceProvider services = factory.Services;
-                services.GetRequiredService<IRuntimeMtlsCredentialProvider>().SetCredentials(
-                    pair.RuntimeLeaf.CertificatePem,
-                    pair.RuntimeLeaf.PrivateKeyPem,
-                    [pair.CaCertificatePem],
-                    pair.WorkerSpiffeId);
+                SplitComputeMtlsEndToEndTests.LoadDefaultRuntimeMtls(services);
                 Assert.Contains(services.GetServices<ILoggerProvider>(), provider => provider is WebHostSystemLoggerProvider);
                 Assert.Equal("EtwEventGenerator", services.GetRequiredService<IEventGenerator>().GetType().Name);
                 ILoggerFactory loggerFactory = services.GetRequiredService<ILoggerFactory>();

@@ -60,7 +60,6 @@ internal sealed class WorkerHttpForwarder(
         {
             await Default.TransformRequestAsync(httpContext, proxyRequest, destinationPrefix, cancellationToken);
             proxyRequest.Headers.Remove(SiteTokenHeaderName);
-            proxyRequest.Content?.Headers.Remove(SiteTokenHeaderName);
         }
     }
 }

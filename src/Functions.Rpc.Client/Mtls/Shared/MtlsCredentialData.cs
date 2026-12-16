@@ -9,46 +9,21 @@ using System.Collections.Immutable;
 namespace Azure.Functions.Mtls;
 
 /// <summary>
-/// Captures immutable PEM mTLS credential inputs for validation, loading, and assignment replay equality.
+/// Captures immutable PEM mTLS credential inputs for assignment replay equality.
 /// </summary>
-internal sealed class MtlsCredentialData
+internal sealed class MtlsCredentialData(
+    string leafCertificatePem,
+    string leafPrivateKeyPem,
+    ImmutableArray<string> caTrustBundlePem,
+    string expectedPeerSpiffeId)
 {
-    /// <summary>
-    /// Initializes a new instance of the <see cref="MtlsCredentialData"/> class.
-    /// </summary>
-    public MtlsCredentialData(
-        string leafCertificatePem,
-        string leafPrivateKeyPem,
-        ImmutableArray<string> caTrustBundlePem,
-        string expectedPeerSpiffeId)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(leafCertificatePem);
-        ArgumentException.ThrowIfNullOrWhiteSpace(leafPrivateKeyPem);
-        if (caTrustBundlePem.IsDefaultOrEmpty)
-        {
-            throw new ArgumentException("At least one CA trust bundle certificate PEM is required.", nameof(caTrustBundlePem));
-        }
+    public string LeafCertificatePem { get; } = leafCertificatePem;
 
-        foreach (string caPem in caTrustBundlePem)
-        {
-            ArgumentException.ThrowIfNullOrWhiteSpace(caPem);
-        }
+    public string LeafPrivateKeyPem { get; } = leafPrivateKeyPem;
 
-        ArgumentException.ThrowIfNullOrWhiteSpace(expectedPeerSpiffeId);
+    public ImmutableArray<string> CaTrustBundlePem { get; } = caTrustBundlePem;
 
-        LeafCertificatePem = leafCertificatePem;
-        LeafPrivateKeyPem = leafPrivateKeyPem;
-        CaTrustBundlePem = caTrustBundlePem;
-        ExpectedPeerSpiffeId = expectedPeerSpiffeId;
-    }
-
-    public string LeafCertificatePem { get; }
-
-    public string LeafPrivateKeyPem { get; }
-
-    public ImmutableArray<string> CaTrustBundlePem { get; }
-
-    public string ExpectedPeerSpiffeId { get; }
+    public string ExpectedPeerSpiffeId { get; } = expectedPeerSpiffeId;
 
     /// <summary>
     /// Compares all credential fields using ordinal equality for idempotent assignment replay checks.

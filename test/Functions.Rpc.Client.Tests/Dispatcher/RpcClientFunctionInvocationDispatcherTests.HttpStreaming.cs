@@ -110,9 +110,7 @@ public sealed partial class RpcClientFunctionInvocationDispatcherTests
 
     private static MtlsCredentials ConfigureStreamingWorker(WebApplicationBuilder builder)
     {
-        TestMtlsPair pair = TestRegionalCa.DefaultPair;
-        MtlsCredentialData serverData = new(pair.WorkerLeaf.CertificatePem, pair.WorkerLeaf.PrivateKeyPem, [pair.CaCertificatePem], pair.RuntimeSpiffeId);
-        Assert.True(MtlsCredentials.TryLoad(serverData, out MtlsCredentials serverCredentials, out _));
+        MtlsCredentials serverCredentials = MtlsValidationTests.LoadDefaultWorkerCredentials();
         builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0, listen =>
             listen.UseHttps(new TlsHandshakeCallbackOptions
             {
@@ -123,14 +121,7 @@ public sealed partial class RpcClientFunctionInvocationDispatcherTests
     }
 
     private static void ConfigureRuntimeMtls(IServiceProvider services)
-    {
-        TestMtlsPair pair = TestRegionalCa.DefaultPair;
-        services.GetRequiredService<IRuntimeMtlsCredentialProvider>().SetCredentials(
-            pair.RuntimeLeaf.CertificatePem,
-            pair.RuntimeLeaf.PrivateKeyPem,
-            [pair.CaCertificatePem],
-            pair.WorkerSpiffeId);
-    }
+        => MtlsValidationTests.LoadDefaultRuntimeCredentials(services);
 
     [Theory]
     [InlineData(false)]

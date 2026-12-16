@@ -45,6 +45,9 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Models
         [JsonProperty("Secrets")]
         public FunctionAppSecrets Secrets { get; set; }
 
+        /// <summary>
+        /// Gets or sets split-compute mTLS credentials. Used only by <c>Azure.Functions.Host</c>; ignored by the standard WebHost.
+        /// </summary>
         [JsonProperty("workerMtls")]
         public WorkerMtlsContext WorkerMtls { get; set; }
 

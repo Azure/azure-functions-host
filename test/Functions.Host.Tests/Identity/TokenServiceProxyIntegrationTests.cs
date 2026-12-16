@@ -559,12 +559,7 @@ public sealed class TokenServiceProxyIntegrationTests
             services.AddSingleton(Mock.Of<IHttpProxyService>());
             services.AddSingleton(Mock.Of<IMetricsLogger>());
             _services = services.BuildServiceProvider();
-            TestMtlsPair pair = TestRegionalCa.DefaultPair;
-            _services.GetRequiredService<IRuntimeMtlsCredentialProvider>().SetCredentials(
-                pair.RuntimeLeaf.CertificatePem,
-                pair.RuntimeLeaf.PrivateKeyPem,
-                [pair.CaCertificatePem],
-                pair.WorkerSpiffeId);
+            SplitComputeMtlsEndToEndTests.LoadDefaultRuntimeMtls(_services);
             Registry = _services.GetRequiredService<IWorkerChannelRegistry>();
         }
 

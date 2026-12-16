@@ -54,7 +54,7 @@ public class WorkerProxyKestrelTests
         Assert.Equal("http", endpoints.GetManagementAddress().Scheme);
         Assert.Equal("http", workerAddress.Scheme);
         Assert.Equal("https", endpoints.GetRelayAddress(FunctionRpcRelaySide.Runtime).Scheme);
-        Assert.Equal(WorkerProxyEndpointConfiguration.HttpListenerScheme, endpoints.GetHttpAddress().Scheme);
+        Assert.Equal(WorkerProxyEndpointConfiguration.RuntimeFacingScheme, endpoints.GetHttpAddress().Scheme);
         Assert.Equal("https", endpoints.GetHttpAddress().Scheme);
         Assert.True(IPAddress.IsLoopback(IPAddress.Parse(workerAddress.Host)));
         Assert.False(endpoints.TryGetRelaySide(endpoints.GetManagementAddress().Port, out _));
