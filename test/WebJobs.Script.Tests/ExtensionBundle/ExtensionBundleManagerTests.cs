@@ -663,6 +663,26 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
         }
 
         [Fact]
+        public async Task GetExtensionBundle_DownloadsBundle_RemovesOnlyStaleStagingDirectoriesItCreated()
+        {
+            string staleStaging = Path.Combine(_downloadPath, ScriptConstants.ExtensionBundleStagingDirectoryPrefix + Guid.NewGuid().ToString("N"));
+            string unrelated = Path.Combine(_downloadPath, ScriptConstants.ExtensionBundleStagingDirectoryPrefix + "backup");
+            foreach (string directory in new[] { staleStaging, unrelated })
+            {
+                Directory.CreateDirectory(directory);
+                Directory.SetLastWriteTimeUtc(directory, DateTime.UtcNow.AddDays(-1));
+            }
+
+            var options = GetTestExtensionBundleOptions(BundleId, "[2.*, 3.0.0)");
+            var manager = GetExtensionBundleManager(options, GetTestAppServiceEnvironment());
+
+            await manager.GetExtensionBundlePath(new HttpClient(new BundleZipHandler("2.0.1", BundleZipEntries)));
+
+            Assert.False(Directory.Exists(staleStaging));
+            Assert.True(Directory.Exists(unrelated));
+        }
+
+        [Fact]
         public async Task GetExtensionBundle_UnmarkedBundleAtDownloadLocation_RepairsSameVersion()
         {
             var options = GetTestExtensionBundleOptions(BundleId, "[2.*, 3.0.0)");

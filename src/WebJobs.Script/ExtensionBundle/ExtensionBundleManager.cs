@@ -555,7 +555,10 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
                 DateTime threshold = DateTime.UtcNow - StaleStagingDirectoryAge;
                 foreach (string directory in FileUtility.Instance.Directory.EnumerateDirectories(_options.DownloadPath, ScriptConstants.ExtensionBundleStagingDirectoryPrefix + "*"))
                 {
-                    if (FileUtility.Instance.Directory.GetLastWriteTimeUtc(directory) < threshold)
+                    // Only directories named by InstallExtensionBundleAsync are removed, so a similarly named directory in a configured download path is kept.
+                    string suffix = Path.GetFileName(directory).Substring(ScriptConstants.ExtensionBundleStagingDirectoryPrefix.Length);
+                    if (Guid.TryParseExact(suffix, "N", out _)
+                        && FileUtility.Instance.Directory.GetLastWriteTimeUtc(directory) < threshold)
                     {
                         TryDeleteDirectory(directory);
                     }
