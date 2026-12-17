@@ -38,22 +38,22 @@ internal sealed class ClientInstanceManager : LegionInstanceManager
     }
 
     /// <inheritdoc />
-    public override Task<string> ValidateContext(HostAssignmentContext assignmentContext)
+    public override Task<string?> ValidateContext(HostAssignmentContext assignmentContext)
     {
         if (assignmentContext is null)
         {
-            return Task.FromResult("Assignment context is required.");
+            return Task.FromResult<string?>("Assignment context is required.");
         }
 
         if (assignmentContext.IsWarmupRequest)
         {
-            return Task.FromResult<string>(null!);
+            return Task.FromResult<string?>(null);
         }
 
         WorkerMtlsContext? mtls = assignmentContext.WorkerMtls;
         if (mtls is null)
         {
-            return Task.FromResult("workerMtls is required in split-compute mode.");
+            return Task.FromResult<string?>("workerMtls is required in split-compute mode.");
         }
 
         if (!MtlsCredentials.TryLoad(
@@ -64,16 +64,16 @@ internal sealed class ClientInstanceManager : LegionInstanceManager
             out MtlsCredentials? credentials,
             out string? invalidField))
         {
-            return Task.FromResult($"workerMtls.{invalidField} is missing or invalid.");
+            return Task.FromResult<string?>($"workerMtls.{invalidField} is missing or invalid.");
         }
 
         credentials.Dispose();
 
-        return Task.FromResult<string>(null!);
+        return Task.FromResult<string?>(null);
     }
 
     /// <inheritdoc />
-    protected override Task<string> ApplyContextAsync(HostAssignmentContext assignmentContext)
+    protected override Task<string?> ApplyContextAsync(HostAssignmentContext assignmentContext)
     {
         ArgumentNullException.ThrowIfNull(assignmentContext);
 
@@ -84,7 +84,7 @@ internal sealed class ClientInstanceManager : LegionInstanceManager
             mtls?.CaTrustBundlePem,
             mtls?.ExpectedPeerSpiffeId);
 
-        return Task.FromResult<string>(null!);
+        return Task.FromResult<string?>(null);
     }
 
     internal static void LoadMtlsCredentials(IServiceProvider services, WorkerMtlsContext mtls)
