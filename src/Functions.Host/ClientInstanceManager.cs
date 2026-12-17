@@ -40,11 +40,6 @@ internal sealed class ClientInstanceManager : LegionInstanceManager
     /// <inheritdoc />
     public override Task<string?> ValidateContext(HostAssignmentContext assignmentContext)
     {
-        if (assignmentContext is null)
-        {
-            return Task.FromResult<string?>("Assignment context is required.");
-        }
-
         if (assignmentContext.IsWarmupRequest)
         {
             return Task.FromResult<string?>(null);
