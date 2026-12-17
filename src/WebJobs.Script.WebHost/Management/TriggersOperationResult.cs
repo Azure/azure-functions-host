@@ -14,5 +14,11 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Management
         /// Gets or sets the error string in the case of a failed operation.
         /// </summary>
         public string Error { get; set; }
+
+        /// <summary>
+        /// Gets or sets a value indicating whether the platform reported that it didn't store the payload when its store
+        /// had to succeed (Flex Consumption). Key and function writes fail when this is set, so the caller retries.
+        /// </summary>
+        public bool PlatformStoreFailed { get; set; }
     }
 }

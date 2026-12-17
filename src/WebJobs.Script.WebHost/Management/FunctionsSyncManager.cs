@@ -5,6 +5,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
@@ -66,7 +67,6 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Management
         private readonly IAzureBlobStorageProvider _azureBlobStorageProvider;
         private readonly IScriptHostManager _scriptHostManager;
         private readonly IMeshServiceClient _meshServiceClient;
-        private readonly bool _notifyPlatformOnSync;
 
         private BlobClient _hashBlobClient;
 
@@ -84,7 +84,6 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Management
             _azureBlobStorageProvider = azureBlobStorageProvider;
             _scriptHostManager = scriptHostManager;
             _meshServiceClient = meshServiceClient ?? NullMeshServiceClient.Instance;
-            _notifyPlatformOnSync = environment?.ShouldNotifyPlatformOnSync() ?? false;
         }
 
         internal bool ArmCacheEnabled
@@ -126,6 +125,19 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Management
             {
                 await _syncSemaphore.WaitAsync();
 
+                if (_environment.IsSyncTriggersSqlDisabled())
+                {
+                    // The platform stores the payload on foreground syncs and pulls it from the host itself, so the
+                    // hash blob and payload (with secrets) aren't read here. Background syncs only republish to SQL,
+                    // so they do nothing.
+                    if (!isBackgroundSync && !await NotifyPlatformTriggersStoreAsync())
+                    {
+                        SetPlatformStoreFailed(result);
+                    }
+
+                    return result;
+                }
+
                 var hashBlobClient = await GetHashBlobAsync();
                 if (isBackgroundSync && hashBlobClient == null && !_environment.IsAnyKubernetesEnvironment())
                 {
@@ -156,17 +168,25 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Management
 
                 if (shouldSyncTriggers)
                 {
+                    // Foreground syncs (ARM operations and explicit synctriggers) on Flex Consumption serving workers
+                    // notify the platform, in parallel with the SQL publish.
+                    var platformStoreTask = !isBackgroundSync && _environment.ShouldNotifyPlatformOnSync()
+                        ? NotifyPlatformTriggersStoreAsync()
+                        : Task.FromResult(true);
                     var (success, error) = await SetTriggersAsync(payload.Content);
                     if (success && newHash != null)
                     {
                         await UpdateHashAsync(hashBlobClient, newHash);
                     }
-                    if (success)
-                    {
-                        await NotifyPlatformIfEnabledAsync();
-                    }
                     result.Success = success;
                     result.Error = error;
+
+                    if (!await platformStoreTask)
+                    {
+                        // The platform's store had to succeed and didn't: fail the sync, and key and function writes,
+                        // so the caller retries.
+                        SetPlatformStoreFailed(result);
+                    }
                 }
             }
             catch (Exception ex)
@@ -309,26 +329,56 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Management
         }
 
         /// <summary>
-        /// Performs a best-effort notification to the platform when triggers are synchronized.
+        /// Notifies the platform that triggers were synchronized, so it can store the payload. The platform owns the
+        /// store mode and answers 502 (not stored) or 504 (no confirmation in time) only when its store must succeed.
+        /// With the SQL publish enabled any other failure is logged and doesn't fail the sync; with it disabled the
+        /// platform's store is the only copy, so any failure fails the sync.
         /// </summary>
         /// <remarks>
         /// Exposed as <see langword="internal"/> for direct unit testing.
         /// </remarks>
-        internal async Task NotifyPlatformIfEnabledAsync()
+        /// <returns><see langword="false"/> if the platform reported that it didn't store the payload; otherwise, <see langword="true"/>.</returns>
+        internal async Task<bool> NotifyPlatformTriggersStoreAsync()
         {
-            if (!_notifyPlatformOnSync)
-            {
-                return;
-            }
-
             try
             {
                 await _meshServiceClient.NotifyTriggersChanged();
+                _logger.LogInformation("Platform notified of triggers change.");
+                return true;
+            }
+            catch (HttpRequestException exc) when (exc.StatusCode is HttpStatusCode.BadGateway or HttpStatusCode.GatewayTimeout)
+            {
+                _logger.LogWarning(exc, "Platform didn't store the triggers payload (StatusCode={statusCode}).", exc.StatusCode);
+                return false;
             }
             catch (Exception exc) when (!exc.IsFatal())
             {
                 _logger.LogWarning(exc, "Failed to notify platform of triggers change.");
+                return !_environment.IsSyncTriggersSqlDisabled();
             }
+        }
+
+        /// <inheritdoc />
+        public async Task<TriggersOperationResult> TryNotifyPlatformTriggersStoreAsync()
+        {
+            var result = new TriggersOperationResult
+            {
+                Success = true
+            };
+
+            if (_environment.ShouldNotifyPlatformOnSync() && !await NotifyPlatformTriggersStoreAsync())
+            {
+                SetPlatformStoreFailed(result);
+            }
+
+            return result;
+        }
+
+        private static void SetPlatformStoreFailed(TriggersOperationResult result)
+        {
+            result.Success = false;
+            result.Error = "Platform didn't store the triggers payload.";
+            result.PlatformStoreFailed = true;
         }
 
         internal async Task<BlobClient> GetHashBlobAsync()

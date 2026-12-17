@@ -246,6 +246,33 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Integration.Management
             await Assert.ThrowsAsync<HttpRequestException>(() => _meshServiceClient.NotifyTriggersChanged());
         }
 
+        [Theory]
+        [InlineData(false, "OK", true)]
+        [InlineData(true, "{\"timestamp\":1,\"status\":\"stored\"}", true)]
+        [InlineData(true, "OK", false)]
+        [InlineData(true, "", false)]
+        [InlineData(true, "{\"timestamp\":1,\"status\":\"skipped\"}", false)]
+        public async Task NotifyTriggersChanged_SqlDisabled_RequiresConfirmedStore(bool sqlDisabled, string body, bool expectedSuccess)
+        {
+            _environment.SetEnvironmentVariable(EnvironmentSettingNames.AzureWebsiteSku, ScriptConstants.FlexConsumptionSku);
+            _environment.SetEnvironmentVariable(EnvironmentSettingNames.FunctionsSyncTriggersSqlDisabled, sqlDisabled ? "1" : null);
+            _handlerMock.Protected().Setup<Task<HttpResponseMessage>>(
+                    "SendAsync",
+                    ItExpr.IsAny<HttpRequestMessage>(),
+                    ItExpr.IsAny<CancellationToken>())
+                .ReturnsAsync(new HttpResponseMessage { StatusCode = HttpStatusCode.OK, Content = new StringContent(body) });
+
+            if (expectedSuccess)
+            {
+                await _meshServiceClient.NotifyTriggersChanged();
+            }
+            else
+            {
+                var exception = await Assert.ThrowsAsync<HttpRequestException>(() => _meshServiceClient.NotifyTriggersChanged());
+                Assert.Equal(HttpStatusCode.BadGateway, exception.StatusCode);
+            }
+        }
+
         [Fact]
         public async Task IgnoresGlobalSerializer()
         {

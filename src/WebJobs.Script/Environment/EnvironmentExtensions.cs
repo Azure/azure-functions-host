@@ -389,14 +389,33 @@ namespace Microsoft.Azure.WebJobs.Script
         }
 
         /// <summary>
-        /// Gets a value indicating whether the host should notify the platform when triggers are synchronized,
-        /// based on the <see cref="FunctionsNotifyPlatformOnSync"/> environment variable.
+        /// Gets a value indicating whether the host should notify the platform when triggers are synchronized, so the
+        /// platform can store the sync triggers payload. True for Flex Consumption workers in the <c>http</c> function
+        /// group, which take every ARM key/function write and explicit synctriggers call, and for workers with no
+        /// function group (serving split runtime pods, which take the same calls). The platform decides whether it
+        /// stores the payload and whether that store must succeed.
         /// </summary>
         /// <param name="environment">The environment to verify.</param>
         /// <returns><see langword="true"/> if platform notification is enabled; otherwise, <see langword="false"/>.</returns>
         public static bool ShouldNotifyPlatformOnSync(this IEnvironment environment)
         {
-            return bool.TryParse(environment.GetEnvironmentVariable(FunctionsNotifyPlatformOnSync), out bool enabled) && enabled;
+            return environment.IsFlexConsumptionSku()
+                && (!environment.TryGetFunctionsTargetGroup(out string group)
+                    || string.Equals(group, FunctionGroups.Http, StringComparison.OrdinalIgnoreCase));
+        }
+
+        /// <summary>
+        /// Gets a value indicating whether the platform stores the sync triggers payload instead of the host publishing
+        /// it to SQL. The platform sets <c>FUNCTIONS_SYNC_TRIGGERS_SQL_DISABLED=1</c> only on Flex Consumption workers
+        /// whose payload it stores as the only copy. It applies only to workers that notify the platform (see
+        /// <see cref="ShouldNotifyPlatformOnSync"/>), so the SQL publish is never skipped without a platform store.
+        /// </summary>
+        /// <param name="environment">The environment to verify.</param>
+        /// <returns><see langword="true"/> if the SQL publish is disabled; otherwise, <see langword="false"/>.</returns>
+        public static bool IsSyncTriggersSqlDisabled(this IEnvironment environment)
+        {
+            return environment.ShouldNotifyPlatformOnSync()
+                && string.Equals(environment.GetEnvironmentVariable(EnvironmentSettingNames.FunctionsSyncTriggersSqlDisabled), "1", StringComparison.Ordinal);
         }
 
         /// <summary>

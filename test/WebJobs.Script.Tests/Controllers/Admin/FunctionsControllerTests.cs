@@ -11,6 +11,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Infrastructure;
 using Microsoft.Azure.WebJobs.Extensions.Http;
 using Microsoft.Azure.WebJobs.Host;
 using Microsoft.Azure.WebJobs.Script.Description;
@@ -224,6 +225,26 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
             var response = (StatusCodeResult)await testController.CreateOrUpdate(testFunctionName, functionsMetadataMock.Object, fileMonitoringServiceMock.Object);
 
             Assert.Equal((int)HttpStatusCode.InternalServerError, response.StatusCode);
+        }
+
+        [Theory]
+        [InlineData(false, StatusCodes.Status404NotFound)]
+        [InlineData(true, StatusCodes.Status500InternalServerError)]
+        public async Task Delete_FunctionNotFound_RepeatsPlatformStore(bool storeFailed, int expectedStatus)
+        {
+            var functionsManagerMock = new Mock<IWebFunctionsManager>();
+            functionsManagerMock.Setup(p => p.TryGetFunction("function1", It.IsAny<HttpRequest>())).ReturnsAsync((false, null));
+            var syncManagerMock = new Mock<IFunctionsSyncManager>(MockBehavior.Strict);
+            syncManagerMock.Setup(p => p.TryNotifyPlatformTriggersStoreAsync())
+                .ReturnsAsync(new TriggersOperationResult { Success = !storeFailed, PlatformStoreFailed = storeFailed, Error = storeFailed ? "Platform didn't store the triggers payload." : null });
+            var testController = new FunctionsController(functionsManagerMock.Object, new Mock<IWebJobsRouter>().Object, new LoggerFactory(), new OptionsWrapper<ScriptApplicationHostOptions>(new ScriptApplicationHostOptions()));
+            testController.ControllerContext.HttpContext = new DefaultHttpContext();
+
+            var result = (IStatusCodeActionResult)await testController.Delete("function1", null, syncManagerMock.Object);
+
+            // Only the platform store is repeated; nothing is published to Antares.
+            Assert.Equal(expectedStatus, result.StatusCode);
+            syncManagerMock.Verify(p => p.TryNotifyPlatformTriggersStoreAsync(), Times.Once);
         }
 
         protected virtual void Dispose(bool disposing)
