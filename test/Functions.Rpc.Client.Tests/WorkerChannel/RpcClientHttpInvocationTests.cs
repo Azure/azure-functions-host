@@ -5,7 +5,6 @@ using System;
 using System.IO;
 using System.Text;
 using System.Threading.Tasks;
-using System.Threading.Tasks.Dataflow;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Azure.WebJobs.Script;
 using Microsoft.Azure.WebJobs.Script.Description;
@@ -92,7 +91,7 @@ public sealed class RpcClientHttpInvocationTests
         FunctionMetadata function = await LoadFunctionAsync(worker, "timerTrigger");
         ScriptInvocationContext invocation = CreateInvocation(function);
 
-        Assert.True(await worker.Channel.FunctionInputBuffers[function.GetFunctionId()].SendAsync(invocation));
+        Assert.True(worker.Channel.TryPostInvocation(invocation));
         StreamingMessage request = await worker.ReadRequestAsync(StreamingMessage.ContentOneofCase.InvocationRequest);
         await worker.SendInvocationResponseAsync(request.InvocationRequest.InvocationId);
 
@@ -116,13 +115,14 @@ public sealed class RpcClientHttpInvocationTests
         ScriptInvocationContext invocation = CreateInvocation(function);
         using MemoryStream body = new(Encoding.UTF8.GetBytes("HTTP body must not be serialized over gRPC"));
         HttpRequest httpRequest = new DefaultHttpContext().Request;
+        httpRequest.HttpContext.Items[ScriptConstants.AzureFunctionsHttpTriggerContext] = new();
         httpRequest.Method = "POST";
         httpRequest.Host = new("incoming.example");
         httpRequest.Body = body;
         httpRequest.ContentType = "text/plain";
         invocation.Inputs = [("req", DataType.String, httpRequest)];
 
-        Assert.True(await worker.Channel.FunctionInputBuffers[function.GetFunctionId()].SendAsync(invocation));
+        Assert.True(worker.Channel.TryPostInvocation(invocation));
         StreamingMessage request = await worker.ReadRequestAsync(StreamingMessage.ContentOneofCase.InvocationRequest);
 
         Assert.Equal(new RpcHttp(), Assert.Single(request.InvocationRequest.InputData).Data.Http);
@@ -148,7 +148,7 @@ public sealed class RpcClientHttpInvocationTests
         httpRequest.ContentLength = body.Length;
         invocation.Inputs = [("req", DataType.String, httpRequest)];
 
-        Assert.True(await worker.Channel.FunctionInputBuffers[function.GetFunctionId()].SendAsync(invocation));
+        Assert.True(worker.Channel.TryPostInvocation(invocation));
         StreamingMessage request = await worker.ReadRequestAsync(StreamingMessage.ContentOneofCase.InvocationRequest);
         RpcHttp http = Assert.Single(request.InvocationRequest.InputData).Data.Http;
 

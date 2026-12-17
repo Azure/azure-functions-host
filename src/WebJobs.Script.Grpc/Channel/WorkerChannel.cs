@@ -14,6 +14,7 @@ using System.Threading.Channels;
 using System.Threading.Tasks;
 using System.Threading.Tasks.Dataflow;
 using Google.Protobuf.Collections;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Azure.WebJobs.Host;
 using Microsoft.Azure.WebJobs.Logging;
 using Microsoft.Azure.WebJobs.Script.AppCapabilities;
@@ -63,8 +64,10 @@ namespace Microsoft.Azure.WebJobs.Script.Grpc
         private readonly WaitCallback _processInbound;
         private readonly IInvocationMessageDispatcherFactory _messageDispatcherFactory;
         private readonly Lock _disposeLock = new();
+        private readonly ReaderWriterLockSlim _invocationGate = new();
         private readonly object _syncLock = new object();
         private readonly object _metadataLock = new object();
+        private readonly ConcurrentDictionary<Guid, ScriptInvocationContext> _acceptedInvocations = new();
         private readonly Dictionary<MsgType, Queue<PendingItem>> _pendingActions = new();
         private readonly ChannelWriter<StreamingMessage> _outbound;
         private readonly ChannelReader<StreamingMessage> _inbound;
@@ -83,8 +86,8 @@ namespace Microsoft.Azure.WebJobs.Script.Grpc
         private IMetricsLogger _metricsLogger;
         private List<IDisposable> _eventSubscriptions = new List<IDisposable>();
         private ConcurrentBag<IDisposable> _inputLinks = new ConcurrentBag<IDisposable>();
-        private bool _disposing;
-        private bool _disposed;
+        private volatile bool _disposing;
+        private volatile bool _disposed;
         private IDisposable _functionLoadRequestResponseEvent;
         private WorkerInitResponse _initMessage;
         private IDictionary<string, Exception> _functionLoadErrors = new ConcurrentDictionary<string, Exception>();
@@ -92,6 +95,7 @@ namespace Microsoft.Azure.WebJobs.Script.Grpc
         private ConcurrentDictionary<string, ExecutingInvocation> _executingInvocations = new();
         private IDictionary<string, BufferBlock<ScriptInvocationContext>> _functionInputBuffers = new ConcurrentDictionary<string, BufferBlock<ScriptInvocationContext>>();
         private ConcurrentDictionary<string, TaskCompletionSource<bool>> _workerStatusRequests = new ConcurrentDictionary<string, TaskCompletionSource<bool>>();
+        private volatile Exception _shutdownException;
         private IDisposable _startLatencyMetric;
         private IEnumerable<FunctionMetadata> _functions;
         private TaskCompletionSource<bool> _reloadTask = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -188,8 +192,7 @@ namespace Microsoft.Azure.WebJobs.Script.Grpc
         /// <inheritdoc />
         public string Id => _workerId;
 
-        /// <inheritdoc />
-        public IDictionary<string, BufferBlock<ScriptInvocationContext>> FunctionInputBuffers => _functionInputBuffers;
+        internal IDictionary<string, BufferBlock<ScriptInvocationContext>> FunctionInputBuffers => _functionInputBuffers;
 
         /// <inheritdoc />
         public RpcWorkerConfig WorkerConfig => _workerConfig;
@@ -224,6 +227,80 @@ namespace Microsoft.Azure.WebJobs.Script.Grpc
             get => _state;
             set => _state = value;
         }
+
+        /// <inheritdoc />
+        public virtual bool TryPostInvocation(ScriptInvocationContext invocationContext)
+        {
+            ArgumentNullException.ThrowIfNull(invocationContext);
+
+            string functionId = invocationContext.FunctionMetadata.GetFunctionId();
+            if (!_functionInputBuffers.TryGetValue(functionId, out BufferBlock<ScriptInvocationContext> inputBuffer))
+            {
+                throw new InvalidOperationException(
+                    $"Function '{invocationContext.FunctionMetadata.Name}' is not loaded by worker '{Id}'.");
+            }
+
+            if (!TryTrackInvocation(invocationContext, out bool added, out _))
+            {
+                return false;
+            }
+
+            if (inputBuffer.Post(invocationContext))
+            {
+                return true;
+            }
+
+            if (added)
+            {
+                RemoveAcceptedInvocation(invocationContext);
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Gets a currently applied worker capability without waiting for initialization.
+        /// </summary>
+        /// <param name="name">The capability name.</param>
+        /// <returns>The applied capability value, or <see langword="null"/> when absent.</returns>
+        protected string GetCapabilityState(string name) => _workerCapabilities.GetCapabilityState(name);
+
+        /// <summary>
+        /// Finds the invocation's HTTP trigger request.
+        /// </summary>
+        /// <param name="context">The invocation context.</param>
+        /// <param name="request">The HTTP trigger request when found.</param>
+        /// <returns>True when the invocation contains an HTTP trigger request.</returns>
+        protected static bool TryGetHttpRequest(ScriptInvocationContext context, out HttpRequest request)
+            => context.TryGetHttpRequest(out request);
+
+        /// <summary>
+        /// Releases accepted ownership after invocation processing and result completion.
+        /// </summary>
+        /// <param name="context">The completed invocation.</param>
+        /// <remarks>Derived channels may defer release for additional request-lifetime work without delaying the invocation result.</remarks>
+        protected virtual void OnInvocationCompleted(ScriptInvocationContext context)
+            => RemoveAcceptedInvocation(context);
+
+        /// <summary>
+        /// Gets the lifetime completion used when draining an accepted invocation.
+        /// </summary>
+        /// <param name="context">The accepted invocation.</param>
+        /// <returns>The invocation result by default; derived channels can wait for their full owned lifetime instead.</returns>
+        protected virtual Task GetInvocationCompletionTask(ScriptInvocationContext context) => context.ResultSource.Task;
+
+        /// <summary>
+        /// Releases derived invocation resources after permanent channel shutdown has removed accepted ownership.
+        /// </summary>
+        /// <param name="context">The invocation whose worker lifetime was terminated.</param>
+        protected virtual void OnInvocationTerminated(ScriptInvocationContext context) { }
+
+        /// <summary>
+        /// Runs after an unsent invocation is failed and before releasing its accepted ownership.
+        /// </summary>
+        /// <param name="context">The failed invocation.</param>
+        /// <returns>A task completing when channel-specific send-failure cleanup has finished.</returns>
+        protected virtual Task OnInvocationSendFailureAsync(ScriptInvocationContext context) => Task.CompletedTask;
 
         internal virtual void DisposeWorkerResources() { }
 
@@ -390,7 +467,7 @@ namespace Microsoft.Azure.WebJobs.Script.Grpc
                             Logger.ChannelReceivedMessage(_workerChannelLogger, _workerId, msg.ContentCase);
                         }
 
-                        DispatchMessage(msg);
+                        await ProcessInboundMessageAsync(msg);
                     }
                 }
             }
@@ -417,6 +494,18 @@ namespace Microsoft.Azure.WebJobs.Script.Grpc
                     _workerChannelLogger.LogError(ex, "Error disposing RPC message channel");
                 }
             }
+        }
+
+        /// <summary>
+        /// Processes an inbound message before the next transport message is consumed.
+        /// </summary>
+        /// <param name="message">The inbound message.</param>
+        /// <returns>A task completed after any ordered asynchronous processing has finished.</returns>
+        protected virtual ValueTask ProcessInboundMessageAsync(StreamingMessage message)
+        {
+            DispatchMessage(message);
+
+            return ValueTask.CompletedTask;
         }
 
         private void DispatchMessage(StreamingMessage msg)
@@ -527,6 +616,10 @@ namespace Microsoft.Azure.WebJobs.Script.Grpc
             initRequest.Capabilities.Add(RpcWorkerConstants.MultiStream, "10"); // TODO: make this configurable
 
             OnWorkerInitRequest(initRequest);
+            if (_workerChannelLogger.IsEnabled(LogLevel.Debug))
+            {
+                Logger.HostCapabilities(_workerChannelLogger, string.Join(", ", initRequest.Capabilities));
+            }
 
             SendStreamingMessage(new StreamingMessage
             {
@@ -961,9 +1054,17 @@ namespace Microsoft.Azure.WebJobs.Script.Grpc
 
         internal async Task SendInvocationRequest(ScriptInvocationContext context)
         {
+            bool invocationStarted = false;
+            Guid invocationId = context.ExecutionContext.InvocationId;
+            string invocationIdString = invocationId.ToString();
+            if (!TryTrackInvocation(context, out _, out Exception rejectionException))
+            {
+                context.SetException(rejectionException);
+                return;
+            }
+
             try
             {
-                string invocationId = context.ExecutionContext.InvocationId.ToString();
                 string functionId = context.FunctionMetadata.GetFunctionId();
 
                 // do not send an invocation request for functions that failed to load or could not be indexed by the worker
@@ -971,61 +1072,160 @@ namespace Microsoft.Azure.WebJobs.Script.Grpc
                 {
                     _workerChannelLogger.LogDebug("Function {functionName} failed to load", context.FunctionMetadata.Name);
                     context.SetException(exception);
-                    RemoveExecutingInvocation(invocationId);
+                    OnInvocationCompleted(context);
                     return;
                 }
                 else if (_metadataRequestErrors.TryGetValue(functionId, out exception))
                 {
                     _workerChannelLogger.LogDebug("Worker failed to load metadata for {functionName}", context.FunctionMetadata.Name);
                     context.SetException(exception);
-                    RemoveExecutingInvocation(invocationId);
+                    OnInvocationCompleted(context);
                     return;
                 }
 
                 if (context.CancellationToken.IsCancellationRequested)
                 {
-                    _workerChannelLogger.LogDebug("Cancellation was requested prior to the invocation request ('{invocationId}') being sent to the worker.", invocationId);
+                    _workerChannelLogger.LogDebug("Cancellation was requested prior to the invocation request ('{invocationId}') being sent to the worker.", invocationIdString);
 
                     // If the worker does not support handling InvocationCancel grpc messages, or if cancellation is supported and the customer opts-out
                     // of sending cancelled invocations to the worker, we will cancel the result source and not send the invocation to the worker.
                     if (!_isHandlesInvocationCancelMessageCapabilityEnabled || !JobHostOptions.Value.SendCanceledInvocationsToWorker)
                     {
                         _workerChannelLogger.LogInformation("Cancelling invocation '{invocationId}' due to cancellation token being signaled. "
-                            + "This invocation was not sent to the worker. Read more about this here: https://aka.ms/azure-functions-cancellations", invocationId);
+                            + "This invocation was not sent to the worker. Read more about this here: https://aka.ms/azure-functions-cancellations", invocationIdString);
 
                         // This will result in an invocation failure with a "FunctionInvocationCanceled" exception.
                         context.ResultSource.TrySetCanceled();
+                        OnInvocationCompleted(context);
                         return;
                     }
                 }
 
                 var invocationRequest = await context.ToRpcInvocationRequest(_workerChannelLogger, _workerCapabilities, _isSharedMemoryDataTransferEnabled, _sharedMemoryManager);
                 AddAdditionalTraceContext(invocationRequest, context);
-                _executingInvocations.TryAdd(invocationRequest.InvocationId, new(context, _messageDispatcherFactory.Create(invocationRequest.InvocationId)));
-                _metricsLogger.LogEvent(string.Format(MetricEventNames.WorkerInvoked, Id), functionName: Sanitizer.Sanitize(context.FunctionMetadata.Name));
-
-                // If the worker supports HTTP proxying, ensure this request is forwarded prior
-                // to sending the invocation request to the worker, as this will ensure the context
-                // is properly set up.
-                if (IsHttpProxyingWorker && context.FunctionMetadata.IsHttpTriggerFunction())
+                if (!TryStartInvocation(context, invocationRequest, out Exception startException))
                 {
-                    _httpProxyService.StartForwarding(context, _httpProxyEndpoint);
+                    if (startException is not null)
+                    {
+                        await FailUnsentInvocationAsync(context, startException);
+                    }
+
+                    TryCloseSharedMemoryResources(invocationIdString);
+                    return;
                 }
 
-                await SendStreamingMessageAsync(new StreamingMessage
-                {
-                    InvocationRequest = invocationRequest
-                });
+                invocationStarted = true;
+                _metricsLogger.LogEvent(string.Format(MetricEventNames.WorkerInvoked, Id), functionName: Sanitizer.Sanitize(context.FunctionMetadata.Name));
 
                 if (_isHandlesInvocationCancelMessageCapabilityEnabled)
                 {
-                    var cancellationCtr = context.CancellationToken.Register(() => SendInvocationCancel(invocationRequest.InvocationId));
-                    context.Properties.Add(ScriptConstants.CancellationTokenRegistration, cancellationCtr);
+                    RegisterInvocationCancellation(context, invocationRequest.InvocationId);
                 }
             }
             catch (Exception invokeEx)
             {
-                context.SetException(invokeEx);
+                if (invocationStarted)
+                {
+                    // Sending succeeded: only the worker response or channel termination can relinquish ownership.
+                    context.SetException(invokeEx);
+                }
+                else
+                {
+                    await FailUnsentInvocationAsync(context, invokeEx);
+                }
+            }
+        }
+
+        private async Task FailUnsentInvocationAsync(ScriptInvocationContext context, Exception exception)
+        {
+            context.SetException(exception);
+            try
+            {
+                await OnInvocationSendFailureAsync(context);
+            }
+            finally
+            {
+                string invocationId = context.ExecutionContext.InvocationId.ToString();
+                try
+                {
+                    RemoveExecutingInvocation(invocationId);
+                }
+                finally
+                {
+                    OnInvocationCompleted(context);
+                    TryCloseSharedMemoryResources(invocationId);
+                }
+            }
+        }
+
+        private bool TryStartInvocation(
+            ScriptInvocationContext context,
+            InvocationRequest invocationRequest,
+            out Exception exception)
+        {
+            exception = null;
+            ExecutingInvocation invocation =
+                new(context, _messageDispatcherFactory.Create(invocationRequest.InvocationId));
+
+            _invocationGate.EnterReadLock();
+            try
+            {
+                if (_shutdownException is not null
+                    || !_acceptedInvocations.TryGetValue(context.ExecutionContext.InvocationId, out ScriptInvocationContext acceptedContext)
+                    || !ReferenceEquals(acceptedContext, context))
+                {
+                    invocation.Dispose();
+                    return false;
+                }
+
+                if (!_executingInvocations.TryAdd(invocationRequest.InvocationId, invocation))
+                {
+                    invocation.Dispose();
+                    exception = ExceptionDispatchInfo.SetCurrentStackTrace(new InvalidOperationException(
+                        $"Invocation '{invocationRequest.InvocationId}' is already executing."));
+                    return false;
+                }
+
+                try
+                {
+                    // If the worker supports HTTP proxying, ensure this request is forwarded prior
+                    // to sending the invocation request to the worker, as this will ensure the context
+                    // is properly set up.
+                    if (IsHttpProxyingWorker && context.FunctionMetadata.IsHttpTriggerFunction())
+                    {
+                        _httpProxyService.StartForwarding(context, _httpProxyEndpoint);
+                    }
+
+                    if (!_outbound.TryWrite(new StreamingMessage { InvocationRequest = invocationRequest }))
+                    {
+                        throw new InvalidOperationException(
+                            $"Worker '{_workerId}' is no longer accepting invocation requests.");
+                    }
+
+                    return true;
+                }
+                catch (Exception startException)
+                {
+                    exception = startException;
+                    RemoveExecutingInvocation(invocationRequest.InvocationId);
+                    return false;
+                }
+            }
+            finally
+            {
+                _invocationGate.ExitReadLock();
+            }
+        }
+
+        /// <summary>
+        /// Registers cancellation against the execution owner, which disposes registrations that lose a completion race.
+        /// </summary>
+        private void RegisterInvocationCancellation(ScriptInvocationContext context, string invocationId)
+        {
+            if (_executingInvocations.TryGetValue(invocationId, out ExecutingInvocation invocation))
+            {
+                var cancellationRegistration = context.CancellationToken.Register(() => SendInvocationCancel(invocationId));
+                invocation.SetCancellationRegistration(cancellationRegistration);
             }
         }
 
@@ -1220,14 +1420,10 @@ namespace Microsoft.Azure.WebJobs.Script.Grpc
             {
                 var context = invocation.Context;
 
-                if (context.Properties.TryGetValue(ScriptConstants.CancellationTokenRegistration, out CancellationTokenRegistration ctr))
-                {
-                    await ctr.DisposeAsync();
-                    context.Properties.Remove(ScriptConstants.CancellationTokenRegistration);
-                }
-
                 try
                 {
+                    await invocation.CompleteCancellationRegistrationAsync();
+
                     if (IsHttpProxyingWorker && context.FunctionMetadata.IsHttpTriggerFunction())
                     {
                         await _httpProxyService.EnsureSuccessfulForwardingAsync(context);
@@ -1239,16 +1435,18 @@ namespace Microsoft.Azure.WebJobs.Script.Grpc
                     if (invokeResponse.Result.IsInvocationSuccess())
                     {
                         ScriptInvocationResult result = await CreateScriptInvocationResult(invokeResponse);
-                        context.ResultSource.SetResult(result);
-
-                        _metricsLogger.LogEvent(_workerInvocationSucccededMetric);
+                        if (context.ResultSource.TrySetResult(result))
+                        {
+                            _metricsLogger.LogEvent(_workerInvocationSucccededMetric);
+                        }
                     }
                     else
                     {
                         var rpcException = invokeResponse.Result.GetRpcException(userCodeExceptionHandlingEnabled);
-                        context.SetException(rpcException);
-
-                        _metricsLogger.LogEvent(_workerInvocationFailedMetric);
+                        if (context.TrySetException(rpcException))
+                        {
+                            _metricsLogger.LogEvent(_workerInvocationFailedMetric);
+                        }
                     }
                 }
                 catch (Exception exc)
@@ -1259,7 +1457,14 @@ namespace Microsoft.Azure.WebJobs.Script.Grpc
                 {
                     TryCloseSharedMemoryResources(invokeResponse);
 
-                    invocation.Dispose();
+                    try
+                    {
+                        invocation.Dispose();
+                    }
+                    finally
+                    {
+                        OnInvocationCompleted(context);
+                    }
                 }
             }
         }
@@ -1288,10 +1493,7 @@ namespace Microsoft.Azure.WebJobs.Script.Grpc
                 }
 
                 // Free memory allocated by the host (for input bindings) which was needed only for the duration of this invocation
-                if (!_sharedMemoryManager.TryFreeSharedMemoryMapsForInvocation(invokeResponse.InvocationId))
-                {
-                    _workerChannelLogger.LogWarning("Cannot free all shared memory resources for invocation: {invocationId}", invokeResponse.InvocationId);
-                }
+                TryCloseSharedMemoryResources(invokeResponse.InvocationId);
 
                 // List of shared memory maps that were produced by the worker (for output bindings)
                 IList<string> outputMaps = GetOutputMaps(invokeResponse.OutputData);
@@ -1304,6 +1506,22 @@ namespace Microsoft.Azure.WebJobs.Script.Grpc
             catch (Exception exc)
             {
                 _workerChannelLogger.LogWarning(exc, "Failed to cleanup shared memory resources");
+            }
+        }
+
+        private void TryCloseSharedMemoryResources(string invocationId)
+        {
+            try
+            {
+                if (_isSharedMemoryDataTransferEnabled &&
+                    !_sharedMemoryManager.TryFreeSharedMemoryMapsForInvocation(invocationId))
+                {
+                    _workerChannelLogger.LogWarning("Cannot free all shared memory resources for invocation: {invocationId}", invocationId);
+                }
+            }
+            catch (Exception exception)
+            {
+                _workerChannelLogger.LogWarning(exception, "Failed to cleanup shared memory resources");
             }
         }
 
@@ -1527,7 +1745,7 @@ namespace Microsoft.Azure.WebJobs.Script.Grpc
         /// <summary>
         /// Allows derived channels to complete topology-specific operations when transport or shutdown fails.
         /// </summary>
-        /// <param name="exception">The channel failure.</param>
+        /// <param name="exception">The channel failure, or null during graceful shutdown.</param>
         protected virtual void OnChannelFailure(Exception exception)
         {
         }
@@ -1608,6 +1826,73 @@ namespace Microsoft.Azure.WebJobs.Script.Grpc
             {
                 invocation.Dispose();
             }
+        }
+
+        private void RemoveAcceptedInvocation(ScriptInvocationContext context)
+        {
+            _acceptedInvocations.TryRemove(
+                new KeyValuePair<Guid, ScriptInvocationContext>(context.ExecutionContext.InvocationId, context));
+        }
+
+        private bool TryTrackInvocation(
+            ScriptInvocationContext context,
+            out bool added,
+            out Exception rejectionException)
+        {
+            Guid invocationId = context.ExecutionContext.InvocationId;
+            added = false;
+            while (true)
+            {
+                rejectionException = GetInvocationRejectionException();
+                if (rejectionException is not null)
+                {
+                    return false;
+                }
+
+                if (_acceptedInvocations.TryAdd(invocationId, context))
+                {
+                    added = true;
+                    rejectionException = GetInvocationRejectionException();
+                    if (rejectionException is null)
+                    {
+                        return true;
+                    }
+
+                    RemoveAcceptedInvocation(context);
+                    added = false;
+                    return false;
+                }
+
+                if (!_acceptedInvocations.TryGetValue(invocationId, out ScriptInvocationContext acceptedContext))
+                {
+                    continue;
+                }
+
+                if (!ReferenceEquals(acceptedContext, context))
+                {
+                    rejectionException = new InvalidOperationException(
+                        $"Invocation '{invocationId}' is already accepted.");
+                    return false;
+                }
+
+                rejectionException = GetInvocationRejectionException();
+                return rejectionException is null;
+            }
+        }
+
+        private Exception GetInvocationRejectionException()
+        {
+            if (_shutdownException is not null)
+            {
+                return _shutdownException;
+            }
+
+            if (_disposing || _disposed)
+            {
+                return ExceptionDispatchInfo.SetCurrentStackTrace(new ObjectDisposedException(GetType().FullName));
+            }
+
+            return null;
         }
 
         /// <summary>
@@ -1728,11 +2013,12 @@ namespace Microsoft.Azure.WebJobs.Script.Grpc
         /// <inheritdoc />
         public async Task DrainInvocationsAsync()
         {
-            _workerChannelLogger.LogDebug("Count of in-buffer invocations waiting to be drained out: {invocationCount}", _executingInvocations.Count);
-            foreach (var invocation in _executingInvocations.Values)
-            {
-                await invocation.Context.ResultSource.Task;
-            }
+            ScriptInvocationContext[] invocations = [.. _acceptedInvocations.Values];
+
+            _workerChannelLogger.LogDebug("Count of accepted invocations waiting to be drained out: {invocationCount}", invocations.Length);
+            // Draining waits for completion; individual execution failures remain on the invocation result tasks.
+            Task completion = Task.WhenAll(invocations.Select(GetInvocationCompletionTask));
+            await completion.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
 
         /// <inheritdoc />
@@ -1745,11 +2031,7 @@ namespace Microsoft.Azure.WebJobs.Script.Grpc
         public void Shutdown(Exception workerException)
         {
             TryFailPendingReload(workerException);
-            if (workerException is not null)
-            {
-                OnChannelFailure(workerException);
-            }
-
+            OnChannelFailure(workerException);
             var shutdownException = workerException;
 
             if (workerException is null || workerException is FunctionTimeoutException)
@@ -1758,12 +2040,67 @@ namespace Microsoft.Azure.WebJobs.Script.Grpc
                 shutdownException = new FunctionTimeoutAbortException("Worker channel is shutting down. Aborting function." + exceptionMessageSuffix, workerException);
             }
 
-            foreach (var invocation in _executingInvocations?.Values)
+            Dictionary<Guid, ScriptInvocationContext> invocationsToFail = [];
+            List<ExecutingInvocation> executingInvocations = [];
+            _invocationGate.EnterWriteLock();
+            try
             {
-                string invocationId = invocation.Context?.ExecutionContext?.InvocationId.ToString();
-                _workerChannelLogger.LogDebug("Worker '{workerId}' encountered a fatal error. Failing invocation: '{invocationId}'", _workerId, invocationId);
-                invocation.Context?.SetException(shutdownException);
-                RemoveExecutingInvocation(invocationId);
+                _shutdownException ??= shutdownException;
+
+                foreach (BufferBlock<ScriptInvocationContext> inputBuffer in _functionInputBuffers.Values)
+                {
+                    inputBuffer.Complete();
+                }
+
+                foreach (KeyValuePair<Guid, ScriptInvocationContext> invocation in _acceptedInvocations.ToArray())
+                {
+                    if (_acceptedInvocations.TryRemove(invocation))
+                    {
+                        invocationsToFail.TryAdd(invocation.Key, invocation.Value);
+                    }
+                }
+
+                foreach (string invocationId in _executingInvocations.Keys)
+                {
+                    if (_executingInvocations.TryRemove(invocationId, out ExecutingInvocation invocation))
+                    {
+                        executingInvocations.Add(invocation);
+                    }
+                }
+            }
+            finally
+            {
+                _invocationGate.ExitWriteLock();
+            }
+
+            foreach (BufferBlock<ScriptInvocationContext> inputBuffer in _functionInputBuffers.Values)
+            {
+                while (inputBuffer.TryReceive(out ScriptInvocationContext context))
+                {
+                    invocationsToFail.TryAdd(context.ExecutionContext.InvocationId, context);
+                }
+            }
+
+            foreach (ScriptInvocationContext context in invocationsToFail.Values)
+            {
+                FailInvocation(context, shutdownException);
+                OnInvocationTerminated(context);
+            }
+
+            foreach (ExecutingInvocation invocation in executingInvocations)
+            {
+                invocation.Dispose();
+            }
+        }
+
+        private void FailInvocation(ScriptInvocationContext context, Exception exception)
+        {
+            if (context is not null && context.TrySetException(exception))
+            {
+                _workerChannelLogger.LogDebug(
+                    "Worker '{workerId}' encountered a fatal error. Failing invocation: '{invocationId}'",
+                    _workerId,
+                    context.ExecutionContext.InvocationId);
             }
         }
 
@@ -1969,8 +2306,16 @@ namespace Microsoft.Azure.WebJobs.Script.Grpc
             }
         }
 
-        private sealed class ExecutingInvocation : IDisposable
+        /// <summary>
+        /// Owns execution resources and rejects cancellation registrations installed after completion or disposal.
+        /// </summary>
+        internal sealed class ExecutingInvocation : IDisposable
         {
+            private readonly Lock _cancellationLock = new();
+            private CancellationTokenRegistration _cancellationRegistration;
+            private bool _cancellationCompleted;
+            private bool _disposed;
+
             public ExecutingInvocation(ScriptInvocationContext context, IInvocationMessageDispatcher dispatcher)
             {
                 Context = context;
@@ -1981,9 +2326,71 @@ namespace Microsoft.Azure.WebJobs.Script.Grpc
 
             public IInvocationMessageDispatcher Dispatcher { get; }
 
+            /// <summary>
+            /// Transfers the registration to this invocation, or disposes it if cleanup already won the race.
+            /// </summary>
+            internal void SetCancellationRegistration(CancellationTokenRegistration registration)
+            {
+                lock (_cancellationLock)
+                {
+                    if (!_cancellationCompleted)
+                    {
+                        _cancellationRegistration = registration;
+                        return;
+                    }
+                }
+
+                registration.Dispose();
+            }
+
+            /// <summary>
+            /// Closes registration ownership before processing a response and asynchronously waits for any running callback.
+            /// </summary>
+            internal ValueTask CompleteCancellationRegistrationAsync()
+            {
+                CancellationTokenRegistration registration;
+                lock (_cancellationLock)
+                {
+                    registration = TakeCancellationRegistrationLocked();
+                }
+
+                return registration.DisposeAsync();
+            }
+
             public void Dispose()
             {
-                (Dispatcher as IDisposable)?.Dispose();
+                CancellationTokenRegistration registration;
+                lock (_cancellationLock)
+                {
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    _disposed = true;
+                    registration = TakeCancellationRegistrationLocked();
+                }
+
+                // A callback may be executing; never wait for it while holding the ownership lock.
+                try
+                {
+                    registration.Dispose();
+                }
+                finally
+                {
+                    (Dispatcher as IDisposable)?.Dispose();
+                }
+            }
+
+            /// <summary>
+            /// Closes registration ownership and detaches the current registration while holding the cancellation lock.
+            /// </summary>
+            private CancellationTokenRegistration TakeCancellationRegistrationLocked()
+            {
+                _cancellationCompleted = true;
+                CancellationTokenRegistration registration = _cancellationRegistration;
+                _cancellationRegistration = default;
+                return registration;
             }
         }
 
@@ -2068,6 +2475,9 @@ namespace Microsoft.Azure.WebJobs.Script.Grpc
 
             [LoggerMessage(822, LogLevel.Warning, "Failed to register app capabilities from worker '{workerId}'")]
             internal static partial void FailedToRegisterAppCapabilities(ILogger logger, Exception ex, string workerId);
+
+            [LoggerMessage(823, LogLevel.Debug, "Host capabilities: {capabilities}")]
+            internal static partial void HostCapabilities(ILogger logger, string capabilities);
         }
     }
 }

@@ -15,38 +15,57 @@ namespace Azure.Functions.Rpc.Client;
 /// Defines root-owned client-backed worker channel ownership keyed by worker ID.
 /// </summary>
 /// <remarks>
-/// An initialized channel has completed its transport connection and WorkerInit handshake. A ready channel has also
-/// been configured for the active ScriptHost function set and can accept invocations. The registry owns channel setup
-/// and disposal; ScriptHost-scoped dispatchers borrow ready channels.
+/// An initialized channel has completed its transport connection, WorkerInit handshake, and extension-source preparation.
+/// A ready channel has also been configured for the active ScriptHost function set and can accept invocations.
+/// The registry owns channel setup and disposal; ScriptHost-scoped dispatchers borrow ready channels.
 /// </remarks>
 public interface IWorkerChannelRegistry : IAsyncDisposable
 {
     /// <summary>
-    /// Atomically admits one worker or reuses its matching pending or initialized link.
+    /// Atomically admits one worker or reuses its matching pending or registered link.
     /// </summary>
     /// <remarks>
     /// This method returns after the outbound transport connects, the worker sends <c>StartStream</c>, the channel
-    /// processes a successful <c>WorkerInitResponse</c>, and the channel is registered. Function setup is independent
-    /// and is not awaited; it may already have started or completed when the caller observes the result.
+    /// processes a successful <c>WorkerInitResponse</c>, and the channel is registered. Extension-source preparation
+    /// and function setup are independent and are not awaited. Use <see cref="WaitForFirstInitializedAsync"/> before
+    /// metadata acquisition or ScriptHost startup.
     /// Use <see cref="GetReadyChannelsAsync"/> when an invocation-ready channel is required.
-    /// Matching worker IDs and gRPC endpoint URIs share initialization. Endpoints are compared using ordinal
-    /// <see cref="Uri.AbsoluteUri"/> equality. HTTP proxying is negotiated through worker capabilities.
+    /// Matching worker IDs, gRPC endpoint URIs, and Runtime identity values share the link handshake.
+    /// Endpoints are compared using ordinal <see cref="Uri.AbsoluteUri"/> equality; Runtime identity fields use
+    /// ordinal value equality. HTTP proxying is negotiated through worker capabilities.
     /// Different workers can link concurrently.
     /// Conflicting or terminal links are rejected. Failed attempts can retry after cleanup.
     /// A new attempt's deadline is shared with its waiters; a retry's deadline only ends its own wait.
     /// </remarks>
     /// <param name="workerId">The worker identifier.</param>
     /// <param name="grpcEndpoint">The absolute FunctionRpc endpoint.</param>
+    /// <param name="runtimeIdentity">Optional Runtime identity, included in exact retry matching.</param>
     /// <param name="cancellationToken">Cancels a new link attempt, or only the caller's wait for an existing attempt.</param>
     /// <returns>
-    /// The initialized and registered channel, and whether this caller started the successful attempt.
-    /// Matching retries report an existing link, including retries that waited for initialization.
+    /// The handshake-complete, registered channel, and whether this caller started the successful attempt.
+    /// Matching retries report an existing link, including retries that waited for its handshake.
     /// </returns>
     /// <exception cref="WorkerLinkException">The request conflicts with the registry's admission state.</exception>
     /// <exception cref="TimeoutException">The new link attempt or this caller's retry wait exceeded its deadline.</exception>
     Task<WorkerLinkResult> LinkAsync(
         string workerId,
         Uri grpcEndpoint,
+        WorkerLinkRuntimeIdentity runtimeIdentity = null,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Commits excess usable workers in one function group and capacity class to the shared drain and unlink lifecycle.
+    /// </summary>
+    /// <param name="functionGroup">The trusted function group.</param>
+    /// <param name="isAlwaysReady">The exact always-ready capacity class.</param>
+    /// <param name="desiredWorkerCount">The absolute number of matching usable workers to retain.</param>
+    /// <param name="cancellationToken">Cancels selection before drain commitment.</param>
+    /// <returns>The number of newly draining workers, without waiting for accepted work to finish.</returns>
+    /// <remarks>HTTP on-demand workers are retired only by the idle monitor.</remarks>
+    Task<int> ScaleInWorkersAsync(
+        string functionGroup,
+        bool isAlwaysReady,
+        int desiredWorkerCount,
         CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -59,18 +78,38 @@ public interface IWorkerChannelRegistry : IAsyncDisposable
     Task<bool> UnlinkAsync(string workerId, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Selects ready, on-demand HTTP workers whose continuous zero-request time exceeds the threshold, then uses the shared drain and unlink lifecycle.
+    /// </summary>
+    /// <param name="threshold">The minimum continuous idle duration. Equality does not permit retirement.</param>
+    /// <param name="cancellationToken">Cancels pending slot acquisition and waits for disposal, not disposal itself.</param>
+    /// <returns>A task that completes after eligible workers are detached and a bounded wait for disposal.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">The threshold is negative.</exception>
+    Task RetireIdleHttpWorkersAsync(TimeSpan threshold, CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Attempts to get an initialized channel.
     /// </summary>
     /// <param name="workerId">The worker identifier.</param>
     /// <param name="channel">The initialized channel when found.</param>
-    /// <returns><see langword="true"/> when the worker is linked; otherwise, <see langword="false"/>.</returns>
+    /// <returns><see langword="true"/> when the worker has completed initialization; otherwise, <see langword="false"/>.</returns>
     bool TryGetInitializedChannel(string workerId, out WorkerChannel channel);
 
     /// <summary>
-    /// Gets a snapshot of initialized channels.
+    /// Gets a read-only snapshot of initialized channels without waiting for function setup.
     /// </summary>
     /// <returns>The initialized channel snapshot.</returns>
     IReadOnlyList<WorkerChannel> GetInitializedChannels();
+
+    /// <summary>
+    /// Gets a shared task that completes on the next change to initialized workers, worker readiness, or the active function setup context.
+    /// </summary>
+    /// <returns>A shared task that completes on a change or disposal. Obtain it before sampling registry inputs.</returns>
+    /// <remarks>
+    /// Each task signals one change. Obtain a new task before sampling registry inputs again.
+    /// Reading the task does not wait for function setup. Cancel only the caller's wait, not this shared task.
+    /// Getting a task after disposal throws.
+    /// </remarks>
+    Task GetChangeTask();
 
     /// <summary>
     /// Activates a new ScriptHost setup context and configures every currently initialized channel for it.
@@ -102,9 +141,14 @@ public interface IWorkerChannelRegistry : IAsyncDisposable
     ValueTask<IReadOnlyList<WorkerChannel>> GetReadyChannelsAsync();
 
     /// <summary>
-    /// Waits without polling for the first initialized channel.
+    /// Waits without polling for a live channel whose handshake and extension-source preparation are complete.
     /// </summary>
-    /// <param name="cancellationToken">A token that cancels only this wait.</param>
-    /// <returns>An initialized channel.</returns>
+    /// <param name="cancellationToken">Cancels only this wait, not a linked worker's preparation.</param>
+    /// <returns>An initialized channel that can supply metadata for the selected extension source.</returns>
+    /// <remarks>
+    /// Advertised extension assemblies are received and extracted to disk before this wait completes. Workers without
+    /// payload support retain the existing extension-source behavior. This gate precedes ScriptHost construction
+    /// but does not mean extension startups have run or invocation listeners are ready. Link completion is independent.
+    /// </remarks>
     Task<WorkerChannel> WaitForFirstInitializedAsync(CancellationToken cancellationToken = default);
 }

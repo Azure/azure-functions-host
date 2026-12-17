@@ -93,6 +93,29 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Workers
         }
 
         [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void DefaultWorkerProcessFactory_RedirectsStandardInput_OnlyInCoreTools(bool isCoreTools)
+        {
+            var environment = new TestEnvironment();
+            if (isCoreTools)
+            {
+                environment.SetEnvironmentVariable(EnvironmentSettingNames.CoreToolsEnvironment, "1");
+            }
+
+            var workerContext = new HttpWorkerContext()
+            {
+                Arguments = new WorkerProcessArguments() { ExecutablePath = "test" },
+                Port = 456
+            };
+            DefaultWorkerProcessFactory defaultWorkerProcessFactory = new DefaultWorkerProcessFactory(environment, _loggerFactory);
+
+            using Process childProcess = defaultWorkerProcessFactory.CreateWorkerProcess(workerContext);
+
+            Assert.Equal(isCoreTools, childProcess.StartInfo.RedirectStandardInput);
+        }
+
+        [Theory]
         [MemberData(nameof(InvalidWorkerContexts))]
         internal void DefaultWorkerProcessFactory_InvalidWorkerContext_Throws(WorkerContext workerContext)
         {

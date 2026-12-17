@@ -61,6 +61,8 @@ namespace Microsoft.Azure.WebJobs.Script.Workers
             {
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
+                // Don't let workers inherit the stdin pipe that Core Tools' host wrapper is reading.
+                RedirectStandardInput = _environment.IsCoreTools(),
                 CreateNoWindow = true,
                 UseShellExecute = false,
                 ErrorDialog = false,

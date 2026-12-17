@@ -26,13 +26,14 @@ public sealed class RpcClientWorkerFunctionMetadataProviderTests
     private readonly List<WorkerChannel> _channels = [];
     private readonly Mock<IWorkerChannelRegistry> _registry = new();
     private readonly Mock<IWorkerRuntimeResolver> _runtimeResolver = new();
+    private TaskCompletionSource _channelChanged = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public RpcClientWorkerFunctionMetadataProviderTests()
     {
         _registry.Setup(registry => registry.GetInitializedChannels())
             .Returns(() => [.. _channels]);
-        _registry.Setup(registry => registry.WaitForFirstInitializedAsync(It.IsAny<CancellationToken>()))
-            .Returns((CancellationToken cancellationToken) => WaitForChannelAsync(cancellationToken));
+        _registry.Setup(registry => registry.GetChangeTask())
+            .Returns(() => _channelChanged.Task);
         _registry.Setup(registry => registry.UnlinkAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(true);
         _runtimeResolver.Setup(resolver => resolver.GetWorkerRuntime(It.IsAny<string>()))
@@ -65,6 +66,35 @@ public sealed class RpcClientWorkerFunctionMetadataProviderTests
     }
 
     [Fact]
+    public async Task GetFunctionMetadataAsync_PreservesWholeAppGroupsThroughValidationAndCache()
+    {
+        await using ClientWorkerChannelTestHarness worker = await ClientWorkerChannelTestHarness.CreateAsync(
+            "http-indexer", functionGroupName: "http", maxHttpConcurrency: "16");
+        _channels.Add(worker.Channel);
+        RpcClientWorkerFunctionMetadataProvider provider = CreateProvider();
+        RpcFunctionMetadata queue = CreateMetadata("QueueProcessor", "queue", """{"type":"queueTrigger","name":"item","direction":"in"}""");
+        queue.Properties.Add("FunctionGroupName", "http");
+        Task<FunctionMetadataResult> request = provider.GetFunctionMetadataAsync([]);
+        await worker.ReadRequestAsync(StreamingMessage.ContentOneofCase.FunctionsMetadataRequest);
+        await worker.SendFunctionMetadataResponseAsync(
+        [
+            CreateMetadata("Http", "http", HttpTriggerBinding),
+            CreateMetadata("Durable", "durable", """{"type":"orchestrationTrigger","name":"context","direction":"in"}"""),
+            CreateMetadata("Blob", "blob", """{"type":"blobTrigger","source":"EventGrid","name":"item","direction":"in"}"""),
+            queue,
+            CreateMetadata("LegacyBlob", "legacy", """{"type":"blobTrigger","name":"item","direction":"in"}"""),
+        ]);
+        FunctionMetadataResult result = await request.WaitAsync(TestTimeout);
+
+        Assert.Equal(["http", "durable", "blob", "function:QueueProcessor", "function:LegacyBlob"],
+            result.Functions.Select(function => function.GetFunctionGroup()));
+        Assert.Equal("http", result.Functions[3].Properties["FunctionGroupName"]);
+        Assert.Same(result, await provider.GetFunctionMetadataAsync([]));
+        Assert.Equal(["http", "durable", "blob", "function:QueueProcessor", "function:LegacyBlob"],
+            (await provider.GetFunctionMetadataAsync([])).Functions.Select(function => function.GetFunctionGroup()));
+    }
+
+    [Fact]
     public async Task GetFunctionMetadataAsync_WaitsForFirstInitializedChannel()
     {
         await using ClientWorkerChannelTestHarness worker = await ClientWorkerChannelTestHarness.CreateAsync("worker");
@@ -74,10 +104,34 @@ public sealed class RpcClientWorkerFunctionMetadataProviderTests
         Assert.False(getMetadata.IsCompleted);
 
         _channels.Add(worker.Channel);
+        SignalChannelChange();
         await worker.ReadRequestAsync(StreamingMessage.ContentOneofCase.FunctionsMetadataRequest);
         await worker.SendFunctionMetadataResponseAsync([CreateMetadata("HttpFunction", "function-id", HttpTriggerBinding)]);
 
         Assert.Single((await getMetadata.WaitAsync(TestTimeout)).Functions);
+    }
+
+    [Fact]
+    public async Task GetFunctionMetadataAsync_WaitsForNonDrainingChannel()
+    {
+        await using ClientWorkerChannelTestHarness draining = await ClientWorkerChannelTestHarness.CreateAsync("draining");
+        await using ClientWorkerChannelTestHarness replacement = await ClientWorkerChannelTestHarness.CreateAsync("replacement");
+        _channels.Add(draining.Channel);
+        draining.Channel.StopAcceptingInvocations();
+        RpcClientWorkerFunctionMetadataProvider provider = CreateProvider();
+
+        Task<FunctionMetadataResult> getMetadata = provider.GetFunctionMetadataAsync([]);
+
+        Assert.False(getMetadata.IsCompleted);
+        Assert.False(draining.Transport.Requests.TryRead(out _));
+
+        _channels.Add(replacement.Channel);
+        SignalChannelChange();
+        await replacement.ReadRequestAsync(StreamingMessage.ContentOneofCase.FunctionsMetadataRequest);
+        await replacement.SendFunctionMetadataResponseAsync([CreateMetadata("HttpFunction", "function-id", HttpTriggerBinding)]);
+
+        Assert.Single((await getMetadata.WaitAsync(TestTimeout)).Functions);
+        Assert.False(draining.Transport.Requests.TryRead(out _));
     }
 
     [Fact]
@@ -332,14 +386,11 @@ public sealed class RpcClientWorkerFunctionMetadataProviderTests
             Options.Create(new FunctionMetadataOptions { UseWorkerRuntimeFromMetadata = useWorkerRuntimeFromMetadata }),
             channelWaitTimeout ?? TimeSpan.FromSeconds(10));
 
-    private async Task<WorkerChannel> WaitForChannelAsync(CancellationToken cancellationToken)
+    private void SignalChannelChange()
     {
-        while (_channels.Count == 0)
-        {
-            await Task.Delay(TimeSpan.FromMilliseconds(10), cancellationToken);
-        }
-
-        return _channels[0];
+        TaskCompletionSource previous = _channelChanged;
+        _channelChanged = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        previous.TrySetResult();
     }
 
     private static RpcFunctionMetadata CreateMetadata(

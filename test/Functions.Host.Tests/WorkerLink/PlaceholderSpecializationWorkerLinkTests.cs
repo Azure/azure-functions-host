@@ -2,11 +2,14 @@
 // Licensed under the MIT License. See License.txt in the project root for license information.
 
 using System;
+using System.Collections.Generic;
 using System.Net;
 using System.Net.Http;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Azure.Functions.Host.HostState;
 using Azure.Functions.Rpc.Client;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
@@ -30,6 +33,9 @@ public sealed class PlaceholderSpecializationWorkerLinkTests
 {
     private const string WorkerId = "worker-pod-1";
     private const string GrpcEndpoint = "http://100.64.1.12:50053";
+    private static readonly WorkerLinkRuntimeIdentity RuntimeIdentity =
+        new("functions", "runtime-pod", new("test-app", 42, "test-stamp"));
+
     private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(30);
 
     [Fact]
@@ -40,7 +46,7 @@ public sealed class PlaceholderSpecializationWorkerLinkTests
         IOptionsMonitor<ScriptApplicationHostOptions>? hostOptions = null;
         bool? linkedWithStandbyConfiguration = null;
         Mock<IWorkerChannelRegistry> registry = new();
-        registry.Setup(value => value.LinkAsync(WorkerId, new Uri(GrpcEndpoint), It.IsAny<CancellationToken>()))
+        registry.Setup(value => value.LinkAsync(WorkerId, new Uri(GrpcEndpoint), RuntimeIdentity, It.IsAny<CancellationToken>()))
             .Returns(() =>
             {
                 linkedWithStandbyConfiguration = hostOptions!.CurrentValue.IsStandbyConfiguration;
@@ -52,6 +58,9 @@ public sealed class PlaceholderSpecializationWorkerLinkTests
         registry.Setup(value => value.WaitForFirstInitializedAsync(It.IsAny<CancellationToken>()))
             .Returns((CancellationToken token) => new TaskCompletionSource<WorkerChannel>().Task.WaitAsync(token));
         registry.Setup(value => value.GetInitializedChannels()).Returns(Array.Empty<WorkerChannel>());
+        registry.Setup(value => value.GetChangeTask()).Returns(new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously).Task);
+        registry.Setup(value => value.GetReadyChannelsAsync()).Returns(
+            new ValueTask<IReadOnlyList<WorkerChannel>>(new TaskCompletionSource<IReadOnlyList<WorkerChannel>>(TaskCreationOptions.RunContinuationsAsynchronously).Task));
 
         using IHost host = CreateHost(registry.Object);
         await host.StartAsync();
@@ -87,6 +96,7 @@ public sealed class PlaceholderSpecializationWorkerLinkTests
                     services.AddWebJobsScriptHostAuthorization();
                     services.AddWebJobsScriptHost(context.Configuration, ClientWorkerComposition.Instance);
                     services.Replace(ServiceDescriptor.Singleton(registry));
+                    services.Replace(ServiceDescriptor.Singleton<IAppServerHostStateClient>(new StubAppServerHostStateClient()));
                 })
                 .Configure(app => app.UseWebJobsScriptHost()))
             .Build();
@@ -95,9 +105,19 @@ public sealed class PlaceholderSpecializationWorkerLinkTests
     {
         using HttpRequestMessage request = new(HttpMethod.Put, $"/admin/workers/{WorkerId}")
         {
-            Content = new StringContent($$"""{"workerGrpcEndpoint":"{{GrpcEndpoint}}"}""", Encoding.UTF8, "application/json"),
+            Content = new StringContent(JsonSerializer.Serialize(new
+            {
+                workerGrpcEndpoint = GrpcEndpoint,
+                runtimeIdentity = RuntimeIdentity
+            }), Encoding.UTF8, "application/json"),
         };
 
         return await client.SendAsync(request, cancellationToken);
+    }
+
+    private sealed class StubAppServerHostStateClient : IAppServerHostStateClient
+    {
+        public Task<HttpStatusCode> PublishAsync(RuntimeState state, CancellationToken cancellationToken)
+            => Task.FromResult(HttpStatusCode.OK);
     }
 }

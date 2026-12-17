@@ -82,9 +82,19 @@ public partial class FunctionRpcRelayTests
 
         public async Task<GrpcRpcException> WriteAndReadRejectionAsync(StreamingMessage message, CancellationToken cancellationToken)
         {
+            GrpcRpcException? writeFailure = null;
             try
             {
                 await WriteAsync(message, cancellationToken);
+            }
+            catch (GrpcRpcException exception)
+            {
+                // The write can be canceled before gRPC observes the server's rejection.
+                writeFailure = exception;
+            }
+
+            try
+            {
                 while (await _call.ResponseStream.MoveNext(cancellationToken))
                 {
                 }
@@ -94,7 +104,7 @@ public partial class FunctionRpcRelayTests
                 return exception;
             }
 
-            throw new InvalidOperationException("The duplicate FunctionRpc stream was not rejected.");
+            throw new InvalidOperationException("The FunctionRpc stream was not rejected.", writeFailure);
         }
 
         public ValueTask DisposeAsync()

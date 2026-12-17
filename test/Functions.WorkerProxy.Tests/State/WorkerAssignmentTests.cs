@@ -138,6 +138,96 @@ public class WorkerAssignmentTests
         Assert.Throws<ArgumentNullException>(() => Create(new Dictionary<string, string>()).IsEquivalentTo(null!));
     }
 
+    [Theory]
+    [InlineData("http", null, 16)]
+    [InlineData("HtTp", null, 16)]
+    [InlineData("http", 10, 10)]
+    [InlineData("http", 1, 1)]
+    [InlineData("http", 1000, 1000)]
+    [InlineData("background", null, null)]
+    [InlineData("background", 0, 0)]
+    [InlineData("background", 10, 10)]
+    public void Construction_NormalizesOnlyMissingHttpConcurrency(string group, int? supplied, int? effective)
+    {
+        WorkerAssignment assignment = new(WorkerStartupMode.Preconfigured, "app", group, false, new Dictionary<string, string>(), "/app", supplied);
+
+        Assert.Equal(effective, assignment.MaxHttpConcurrency);
+    }
+
+    [Theory]
+    [InlineData("http", 0)]
+    [InlineData("HtTp", 0)]
+    [InlineData("http", -1)]
+    [InlineData("http", 1001)]
+    [InlineData("background", -1)]
+    [InlineData("background", 1001)]
+    public void Construction_RejectsInvalidSuppliedConcurrency(string group, int supplied)
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new WorkerAssignment(WorkerStartupMode.Preconfigured, "app", group, false, new Dictionary<string, string>(), "/app", supplied));
+    }
+
+    [Fact]
+    public void Equality_UsesEffectiveConcurrency()
+    {
+        WorkerAssignment omitted = new(WorkerStartupMode.Preconfigured, "app", "http", false, new Dictionary<string, string>(), "/app");
+        WorkerAssignment explicitDefault = new(WorkerStartupMode.Preconfigured, "app", "http", false, new Dictionary<string, string>(), "/app", 16);
+        WorkerAssignment different = new(WorkerStartupMode.Preconfigured, "app", "http", false, new Dictionary<string, string>(), "/app", 10);
+
+        Assert.True(omitted.IsEquivalentTo(explicitDefault));
+        Assert.True(explicitDefault.IsEquivalentTo(omitted));
+        Assert.False(omitted.IsEquivalentTo(different));
+        Assert.False(different.IsEquivalentTo(omitted));
+    }
+
+    [Fact]
+    public void Equality_PreservesOriginalHttpProxyAuthority()
+    {
+        WorkerAssignment first = Create(new Dictionary<string, string>(), "worker-pod:28080");
+        WorkerAssignment same = Create(new Dictionary<string, string>(), "worker-pod:28080");
+        WorkerAssignment differentAuthority = Create(new Dictionary<string, string>(), "worker-pod:28081");
+        WorkerAssignment differentCasing = Create(new Dictionary<string, string>(), "Worker-Pod:28080");
+
+        Assert.True(first.IsEquivalentTo(same));
+        Assert.False(first.IsEquivalentTo(differentAuthority));
+        Assert.False(first.IsEquivalentTo(differentCasing));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(" ")]
+    [InlineData("worker-pod")]
+    [InlineData("127.0.0.1")]
+    [InlineData("[::1]")]
+    [InlineData("[::1]:28080")]
+    [InlineData("[2001:db8::1]:28080")]
+    [InlineData("[fe80::1%3]:28080")]
+    [InlineData("[fe80::1%253]:28080")]
+    [InlineData("[::ffff:127.0.0.1]:28080")]
+    [InlineData("fe80::1%3:28080")]
+    [InlineData("https://worker-pod:28080")]
+    [InlineData("worker-pod:28080/path")]
+    [InlineData("worker-pod:0")]
+    [InlineData("user@worker-pod:28080")]
+    public void Construction_RejectsInvalidHttpProxyAuthority(string endpoint)
+    {
+        Assert.Throws<ArgumentException>(() => Create(new Dictionary<string, string>(), endpoint));
+    }
+
+    [Theory]
+    [InlineData("worker-pod:28080")]
+    [InlineData("127.0.0.1:28080")]
+    public void Construction_AcceptsMappedHttpProxyAuthority(string endpoint)
+    {
+        WorkerAssignment assignment = Create(new Dictionary<string, string>(), endpoint);
+
+        Assert.Equal(endpoint, assignment.HttpProxyEndpoint);
+    }
+
     private static WorkerAssignment Create(IReadOnlyDictionary<string, string> environment)
-        => new(WorkerStartupMode.Preconfigured, "app", "http", false, environment, "/home/site/wwwroot");
+        => Create(environment, null);
+
+    private static WorkerAssignment Create(IReadOnlyDictionary<string, string> environment, string? httpProxyEndpoint)
+        => new(WorkerStartupMode.Preconfigured, "app", "http", false, environment, "/home/site/wwwroot",
+            httpProxyEndpoint: httpProxyEndpoint);
 }

@@ -6,6 +6,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -96,11 +97,43 @@ public class RpcClientScriptHostStartupIntegrationTests
     }
 
     [Fact]
+    public async Task FirstLink_IndexingGroupDoesNotControlInvocationRouting()
+    {
+        await using TestWorker indexer = await TestWorker.StartAsync("durable-indexer", functionGroupName: "durable");
+        await using TestWorker http = await TestWorker.StartAsync("http-worker");
+        await using ClientTestHost testHost = new();
+        using CancellationTokenSource timeout = new(TestTimeout);
+        await testHost.Host.StartAsync(timeout.Token);
+        IWorkerChannelRegistry registry = testHost.Host.Services.GetRequiredService<IWorkerChannelRegistry>();
+        IScriptHostManager manager = testHost.Host.Services.GetRequiredService<IScriptHostManager>();
+        RpcClientScriptHostStartupCoordinator coordinator = testHost.Host.Services.GetRequiredService<RpcClientScriptHostStartupCoordinator>();
+        await registry.LinkAsync("durable-indexer", indexer.Endpoint, cancellationToken: timeout.Token);
+        await coordinator.ActivationTask!.WaitAsync(timeout.Token);
+        await WaitForHostStateAsync(manager, ScriptHostState.Running, timeout.Token);
+        await indexer.Service.FunctionLoaded.Task.WaitAsync(timeout.Token);
+        IServiceProvider scriptServices = Assert.IsAssignableFrom<IServiceProvider>(manager.Services);
+        ScriptHost scriptHost = scriptServices.GetRequiredService<ScriptHost>();
+        Assert.Equal("http", Assert.Single(scriptHost.Functions).Metadata.GetFunctionGroup());
+
+        Task<string> invocation = InvokeHttpFunctionAsync(scriptHost, timeout.Token);
+        Assert.False(invocation.IsCompleted);
+        await registry.LinkAsync("http-worker", http.Endpoint, cancellationToken: timeout.Token);
+        string selectedWorker = await invocation.WaitAsync(timeout.Token);
+
+        Assert.Equal("http-worker", selectedWorker);
+        Assert.Equal(0, indexer.Service.Invocations);
+        Assert.Equal(1, indexer.Service.MetadataRequests);
+        Assert.Equal(0, http.Service.MetadataRequests);
+        Assert.Equal(1, indexer.Service.FunctionLoadRequests);
+        Assert.Equal(1, http.Service.FunctionLoadRequests);
+    }
+
+    [Fact]
     public async Task FirstLink_IndexesWorkerMetadataWithExistingHostConfiguration_AndThreeWorkersServeInvocations()
     {
-        await using TestWorker firstWorker = await TestWorker.StartAsync("first");
-        await using TestWorker secondWorker = await TestWorker.StartAsync("second");
-        await using TestWorker thirdWorker = await TestWorker.StartAsync("third");
+        await using TestWorker firstWorker = await TestWorker.StartAsync("first", maxHttpConcurrency: 7);
+        await using TestWorker secondWorker = await TestWorker.StartAsync("second", maxHttpConcurrency: 13);
+        await using TestWorker thirdWorker = await TestWorker.StartAsync("third", maxHttpConcurrency: 10);
         using CancellationTokenSource timeout = new(TestTimeout);
 
         await using (ClientTestHost testHost = new())
@@ -110,6 +143,7 @@ public class RpcClientScriptHostStartupIntegrationTests
             IHostConfigurationSourceProvider sourceProvider = testHost.Host.Services.GetRequiredService<IHostConfigurationSourceProvider>();
             RpcClientScriptHostStartupCoordinator coordinator = testHost.Host.Services.GetRequiredService<RpcClientScriptHostStartupCoordinator>();
             IScriptHostManager manager = testHost.Host.Services.GetRequiredService<IScriptHostManager>();
+            RuntimeStateManager runtimeState = testHost.Host.Services.GetRequiredService<RuntimeStateManager>();
 
             Assert.Null(manager.Services);
             Assert.Throws<InvalidOperationException>(() => sourceProvider.GetConfigurationSource());
@@ -128,6 +162,9 @@ public class RpcClientScriptHostStartupIntegrationTests
             Assert.Equal("1", firstWorker.Service.InitRequest!.Capabilities["HostConfiguration"]);
             IServiceProvider scriptServices = Assert.IsAssignableFrom<IServiceProvider>(manager.Services);
             ScriptHost scriptHost = scriptServices.GetRequiredService<ScriptHost>();
+            Assert.Same(runtimeState, scriptServices.GetRequiredService<IRuntimeStateManager>());
+            RuntimeState firstState = await WaitForRuntimeStateAsync(runtimeState, state => state.HttpCapacity == 7, timeout.Token);
+            Assert.Equal(1, firstState.WorkerCount);
             FunctionDescriptor function = Assert.Single(scriptHost.Functions);
             Assert.Equal("Http", function.Name);
             Assert.Equal(AuthorizationLevel.Anonymous, function.HttpTriggerAttribute.AuthLevel);
@@ -174,6 +211,8 @@ public class RpcClientScriptHostStartupIntegrationTests
             ValueTask<IReadOnlyList<WorkerChannel>> readySnapshot = registry.GetReadyChannelsAsync();
             Assert.True(readySnapshot.IsCompletedSuccessfully);
             Assert.Equal(3, readySnapshot.Result.Count);
+            RuntimeState linkedState = await WaitForRuntimeStateAsync(runtimeState, state => state.HttpCapacity == 30, timeout.Token);
+            Assert.Equal(3, linkedState.WorkerCount);
 
             string[] servingWorkers = new string[3];
             for (int i = 0; i < servingWorkers.Length; i++)
@@ -197,12 +236,22 @@ public class RpcClientScriptHostStartupIntegrationTests
             Assert.DoesNotContain(testHost.Logs, log =>
                 string.Equals(log.EventId.Name, "HostConfigurationRejected", StringComparison.Ordinal));
 
+            Assert.True(await registry.UnlinkAsync("third", timeout.Token));
+            RuntimeState unlinked = await WaitForRuntimeStateAsync(runtimeState, state => state.WorkerCount == 2, timeout.Token);
+            Assert.Equal(20, unlinked.HttpCapacity);
+
             await coordinator.StopAsync(timeout.Token);
 
+            Assert.Equal(20, runtimeState.Current.HttpCapacity);
+            Assert.Equal(2, runtimeState.Current.WorkerCount);
             Assert.Equal(ScriptHostState.Stopped, manager.State);
             Assert.Null(manager.Services);
             Assert.True(registry.TryGetInitializedChannel("first", out WorkerChannel retainedChannel));
             Assert.Same(firstChannel, retainedChannel);
+
+            await testHost.Host.StopAsync(timeout.Token);
+
+            Assert.Equal(0, runtimeState.Current.HttpCapacity);
         }
 
         await firstWorker.Service.Disconnected.Task.WaitAsync(timeout.Token);
@@ -247,6 +296,9 @@ public class RpcClientScriptHostStartupIntegrationTests
         Assert.True(registry.TryGetInitializedChannel("worker", out WorkerChannel retainedChannel));
         Assert.Same(channel, retainedChannel);
         Assert.Equal(0, worker.Service.MetadataRequests);
+        RuntimeState state = await WaitForRuntimeStateAsync(
+            testHost.Host.Services.GetRequiredService<RuntimeStateManager>(), state => state.WorkerCount == 1, timeout.Token);
+        Assert.Equal(0, state.HttpCapacity);
     }
 
     [Fact]
@@ -304,7 +356,7 @@ public class RpcClientScriptHostStartupIntegrationTests
         Assert.Null(manager.Services);
         Assert.Empty(Directory.EnumerateFiles(testHost.ScriptPath));
 
-        await registry.LinkAsync("first", first.Endpoint, timeout.Token);
+        await registry.LinkAsync("first", first.Endpoint, null, timeout.Token);
         await coordinator.ActivationTask!.WaitAsync(timeout.Token);
         await WaitForHostStateAsync(manager, ScriptHostState.Running, timeout.Token);
         await first.Service.FunctionLoaded.Task.WaitAsync(timeout.Token);
@@ -319,7 +371,7 @@ public class RpcClientScriptHostStartupIntegrationTests
         Assert.Single(scriptHost.Functions);
         Assert.False(File.Exists(Path.Combine(testHost.ScriptPath, "host.json")));
 
-        await registry.LinkAsync("later", later.Endpoint, timeout.Token);
+        await registry.LinkAsync("later", later.Endpoint, null, timeout.Token);
 
         Assert.Equal("1", later.Service.InitRequest!.Capabilities["HostConfiguration"]);
         Assert.Same(scriptServices, manager.Services);
@@ -361,7 +413,7 @@ public class RpcClientScriptHostStartupIntegrationTests
         RpcClientScriptHostStartupCoordinator coordinator = testHost.Host.Services.GetRequiredService<RpcClientScriptHostStartupCoordinator>();
         IScriptHostManager manager = testHost.Host.Services.GetRequiredService<IScriptHostManager>();
 
-        await registry.LinkAsync("first", first.Endpoint, timeout.Token);
+        await registry.LinkAsync("first", first.Endpoint, null, timeout.Token);
         await coordinator.ActivationTask!.WaitAsync(timeout.Token);
         await WaitForHostStateAsync(manager, ScriptHostState.Running, timeout.Token);
         await first.Service.FunctionLoaded.Task.WaitAsync(timeout.Token);
@@ -370,7 +422,7 @@ public class RpcClientScriptHostStartupIntegrationTests
         Assert.Null(sourceProvider.GetConfigurationSource());
         Assert.Equal("local", scriptServices.GetRequiredService<IConfiguration>()["AzureFunctionsJobHost:extensions:custom:setting"]);
 
-        await registry.LinkAsync("later", later.Endpoint, timeout.Token);
+        await registry.LinkAsync("later", later.Endpoint, null, timeout.Token);
 
         Assert.Null(sourceProvider.GetConfigurationSource());
         Assert.Same(scriptServices, manager.Services);
@@ -409,7 +461,7 @@ public class RpcClientScriptHostStartupIntegrationTests
         IScriptHostManager manager = testHost.Host.Services.GetRequiredService<IScriptHostManager>();
 
         WorkerLinkException exception = await Assert.ThrowsAsync<WorkerLinkException>(() =>
-            registry.LinkAsync("worker", invalid.Endpoint, timeout.Token));
+            registry.LinkAsync("worker", invalid.Endpoint, null, timeout.Token));
 
         Assert.Null(exception.InnerException);
         Assert.DoesNotContain("customer-secret", exception.ToString(), StringComparison.Ordinal);
@@ -429,7 +481,7 @@ public class RpcClientScriptHostStartupIntegrationTests
         Assert.DoesNotContain(testHost.Logs, log =>
             log.Message?.Contains("customer-secret", StringComparison.Ordinal) is true ||
             log.Exception?.ToString().Contains("customer-secret", StringComparison.Ordinal) is true);
-        await registry.LinkAsync("worker", valid.Endpoint, timeout.Token);
+        await registry.LinkAsync("worker", valid.Endpoint, null, timeout.Token);
         await coordinator.ActivationTask.WaitAsync(timeout.Token);
         await WaitForHostStateAsync(manager, ScriptHostState.Running, timeout.Token);
         Assert.Single(manager.Services!.GetRequiredService<ScriptHost>().Functions);
@@ -447,7 +499,7 @@ public class RpcClientScriptHostStartupIntegrationTests
         IWorkerChannelRegistry registry = testHost.Host.Services.GetRequiredService<IWorkerChannelRegistry>();
         IScriptHostManager manager = testHost.Host.Services.GetRequiredService<IScriptHostManager>();
 
-        await registry.LinkAsync("worker", worker.Endpoint, timeout.Token);
+        await registry.LinkAsync("worker", worker.Endpoint, null, timeout.Token);
         await WaitForHostStateAsync(manager, ScriptHostState.Running, timeout.Token);
 
         IServiceProvider scriptServices = Assert.IsAssignableFrom<IServiceProvider>(manager.Services);
@@ -475,7 +527,7 @@ public class RpcClientScriptHostStartupIntegrationTests
         IWorkerChannelRegistry registry = testHost.Host.Services.GetRequiredService<IWorkerChannelRegistry>();
         IScriptHostManager manager = testHost.Host.Services.GetRequiredService<IScriptHostManager>();
 
-        await registry.LinkAsync("worker", worker.Endpoint, timeout.Token);
+        await registry.LinkAsync("worker", worker.Endpoint, null, timeout.Token);
         await WaitForHostStateAsync(manager, ScriptHostState.Running, timeout.Token);
 
         IHostConfigurationSourceProvider sourceProvider = testHost.Host.Services.GetRequiredService<IHostConfigurationSourceProvider>();
@@ -516,6 +568,22 @@ public class RpcClientScriptHostStartupIntegrationTests
         while (manager.State != state)
         {
             await Task.Delay(10, cancellationToken);
+        }
+    }
+
+    private static async Task<RuntimeState> WaitForRuntimeStateAsync(
+        IRuntimeStateManager manager, Func<RuntimeState, bool> predicate, CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            Task changed = manager.GetChangeTask();
+            RuntimeState state = manager.Current;
+            if (predicate(state))
+            {
+                return state;
+            }
+
+            await changed.WaitAsync(cancellationToken);
         }
     }
 
@@ -620,13 +688,14 @@ public class RpcClientScriptHostStartupIntegrationTests
         public TestWorkerService Service { get; } = service;
 
         public static async Task<TestWorker> StartAsync(
-            string workerId, string language = "dotnet-isolated", RpcHostConfiguration? hostConfiguration = null)
+            string workerId, string language = "dotnet-isolated", RpcHostConfiguration? hostConfiguration = null,
+            int maxHttpConcurrency = 10, string functionGroupName = "http")
         {
             WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
             builder.Logging.ClearProviders();
             builder.WebHost.ConfigureKestrel(options =>
                 options.Listen(IPAddress.Loopback, 0, listener => listener.Protocols = HttpProtocols.Http2));
-            TestWorkerService service = new(workerId, language, hostConfiguration);
+            TestWorkerService service = new(workerId, language, hostConfiguration, maxHttpConcurrency, functionGroupName);
             builder.Services.AddSingleton(service);
             builder.Services.AddGrpc();
             WebApplication application = builder.Build();
@@ -645,7 +714,9 @@ public class RpcClientScriptHostStartupIntegrationTests
         }
     }
 
-    public sealed class TestWorkerService(string workerId, string language, RpcHostConfiguration? hostConfiguration = null) : FunctionRpc.FunctionRpcBase
+    public sealed class TestWorkerService(
+        string workerId, string language, RpcHostConfiguration? hostConfiguration = null, int maxHttpConcurrency = 10, string functionGroupName = "http")
+        : FunctionRpc.FunctionRpcBase
     {
         private int _functionLoadRequests;
         private int _metadataRequests;
@@ -678,6 +749,9 @@ public class RpcClientScriptHostStartupIntegrationTests
                         case StreamingMessage.ContentOneofCase.WorkerInitRequest:
                             InitRequest = request.WorkerInitRequest;
                             response.WorkerInitResponse = new() { Result = Success(), HostConfiguration = hostConfiguration };
+                            response.WorkerInitResponse.Capabilities.Add(RpcClientWorkerChannel.FunctionGroupNameCapability, functionGroupName);
+                            response.WorkerInitResponse.Capabilities.Add(
+                                RpcClientWorkerChannel.MaxHttpConcurrencyCapability, maxHttpConcurrency.ToString(CultureInfo.InvariantCulture));
                             break;
                         case StreamingMessage.ContentOneofCase.FunctionsMetadataRequest:
                             Interlocked.Increment(ref _metadataRequests);

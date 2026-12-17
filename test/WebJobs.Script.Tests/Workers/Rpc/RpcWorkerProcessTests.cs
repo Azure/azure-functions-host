@@ -211,6 +211,36 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Workers.Rpc
         }
 
         [Fact]
+        public async Task StartProcess_ClosesRedirectedStandardInput()
+        {
+            // The child blocks until it reads EOF on stdin. If the host does not close the redirected
+            // stdin, the child never exits and the wait below times out.
+            using Process process = new()
+            {
+                StartInfo = new()
+                {
+                    WindowStyle = ProcessWindowStyle.Hidden,
+                    FileName = OperatingSystem.IsWindows() ? "cmd" : "bash",
+                    Arguments = OperatingSystem.IsWindows() ? "/C more" : "-c \"cat > /dev/null\"",
+                    RedirectStandardInput = true,
+                    RedirectStandardError = true,
+                    RedirectStandardOutput = true,
+                }
+            };
+            _hostProcessMonitorMock.Setup(m => m.RegisterChildProcess(process));
+            _hostProcessMonitorMock.Setup(m => m.UnregisterChildProcess(process));
+            _workerProcessFactory.Setup(m => m.CreateWorkerProcess(It.IsNotNull<WorkerContext>())).Returns(process);
+            using var rpcWorkerProcess = GetRpcWorkerConfigProcess(
+                TestHelpers.GetTestWorkerConfigsWithExecutableWorkingDirectory().ElementAt(0));
+
+            await rpcWorkerProcess.StartProcessAsync();
+
+            int exitCode = await rpcWorkerProcess.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+
+            Assert.Equal(0, exitCode);
+        }
+
+        [Fact]
         public async Task HandleWorkerProcessExit_LinuxSigTermExitCode_HandlesBasedOnOperatingSystem()
         {
             using Process process = GetProcess(WorkerConstants.LinuxSigTermExitCode);

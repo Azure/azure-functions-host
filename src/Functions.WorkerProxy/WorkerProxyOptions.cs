@@ -1,6 +1,8 @@
 // Copyright (c) .NET Foundation. All rights reserved.
 // Licensed under the MIT License. See License.txt in the project root for license information.
 
+using System;
+
 namespace Azure.Functions.WorkerProxy;
 
 /// <summary>
@@ -21,6 +23,12 @@ internal sealed class WorkerProxyOptions
     /// An explicitly configured WorkerProxy:PodName does not override the platform identity.
     /// </remarks>
     public string PodName { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Gets or sets the fixed lifetime for completing the first accepted Runtime Link.
+    /// Set to <see cref="TimeSpan.Zero"/> to disable never-linked cleanup for local/manual flows.
+    /// </summary>
+    public TimeSpan NeverLinkedTimeout { get; set; } = TimeSpan.FromMinutes(5);
 
     /// <summary>
     /// Gets or sets the HTTP/1 management listener port.
@@ -46,12 +54,4 @@ internal sealed class WorkerProxyOptions
     /// Gets or sets an optional explicit worker HTTP destination.
     /// </summary>
     public string? WorkerHttpEndpoint { get; set; }
-
-    /// <summary>
-    /// Gets or sets the externally reachable HTTP origin advertised to the runtime.
-    /// Required when the worker advertises HTTP proxying. Each WorkerProxy owns a dedicated
-    /// address and port, so this URL must not include a path prefix. It must route to
-    /// <see cref="HttpPort"/>, but its external port may differ because of platform port mapping.
-    /// </summary>
-    public string? HttpProxyEndpoint { get; set; }
 }

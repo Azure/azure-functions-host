@@ -98,6 +98,11 @@ namespace Microsoft.Azure.WebJobs.Script.Workers
                     Process.BeginErrorReadLine();
                     Process.BeginOutputReadLine();
 
+                    if (Process.StartInfo.RedirectStandardInput)
+                    {
+                        Process.StandardInput.Close();
+                    }
+
                     // Register process only after it starts
                     _processRegistry?.Register(this);
 

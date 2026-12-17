@@ -11,6 +11,7 @@ using Microsoft.Azure.WebJobs.Script.Workers;
 using Microsoft.Azure.WebJobs.Script.Workers.Rpc;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.WebJobs.Script.Tests;
 using Xunit;
 
@@ -63,6 +64,11 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Integration.Rpc
 
             await outerStopping.Task.TestWaitAsync(TimeSpan.FromSeconds(30));
             Assert.True(outerLifetime.ApplicationStopping.IsCancellationRequested);
+
+            LogMessage retriesExceeded = testHost.GetScriptHostLogMessages().Single(p => p.EventId.Name == "WorkerRestartRetriesExceeded");
+            Assert.Equal(LogLevel.Error, retriesExceeded.Level);
+            Assert.Contains(retriesExceeded.State, p => p.Key == "runtime" && (string)p.Value == RpcWorkerConstants.NodeLanguageWorkerName);
+            Assert.NotNull(retriesExceeded.Exception);
         }
     }
 }

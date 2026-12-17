@@ -723,7 +723,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
                             await Task.Delay(TimeSpan.FromSeconds(1));
                             throw;
                         }
-                    }, 4, TimeSpan.FromSeconds(1), ex => ex is RequestFailedException rfex && rfex.Status == 409);
+                    }, 30, TimeSpan.FromSeconds(1), ex => ex is RequestFailedException rfex && rfex.Status == 409);
                 }
             }
 

@@ -16,12 +16,12 @@ public class WorkerProxyOptionsTests
     {
         WorkerProxyOptions options = GetOptions();
 
+        Assert.Equal(TimeSpan.FromMinutes(5), options.NeverLinkedTimeout);
         Assert.Equal(80, options.ManagementPort);
         Assert.Equal(50053, options.RuntimeGrpcPort);
         Assert.Equal(50054, options.WorkerGrpcPort);
         Assert.Equal(28080, options.HttpPort);
         Assert.Null(options.WorkerHttpEndpoint);
-        Assert.Null(options.HttpProxyEndpoint);
     }
 
     [Fact]
@@ -29,63 +29,25 @@ public class WorkerProxyOptionsTests
     {
         WorkerProxyOptions options = GetOptions(
             "--WEBSITE_POD_NAME", "configured-worker-pod",
+            "--WorkerProxy:NeverLinkedTimeout", "00:02:00",
             "--WorkerProxy:ManagementPort", "41000",
             "--WorkerProxy:RuntimeGrpcPort", "41001",
             "--WorkerProxy:WorkerGrpcPort", "41002",
             "--WorkerProxy:HttpPort", "41003",
-            "--WorkerProxy:WorkerHttpEndpoint", "http://localhost:41004",
-            "--WorkerProxy:HttpProxyEndpoint", "https://worker-pod.example:48801");
+            "--WorkerProxy:WorkerHttpEndpoint", "http://localhost:41004");
 
         Assert.Equal("configured-worker-pod", options.PodName);
+        Assert.Equal(TimeSpan.FromMinutes(2), options.NeverLinkedTimeout);
         Assert.Equal(41000, options.ManagementPort);
         Assert.Equal(41001, options.RuntimeGrpcPort);
         Assert.Equal(41002, options.WorkerGrpcPort);
         Assert.Equal(41003, options.HttpPort);
         Assert.Equal("http://localhost:41004", options.WorkerHttpEndpoint);
-        Assert.Equal("https://worker-pod.example:48801", options.HttpProxyEndpoint);
     }
 
     [Theory]
-    [InlineData("relative")]
-    [InlineData("ftp://worker-pod:28080")]
-    [InlineData("http://worker-pod:0")]
-    [InlineData("http://worker-pod:28080/worker-id")]
-    [InlineData("http://worker-pod:28080/?query=value")]
-    [InlineData("http://worker-pod:28080/#fragment")]
-    [InlineData("http://user:password@worker-pod:28080")]
-    [InlineData("http://0.0.0.0:28080")]
-    [InlineData("http://[::]:28080")]
-    [InlineData("http://*:28080")]
-    [InlineData("http://+:28080")]
-    public void Options_RejectInvalidAdvertisedHttpOrigin(string endpoint)
-    {
-        Assert.Throws<OptionsValidationException>(() => GetOptions("--WorkerProxy:HttpProxyEndpoint", endpoint));
-    }
-
-    [Theory]
-    [InlineData("")]
-    [InlineData(" ")]
-    [InlineData("http://localhost:28080")]
-    [InlineData(" https://worker-pod.example:48801/ ")]
-    [InlineData("http://[::1]:28080")]
-    [InlineData("http://100.64.1.12:48801")]
-    [InlineData("http://[fd00::12]:48801")]
-    public void Options_AllowAbsentOrExplicitAdvertisedHttpOrigin(string endpoint)
-    {
-        WorkerProxyOptions options = GetOptions("--WorkerProxy:HttpProxyEndpoint", endpoint);
-
-        Assert.Equal(endpoint, options.HttpProxyEndpoint);
-    }
-
-    [Fact]
-    public void Options_RejectCredentialsInAdvertisedHttpOrigin()
-    {
-        UriBuilder endpoint = new("http://worker-pod:28080") { UserName = "user" };
-
-        Assert.Throws<OptionsValidationException>(() => GetOptions("--WorkerProxy:HttpProxyEndpoint", endpoint.Uri.AbsoluteUri));
-    }
-
-    [Theory]
+    [InlineData(nameof(WorkerProxyOptions.NeverLinkedTimeout), "-00:00:01")]
+    [InlineData(nameof(WorkerProxyOptions.NeverLinkedTimeout), "50.00:00:00")]
     [InlineData(nameof(WorkerProxyOptions.ManagementPort), "-1")]
     [InlineData(nameof(WorkerProxyOptions.RuntimeGrpcPort), "65536")]
     [InlineData(nameof(WorkerProxyOptions.HttpPort), "-1")]
@@ -123,6 +85,14 @@ public class WorkerProxyOptionsTests
         Assert.Equal(0, options.RuntimeGrpcPort);
         Assert.Equal(0, options.WorkerGrpcPort);
         Assert.Equal(0, options.HttpPort);
+    }
+
+    [Fact]
+    public void Options_AllowDisabledNeverLinkedTimeout()
+    {
+        WorkerProxyOptions options = GetOptions("--WorkerProxy:NeverLinkedTimeout", "00:00:00");
+
+        Assert.Equal(TimeSpan.Zero, options.NeverLinkedTimeout);
     }
 
     private static WorkerProxyOptions GetOptions(params string[] args)

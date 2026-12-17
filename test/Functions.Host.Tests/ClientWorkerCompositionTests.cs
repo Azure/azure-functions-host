@@ -9,21 +9,34 @@ using System.Reflection;
 using System.Threading.Tasks;
 using System.Xml.Linq;
 using Azure.Functions.Host.Controllers;
+using Azure.Functions.Host.HostState;
+using Azure.Functions.Host.Models;
+using Azure.Functions.Host.WorkerLink;
 using Azure.Functions.Rpc.Client;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.ApplicationParts;
 using Microsoft.AspNetCore.Mvc.Controllers;
+using Microsoft.AspNetCore.Mvc.Formatters;
+using Microsoft.AspNetCore.Mvc.ModelBinding;
 using Microsoft.Azure.WebJobs.Script;
 using Microsoft.Azure.WebJobs.Script.Configuration;
 using Microsoft.Azure.WebJobs.Script.Description;
 using Microsoft.Azure.WebJobs.Script.Host;
+using Microsoft.Azure.WebJobs.Script.Metrics;
 using Microsoft.Azure.WebJobs.Script.WebHost;
+using Microsoft.Azure.WebJobs.Script.WebHost.Composition;
+using Microsoft.Azure.WebJobs.Script.WebHost.Configuration;
 using Microsoft.Azure.WebJobs.Script.WebHost.DependencyInjection;
+using Microsoft.Azure.WebJobs.Script.WebHost.Management;
+using Microsoft.Azure.WebJobs.Script.WebHost.Metrics;
 using Microsoft.Azure.WebJobs.Script.Workers;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
+using Moq;
 using Xunit;
 
 namespace Azure.Functions.Host.Tests;
@@ -83,11 +96,83 @@ public class ClientWorkerCompositionTests
             "Azure.Functions.Host.ClientWebHostWorkerManager");
         AssertSingleton(services, "Microsoft.Azure.WebJobs.Script.IFunctionMetadataProvider",
             "Azure.Functions.Rpc.Client.RpcClientFunctionMetadataProvider");
+        AssertSingleton(services, "Azure.Functions.Host.HostState.IAppServerHostStateClient",
+            "Azure.Functions.Host.HostState.AppServerHostStateClient");
+        ServiceDescriptor stateManager = Assert.Single(services, service => service.ServiceType == typeof(IRuntimeStateManager));
+        Assert.Equal(ServiceLifetime.Singleton, stateManager.Lifetime);
+        Assert.NotNull(stateManager.ImplementationFactory);
+        Assert.Single(services, service =>
+            service.ServiceType == typeof(IHostedService) && service.ImplementationType == typeof(AppServerHostStatePublisher));
         ServiceDescriptor coordinator = Assert.Single(services.Where(service =>
             string.Equals(service.ServiceType.FullName, StartupCoordinatorTypeName, StringComparison.Ordinal)));
         Assert.Equal(ServiceLifetime.Singleton, coordinator.Lifetime);
         Assert.NotNull(coordinator.ImplementationFactory);
         AssertNoServerWorkerServices(services);
+    }
+
+    [Fact]
+    public void ConfigureWebHostServices_UsesRootMetricsPublisherForWorkerAttribution()
+    {
+        var services = new ServiceCollection();
+        IMvcBuilder mvcBuilder = services.AddMvc();
+        var publisher = new Mock<IMetricsPublisher>();
+        IWorkerInvocationTracker tracker = publisher.As<IWorkerInvocationTracker>().Object;
+        services.AddSingleton(publisher.Object);
+
+        ClientWorkerComposition.Instance.ConfigureWebHostServices(services, mvcBuilder);
+        using ServiceProvider provider = services.BuildServiceProvider();
+
+        Assert.Same(tracker, provider.GetRequiredService<IWorkerInvocationTracker>());
+        Assert.True(provider.GetRequiredService<IOptions<FlexConsumptionMetricsPublisherOptions>>().Value.UseWorkerAttribution);
+    }
+
+    [Fact]
+    public void ConfigureWebHostServices_UsesSameComputeSeparatedPublisherForDispatchAndPublication()
+    {
+        var environment = new Mock<IEnvironment>();
+        environment.Setup(value => value.GetEnvironmentVariable(EnvironmentSettingNames.AzureWebsiteSku))
+            .Returns(ScriptConstants.FlexConsumptionSku);
+        using IHost rootHost = CreateRootHost(out _, configureServices: services =>
+        {
+            services.AddSingleton(environment.Object);
+            services.Configure<FlexConsumptionMetricsPublisherOptions>(options =>
+                options.InitialPublishDelayMS = (int)TimeSpan.FromDays(1).TotalMilliseconds);
+        });
+
+        var publisher = Assert.IsType<FlexConsumptionPerWorkerMetricsPublisher>(rootHost.Services.GetRequiredService<IMetricsPublisher>());
+
+        Assert.Same(publisher, rootHost.Services.GetRequiredService<IWorkerInvocationTracker>());
+        Assert.Same(publisher, rootHost.Services.GetRequiredService<IMetricsPublisher>());
+    }
+
+    [Fact]
+    public void ConfigureWebHostServices_UsesSystemTextJsonOnlyForComputeManagementRequests()
+    {
+        ServiceCollection services = new();
+        IMvcBuilder mvcBuilder = services.AddMvc().AddNewtonsoftJson();
+        ClientWorkerComposition.Instance.ConfigureWebHostServices(services, mvcBuilder);
+        using ServiceProvider provider = services.BuildServiceProvider();
+        MvcOptions options = provider.GetRequiredService<IOptions<MvcOptions>>().Value;
+        WorkerLinkRequestInputFormatter formatter = Assert.IsType<WorkerLinkRequestInputFormatter>(options.InputFormatters[0]);
+        RuntimeDrainRequestInputFormatter drainFormatter = Assert.IsType<RuntimeDrainRequestInputFormatter>(options.InputFormatters[1]);
+        EmptyModelMetadataProvider metadataProvider = new();
+        DefaultHttpContext context = new();
+        context.Request.ContentType = "application/json";
+
+        InputFormatterContext linkContext = new(context, "request", new ModelStateDictionary(),
+            metadataProvider.GetMetadataForType(typeof(WorkerLinkRequest)), (stream, encoding) => new StreamReader(stream, encoding));
+        InputFormatterContext drainContext = new(context, "request", new ModelStateDictionary(),
+            metadataProvider.GetMetadataForType(typeof(RuntimeDrainRequest)), (stream, encoding) => new StreamReader(stream, encoding));
+        InputFormatterContext unrelatedContext = new(context, "request", new ModelStateDictionary(),
+            metadataProvider.GetMetadataForType(typeof(object)), (stream, encoding) => new StreamReader(stream, encoding));
+
+        Assert.True(formatter.CanRead(linkContext));
+        Assert.False(formatter.CanRead(drainContext));
+        Assert.False(formatter.CanRead(unrelatedContext));
+        Assert.True(drainFormatter.CanRead(drainContext));
+        Assert.False(drainFormatter.CanRead(linkContext));
+        Assert.False(drainFormatter.CanRead(unrelatedContext));
+        Assert.Contains(options.InputFormatters, value => value is NewtonsoftJsonInputFormatter);
     }
 
     [Fact]
@@ -103,6 +188,24 @@ public class ClientWorkerCompositionTests
         partManager.PopulateFeature(feature);
 
         Assert.Contains(feature.Controllers, controller => controller == typeof(WorkerLinkController).GetTypeInfo());
+        Assert.Contains(feature.Controllers, controller => controller == typeof(WorkerScaleInController).GetTypeInfo());
+    }
+
+    [Fact]
+    public void StandardWebHost_DoesNotDiscoverWorkerManagementControllers()
+    {
+        using IHost host = new HostBuilder()
+            .ConfigureWebHostDefaults(builder => builder
+                .UseSetting(WebHostDefaults.ApplicationKey, typeof(Startup).Assembly.GetName().Name)
+                .ConfigureServices(services => services.AddWebJobsScriptHost(new ConfigurationBuilder().Build()))
+                .Configure(_ => { }))
+            .Build();
+        ApplicationPartManager parts = host.Services.GetRequiredService<ApplicationPartManager>();
+        ControllerFeature feature = new();
+        parts.PopulateFeature(feature);
+
+        Assert.DoesNotContain(feature.Controllers, controller => controller.Assembly == typeof(WorkerScaleInController).Assembly);
+        Assert.Null(host.Services.GetService<IWorkerChannelRegistry>());
     }
 
     [Fact]
@@ -115,6 +218,7 @@ public class ClientWorkerCompositionTests
             object rootRegistry = rootHost.Services.GetRequiredService(registryType);
             IWorkerFunctionMetadataProvider rootMetadataProvider =
                 rootHost.Services.GetRequiredService<IWorkerFunctionMetadataProvider>();
+            IWorkerInvocationTracker rootInvocationTracker = rootHost.Services.GetRequiredService<IWorkerInvocationTracker>();
             IServiceCollection childServices = rootHost.Services.CreateChildContainer(rootServices);
 
             ClientWorkerComposition.Instance.ConfigureScriptHostServices(childServices, rootHost.Services);
@@ -140,8 +244,13 @@ public class ClientWorkerCompositionTests
             Assert.Same(rootRegistry, childServiceProvider.GetRequiredService(registryType));
             Assert.All(childServiceProvider.GetServices(registryType), registry => Assert.Same(rootRegistry, registry));
             Assert.Same(rootMetadataProvider, childServiceProvider.GetRequiredService<IWorkerFunctionMetadataProvider>());
+            Assert.Same(rootInvocationTracker, childServiceProvider.GetRequiredService<IWorkerInvocationTracker>());
             Assert.All(childServiceProvider.GetServices<IWorkerFunctionMetadataProvider>(),
                 metadataProvider => Assert.Same(rootMetadataProvider, metadataProvider));
+            Assert.Same(rootHost.Services.GetRequiredService<IRuntimeStateManager>(),
+                childServiceProvider.GetRequiredService<IRuntimeStateManager>());
+            Assert.Same(rootHost.Services.GetRequiredService<IAppServerHostStateClient>(),
+                childServiceProvider.GetRequiredService<IAppServerHostStateClient>());
             Assert.Equal("Azure.Functions.Rpc.Client.RpcClientFunctionInvocationDispatcher",
                 childServiceProvider.GetRequiredService<IRpcClientFunctionInvocationDispatcher>().GetType().FullName);
             Assert.Equal("Azure.Functions.Rpc.Client.RpcClientFunctionInvocationDispatcherFactory",
@@ -222,6 +331,12 @@ public class ClientWorkerCompositionTests
             Type coordinatorType = GetServiceType(services, StartupCoordinatorTypeName);
             Assert.Same(rootHost.Services.GetRequiredService(coordinatorType),
                 Assert.Single(hostedServices.Where(service => string.Equals(service.GetType().FullName, StartupCoordinatorTypeName, StringComparison.Ordinal))));
+            IRuntimeStateManager stateManager = rootHost.Services.GetRequiredService<IRuntimeStateManager>();
+            int stateManagerIndex = Array.FindIndex(hostedServices, service => ReferenceEquals(service, stateManager));
+            int publisherIndex = Array.FindIndex(hostedServices, service => service is AppServerHostStatePublisher);
+            Assert.Single(hostedServices, service => ReferenceEquals(service, stateManager));
+            Assert.Single(hostedServices, service => service is AppServerHostStatePublisher);
+            Assert.True(stateManagerIndex < publisherIndex);
             Assert.Same(rootHost.Services.GetRequiredService<WebJobsScriptHostService>(),
                 rootHost.Services.GetRequiredService<IScriptHostManager>());
             await workerManager.SpecializeAsync();
@@ -250,6 +365,9 @@ public class ClientWorkerCompositionTests
         Assert.DoesNotContain(services, descriptor =>
             string.Equals(descriptor.ImplementationType?.FullName, "Azure.Functions.Rpc.Client.RpcClientFunctionMetadataProvider", StringComparison.Ordinal));
         Assert.DoesNotContain(services, descriptor => descriptor.ServiceType == typeof(IHostConfigurationSourceProvider));
+        Assert.DoesNotContain(services, descriptor => descriptor.ServiceType == typeof(IRuntimeStateManager));
+        Assert.DoesNotContain(services, descriptor => descriptor.ServiceType == typeof(IAppServerHostStateClient));
+        Assert.DoesNotContain(services, descriptor => descriptor.ImplementationType == typeof(AppServerHostStatePublisher));
     }
 
     [Fact]
@@ -270,6 +388,49 @@ public class ClientWorkerCompositionTests
         using ServiceProvider provider = services.BuildServiceProvider();
 
         Assert.False(provider.GetRequiredService<IOptions<StandbyOptions>>().Value.SupportsPlaceholderScriptHost);
+    }
+
+    [Fact]
+    public async Task ScriptHostBuilds_DoNotRegisterBackgroundSync_AndPreserveExplicitSync()
+    {
+        var environment = new Mock<IEnvironment>();
+        environment.Setup(value => value.GetEnvironmentVariable(EnvironmentSettingNames.WebSiteAuthEncryptionKey))
+            .Returns("test-key");
+        var sourceProvider = new Mock<IHostConfigurationSourceProvider>();
+        sourceProvider.Setup(value => value.GetConfigurationSource())
+            .Returns(HostConfigurationSnapshot.Parse("""{"version":"2.0"}"""));
+
+        IHost rootHost = CreateRootHost(out IServiceCollection rootServices, configureServices: services =>
+        {
+            services.AddSingleton(environment.Object);
+            services.AddSingleton(sourceProvider.Object);
+        });
+        try
+        {
+            var webHostEnvironment = rootHost.Services.GetRequiredService<IScriptWebHostEnvironment>();
+            Assert.False(webHostEnvironment.InStandbyMode);
+            Assert.IsType<FunctionsSyncManager>(rootHost.Services.GetRequiredService<IFunctionsSyncManager>());
+
+            for (int build = 0; build < 2; build++)
+            {
+                using IHost scriptHost = new HostBuilder()
+                    .AddWebScriptHost(
+                        rootHost.Services,
+                        rootServices,
+                        rootHost.Services.GetRequiredService<IOptions<ScriptApplicationHostOptions>>().Value)
+                    .ConfigureServices(services =>
+                    {
+                        Assert.DoesNotContain(services, descriptor =>
+                            descriptor.ServiceType == typeof(IHostedService) &&
+                            descriptor.ImplementationType == typeof(FunctionsSyncService));
+                    })
+                    .Build();
+            }
+        }
+        finally
+        {
+            await ((IAsyncDisposable)rootHost).DisposeAsync();
+        }
     }
 
     [Fact]
@@ -323,7 +484,8 @@ public class ClientWorkerCompositionTests
         Assert.True(string.Equals("ComputeFilesToPublish", publishFilter.Attribute("AfterTargets")?.Value, StringComparison.Ordinal));
     }
 
-    private static IHost CreateRootHost(out IServiceCollection services, IConfiguration? rootConfiguration = null)
+    private static IHost CreateRootHost(out IServiceCollection services, IConfiguration? rootConfiguration = null,
+        Action<IServiceCollection>? configureServices = null)
     {
         IServiceCollection capturedServices = null!;
         IConfiguration configuration = rootConfiguration ?? new ConfigurationBuilder().Build();
@@ -341,6 +503,7 @@ public class ClientWorkerCompositionTests
                         options.ScriptPath = Directory.GetCurrentDirectory();
                         options.SecretsPath = Path.GetTempPath();
                     });
+                    configureServices?.Invoke(rootServices);
                 });
                 webBuilder.Configure(_ =>
                 {
