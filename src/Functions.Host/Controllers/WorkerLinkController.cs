@@ -81,9 +81,9 @@ public sealed partial class WorkerLinkController : Controller
     /// </para>
     /// <para>
     /// Retry an uncertain outcome with the same case-sensitive worker ID, ordinal <c>Uri.AbsoluteUri</c> endpoint,
-    /// and Runtime identity values. All declared identity fields participate in value equality with ordinal string
-    /// comparison; omitted and null identity are equivalent, but differ from a supplied identity. Unknown identity
-    /// fields are ignored. Matching pending requests share initialization; they do not create another connection.
+    /// and Runtime identity values. Runtime identity is required, and all declared identity fields participate in
+    /// value equality with ordinal string comparison. Unknown identity fields are ignored. Matching pending requests share
+    /// initialization; they do not create another connection.
     /// A successful retry returns <c>200</c>. Changing the endpoint or identity returns <c>409</c>/<c>LinkConflict</c>.
     /// </para>
     /// <list type="bullet">
@@ -116,7 +116,7 @@ public sealed partial class WorkerLinkController : Controller
         CancellationToken cancellationToken = default)
     {
         long started = Stopwatch.GetTimestamp();
-        IReadOnlyList<RequestValidationError> errors = ValidateRequest(workerId, request, out Uri? grpcEndpoint);
+        List<RequestValidationError> errors = ValidateRequest(workerId, request, out Uri? grpcEndpoint);
         if (errors.Count > 0 || grpcEndpoint is null)
         {
             Log.LinkRejected(_logger, null, workerId, ValidationFailedReason,
@@ -125,25 +125,25 @@ public sealed partial class WorkerLinkController : Controller
             return BadRequest(new RequestValidationResponse(errors));
         }
 
-        return await LinkValidatedWorkerAsync(workerId, grpcEndpoint, request!.RuntimeIdentity, started, cancellationToken);
+        return await LinkValidatedWorkerAsync(workerId, grpcEndpoint, request!.RuntimeIdentity!, started, cancellationToken);
     }
 
-    private IReadOnlyList<RequestValidationError> ValidateRequest(string workerId, WorkerLinkRequest? request,
-        out Uri? grpcEndpoint)
+    private List<RequestValidationError> ValidateRequest(
+        string workerId, WorkerLinkRequest? request, out Uri? grpcEndpoint)
     {
         grpcEndpoint = null;
         List<RequestValidationError> errors = [];
 
         if (string.IsNullOrWhiteSpace(workerId))
         {
-            errors.Add(new(ErrorCodes.Required, "workerId"));
+            errors.Add(new(RequestValidationErrorCodes.Required, "workerId"));
 
             return errors;
         }
 
         if (!ModelState.IsValid || request is null)
         {
-            errors.Add(new(ErrorCodes.InvalidBody, "request"));
+            errors.Add(new(RequestValidationErrorCodes.InvalidBody, "request"));
 
             return errors;
         }
@@ -151,15 +151,20 @@ public sealed partial class WorkerLinkController : Controller
         if (!TryParseEndpoint(request.WorkerGrpcEndpoint, out grpcEndpoint))
         {
             errors.Add(string.IsNullOrWhiteSpace(request.WorkerGrpcEndpoint)
-                ? new(ErrorCodes.Required, "workerGrpcEndpoint")
-                : new(ErrorCodes.InvalidEndpoint, "workerGrpcEndpoint"));
+                ? new(RequestValidationErrorCodes.Required, "workerGrpcEndpoint")
+                : new(RequestValidationErrorCodes.InvalidEndpoint, "workerGrpcEndpoint"));
+        }
+
+        if (request.RuntimeIdentity is null)
+        {
+            errors.Add(new(RequestValidationErrorCodes.Required, "runtimeIdentity"));
         }
 
         return errors;
     }
 
     // Wait for initialization and registration, then map the outcome to an HTTP response.
-    private async Task<IActionResult> LinkValidatedWorkerAsync(string workerId, Uri grpcEndpoint, WorkerLinkRuntimeIdentity? runtimeIdentity, long started,
+    private async Task<IActionResult> LinkValidatedWorkerAsync(string workerId, Uri grpcEndpoint, WorkerLinkRuntimeIdentity runtimeIdentity, long started,
         CancellationToken cancellationToken)
     {
         try
@@ -232,11 +237,8 @@ public sealed partial class WorkerLinkController : Controller
     // Stable wire codes. Tests assert the literal strings so a rename here cannot pass silently.
     private static class ErrorCodes
     {
-        public const string InvalidBody = nameof(InvalidBody);
-        public const string InvalidEndpoint = nameof(InvalidEndpoint);
         public const string LinkConflict = nameof(LinkConflict);
         public const string LinkTimeout = nameof(LinkTimeout);
-        public const string Required = nameof(Required);
         public const string RuntimeStopping = nameof(RuntimeStopping);
         public const string WorkerTerminated = nameof(WorkerTerminated);
         public const string WorkerUnavailable = nameof(WorkerUnavailable);
@@ -244,7 +246,7 @@ public sealed partial class WorkerLinkController : Controller
 
     private static partial class Log
     {
-        // EventId range is 700-799
+        // Worker management controllers share the 700-799 event ID range.
 
         [LoggerMessage(700, LogLevel.Information, "Worker link accepted for {workerId} after {elapsedMilliseconds} ms.")]
         public static partial void LinkAccepted(ILogger logger, string workerId, double elapsedMilliseconds);

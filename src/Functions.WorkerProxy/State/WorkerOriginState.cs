@@ -11,20 +11,18 @@ namespace Azure.Functions.WorkerProxy.State;
 /// </summary>
 /// <param name="FunctionsContainerType">The platform discriminator for the container kind.</param>
 /// <param name="Self">The identity of this worker proxy pod.</param>
-/// <param name="IsDiscoveryPod">Whether the pod is used for discovery.</param>
 /// <param name="IsAlwaysReady">Whether the pod belongs to an always-ready allocation.</param>
 /// <param name="FunctionGroup">The assigned function group, or <see langword="null"/> before assignment.</param>
-/// <param name="ConfigLastModifiedTime">The platform configuration modification timestamp.</param>
-/// <param name="ContentLastModifiedTime">The platform content modification timestamp.</param>
+/// <param name="ConfigLastModifiedTime">The requested configuration version, or zero when unspecified.</param>
+/// <param name="ContentLastModifiedTime">The requested content version, or zero when unspecified.</param>
 /// <param name="StartupTime">The worker proxy startup time.</param>
 /// <param name="RevisionId">The revision of this checkpoint.</param>
 /// <param name="Status">The platform-visible worker proxy lifecycle status.</param>
 /// <param name="Link">The worker proxy's runtime link state.</param>
-/// <param name="IsUnhealthy">Whether the worker proxy has entered a failed assignment state.</param>
+/// <param name="IsUnhealthy">Whether a worker failure or failed assignment was recorded.</param>
 internal sealed record WorkerOriginState(
     [property: JsonRequired] string FunctionsContainerType,
     [property: JsonRequired] PodIdentity Self,
-    [property: JsonRequired] bool IsDiscoveryPod,
     [property: JsonRequired] bool IsAlwaysReady,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? FunctionGroup,
     [property: JsonRequired] long ConfigLastModifiedTime,
@@ -49,18 +47,20 @@ internal sealed record WorkerOriginState(
     /// <returns>The corresponding platform checkpoint.</returns>
     public static WorkerOriginState FromState(WorkerPodState state)
     {
-        WorkerStatus status = state.PodStatus == WorkerPodStatus.RemovalRequested
-            ? WorkerStatus.RemovalRequested
-            : state.IsRuntimeInitialized ? WorkerStatus.Running : WorkerStatus.Starting;
+        WorkerStatus status = state.PodStatus switch
+        {
+            WorkerPodStatus.RemovalRequested => WorkerStatus.RemovalRequested,
+            WorkerPodStatus.Draining => WorkerStatus.Draining,
+            _ => state.IsRuntimeInitialized ? WorkerStatus.Running : WorkerStatus.Starting
+        };
 
         return new(
             ContainerType,
             new("unknown", state.PodName, new("unknown", 0, "unknown")),
-            IsDiscoveryPod: false,
             IsAlwaysReady: state.IsAlwaysReady ?? false,
             FunctionGroup: state.FunctionGroupName,
-            ConfigLastModifiedTime: 0,
-            ContentLastModifiedTime: 0,
+            ConfigLastModifiedTime: state.ConfigLastModifiedTime ?? 0,
+            ContentLastModifiedTime: state.ContentLastModifiedTime ?? 0,
             state.StartupTime,
             checked((int)state.Revision),
             status,

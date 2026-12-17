@@ -181,6 +181,32 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
             Assert.Equal(1, composition.ScriptHostConfigurationCount);
         }
 
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void AddWebScriptHost_ServerCompositionRegistersBackgroundSyncInSyncEnvironment(bool validSyncEnvironment)
+        {
+            var environment = new TestEnvironment();
+            if (validSyncEnvironment)
+            {
+                environment.SetEnvironmentVariable(EnvironmentSettingNames.WebSiteAuthEncryptionKey, "test-key");
+            }
+
+            using IHost host = new HostBuilder()
+                .ConfigureDefaultTestWebScriptHost(
+                    configureWebJobs: null,
+                    configure: ConfigureScriptPath,
+                    runStartupHostedServices: true,
+                    configureRootServices: services => services.AddSingleton<IEnvironment>(environment))
+                .ConfigureServices(services =>
+                {
+                    Assert.Equal(validSyncEnvironment, services.Any(descriptor =>
+                        descriptor.ServiceType == typeof(IHostedService) &&
+                        descriptor.ImplementationType == typeof(FunctionsSyncService)));
+                })
+                .Build();
+        }
+
         [Fact]
         public void AddWebScriptHost_CompatibilityOverloadUsesRootSelection()
         {

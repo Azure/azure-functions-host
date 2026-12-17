@@ -41,11 +41,25 @@ public sealed partial class WorkerChannelRegistryTests
 {
     private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(10);
 
-    [Fact]
-    public async Task LinkAndUnlink_TrackWorkerLifetimeExactlyOnce()
+    [Theory]
+    [InlineData("http", "True", true)]
+    [InlineData("http", "False", false)]
+    [InlineData("http", null, null)]
+    [InlineData("function:QueueProcessor", "True", true)]
+    [InlineData("function:QueueProcessor", "False", false)]
+    [InlineData("function:QueueProcessor", null, null)]
+    [InlineData("function:QueueProcessor", "", null)]
+    [InlineData("function:QueueProcessor", "invalid", null)]
+    public async Task LinkAndUnlink_TrackWorkerLifetimeExactlyOnce(string functionGroup, string suppliedMode, bool? expectedMode)
     {
         RegistryHarness harness = new();
-        ChannelControl channel = new("worker");
+        ChannelControl channel = new("worker", functionGroupName: functionGroup,
+            maxHttpConcurrency: string.Equals(functionGroup, "http", StringComparison.Ordinal) ? 16 : null);
+        if (suppliedMode is not null)
+        {
+            channel.Capabilities.Add(RpcClientWorkerChannel.IsAlwaysReadyCapability, suppliedMode);
+        }
+
         harness.Enqueue(channel);
         await using WorkerChannelRegistry registry = harness.Registry;
 
@@ -55,9 +69,47 @@ public sealed partial class WorkerChannelRegistryTests
         Assert.False(await registry.UnlinkAsync("worker"));
         await registry.DisposeAsync();
 
-        harness.InvocationTracker.Verify(tracker => tracker.WorkerLinked("worker"), Times.Once);
+        harness.InvocationTracker.Verify(tracker => tracker.WorkerLinked("worker", functionGroup, expectedMode), Times.Once);
         harness.InvocationTracker.Verify(tracker => tracker.WorkerUnlinked("worker"), Times.Once);
         harness.InvocationTracker.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task ExtensionPayload_AuthenticatedLinkPublishesAndConfiguresOnlyAfterPreparation()
+    {
+        await using WorkerExtensionPayloadManager payloads = new(NullLogger<WorkerExtensionPayloadManager>.Instance);
+        RegistryHarness harness = new(null, payloads);
+        ChannelControl worker = new("worker")
+        {
+            ExtensionPayloadCapability = "1",
+            HostConfiguration = CreateHostConfiguration("worker"),
+        };
+        harness.Enqueue(worker);
+        await using WorkerChannelRegistry registry = harness.Registry;
+        await registry.ActivateAsync([], new(), functionTimeout: null);
+        Task<WorkerChannel> initialized = registry.WaitForFirstInitializedAsync();
+        Task<IReadOnlyList<WorkerChannel>> ready = registry.GetReadyChannelsAsync().AsTask();
+
+        WorkerLinkResult link = await registry.LinkAsync(worker.Id, CreateEndpoint(worker.Id)).WaitAsync(TestTimeout);
+        StreamingMessage request = await worker.Transport.Requests.ReadAsync().AsTask().WaitAsync(TestTimeout);
+        WorkerLinkResult replay = await registry.LinkAsync(worker.Id, CreateEndpoint(worker.Id)).WaitAsync(TestTimeout);
+        Task changed = registry.GetChangeTask();
+        Assert.True(link.IsNewLink);
+        Assert.False(replay.IsNewLink);
+        Assert.Same(link.Channel, replay.Channel);
+        Assert.Throws<InvalidOperationException>(() => registry.GetConfigurationSource());
+        Assert.Empty(registry.GetInitializedChannels());
+        Assert.False(initialized.IsCompleted);
+        Assert.False(ready.IsCompleted);
+        Assert.False(changed.IsCompleted);
+
+        await SendPayloadAsync(worker, request, "assembly");
+        await changed.WaitAsync(TestTimeout);
+        Assert.Same(worker.Channel, await initialized.WaitAsync(TestTimeout));
+        Assert.Equal("worker", ReadHostConfiguration(registry)["AzureFunctionsJobHost:marker"]);
+        Assert.Same(worker.Channel, Assert.Single(registry.GetInitializedChannels()));
+        Assert.Same(worker.Channel, Assert.Single(await ready.WaitAsync(TestTimeout)));
+        harness.InvocationTracker.Verify(tracker => tracker.WorkerLinked(worker.Id, "function:TestFunction", null), Times.Once);
     }
 
     [Fact]
@@ -2267,12 +2319,19 @@ public sealed partial class WorkerChannelRegistryTests
         {
         }
 
+        public RegistryHarness(TimeSpan? linkTimeout, WorkerExtensionPayloadManager extensionPayloads)
+            : this(linkTimeout, configuration: null, extensionPayloads: extensionPayloads)
+        {
+        }
+
         public RegistryHarness(
             TimeSpan? linkTimeout,
             IConfiguration configuration = null,
             IWorkerHostConfigurationParser workerHostConfigurationParser = null,
             bool registryOwnedAttempt = false,
-            TimeProvider timeProvider = null)
+            TimeProvider timeProvider = null,
+            TimeSpan? runtimeDrainGracePeriod = null,
+            WorkerExtensionPayloadManager extensionPayloads = null)
         {
             Logger.Setup(logger => logger.IsEnabled(It.IsAny<LogLevel>())).Returns(true);
             Logger.Setup(logger => logger.Log(
@@ -2280,6 +2339,12 @@ public sealed partial class WorkerChannelRegistryTests
                 It.IsAny<Exception>(), It.IsAny<Func<It.IsAnyType, Exception, string>>()))
                 .Callback(new InvocationAction(call =>
                 {
+                    if (call.Arguments[1] is EventId { Id: 16 or 17 } telemetryEvent)
+                    {
+                        var fields = (IEnumerable<KeyValuePair<string, object>>)call.Arguments[2];
+                        ConfigurationTelemetry.Enqueue((telemetryEvent.Name, fields.ToDictionary(pair => pair.Key, pair => pair.Value)));
+                    }
+
                     if (call.Arguments[1] is EventId { Id: 8 })
                     {
                         var fields = (IEnumerable<KeyValuePair<string, object>>)call.Arguments[2];
@@ -2335,14 +2400,17 @@ public sealed partial class WorkerChannelRegistryTests
                 });
             Registry = linkTimeout.HasValue
                 ? new(DuplexFactory.Object, ChannelFactory.Object, Logger.Object,
-                    linkTimeout.Value, workerHostConfigurationParser, registryOwnedAttempt, timeProvider, InvocationTracker.Object)
+                    linkTimeout.Value, workerHostConfigurationParser, registryOwnedAttempt, timeProvider,
+                    InvocationTracker.Object, runtimeDrainGracePeriod, extensionPayloads)
                 : new(DuplexFactory.Object, ChannelFactory.Object, Logger.Object, workerHostConfigurationParser,
-                    invocationTracker: InvocationTracker.Object);
+                    timeProvider: timeProvider, invocationTracker: InvocationTracker.Object, extensionPayloads: extensionPayloads);
         }
 
         internal Mock<ILogger<WorkerChannelRegistry>> Logger { get; } = new();
 
         internal ConcurrentQueue<(LogLevel Level, Dictionary<string, object> Fields, Exception Exception, string Message)> LinkFailures { get; } = [];
+
+        internal ConcurrentQueue<(string EventName, Dictionary<string, object> Fields)> ConfigurationTelemetry { get; } = [];
 
         internal Action OnLinkFailure { get; set; }
 
@@ -2379,6 +2447,7 @@ public sealed partial class WorkerChannelRegistryTests
         private readonly TaskCompletionSource _setupRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly Exception _setupFailure;
         private readonly string _functionGroupName;
+        private readonly bool? _isAlwaysReady;
         private readonly int? _maxHttpConcurrency;
         private int _remainingSetupFailures;
         private int _setupAttempts;
@@ -2394,6 +2463,7 @@ public sealed partial class WorkerChannelRegistryTests
             Exception setupFailure = null,
             BlockingSharedMemory sharedMemory = null,
             string functionGroupName = null,
+            bool? isAlwaysReady = null,
             int? maxHttpConcurrency = null)
         {
             Id = id;
@@ -2402,6 +2472,7 @@ public sealed partial class WorkerChannelRegistryTests
             _remainingSetupFailures = setupFailureCount;
             _setupFailure = setupFailure ?? new InvalidOperationException("Channel setup failed.");
             _functionGroupName = functionGroupName ?? "function:TestFunction";
+            _isAlwaysReady = isAlwaysReady;
             _maxHttpConcurrency = maxHttpConcurrency;
             if (!blockStart)
             {
@@ -2448,9 +2519,13 @@ public sealed partial class WorkerChannelRegistryTests
 
         internal string Id { get; }
 
+        internal string ExtensionPayloadCapability { get; set; }
+
         internal Mock<IMetricsLogger> MetricsLogger { get; } = new();
 
         internal BlockingSharedMemory SharedMemory { get; }
+
+        internal string HttpUri { get; init; }
 
         internal int SetupAttempts => Interlocked.CompareExchange(ref _setupAttempts, 0, 0);
 
@@ -2569,12 +2644,28 @@ public sealed partial class WorkerChannelRegistryTests
 
                 if (_functionGroupName is not null && !response.Capabilities.ContainsKey(RpcClientWorkerChannel.FunctionGroupNameCapability))
                 {
-                    response.Capabilities.Add(RpcClientWorkerChannel.FunctionGroupNameCapability, _functionGroupName);
+                    response.Capabilities[RpcClientWorkerChannel.FunctionGroupNameCapability] = _functionGroupName;
+                }
+
+                if (_isAlwaysReady is not null)
+                {
+                    response.Capabilities[RpcClientWorkerChannel.IsAlwaysReadyCapability] =
+                        _isAlwaysReady.Value ? bool.TrueString : bool.FalseString;
                 }
 
                 if (_maxHttpConcurrency is { } concurrency)
                 {
                     response.Capabilities.Add(RpcClientWorkerChannel.MaxHttpConcurrencyCapability, concurrency.ToString(CultureInfo.InvariantCulture));
+                }
+
+                if (HttpUri is not null)
+                {
+                    response.Capabilities.Add(RpcWorkerConstants.HttpUri, HttpUri);
+                }
+
+                if (ExtensionPayloadCapability is not null)
+                {
+                    response.Capabilities.Add(WorkerExtensionPayloadManager.CapabilityName, ExtensionPayloadCapability);
                 }
 
                 await Transport.SendResponseAsync(new() { WorkerInitResponse = response });

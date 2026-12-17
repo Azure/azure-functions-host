@@ -77,8 +77,9 @@ internal static class ManagementApiHandlers
     {
         CancellationToken cancellationToken = request.HttpContext.RequestAborted;
         cancellationToken.ThrowIfCancellationRequested();
-        WorkerOriginState current = WorkerOriginState.FromState(manager.State);
-        if (previousState is null || previousState != current)
+        WorkerPodState snapshot = manager.State;
+        WorkerOriginState current = WorkerOriginState.FromState(snapshot);
+        if (snapshot.RemovalRequested || previousState is null || previousState != current)
         {
             return OriginStateResponse(current);
         }

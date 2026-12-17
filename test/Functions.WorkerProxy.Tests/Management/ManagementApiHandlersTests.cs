@@ -624,6 +624,29 @@ public class ManagementApiHandlersTests
         Assert.Empty(clock.Timers);
     }
 
+    [Fact]
+    public async Task PostInfraInstanceStateAsync_TerminalAssignmentWithoutRemovalRequestContinuesPolling()
+    {
+        PollClock clock = new();
+        WorkerPodStateManager manager = CreateReadyManager(clock.Provider);
+        Assert.IsType<Created>(ManagementApiHandlers.AssignWorker(CreateRequest(), manager));
+        Assert.True(manager.OnSessionTerminated(1));
+        WorkerPodState terminal = manager.State;
+        Assert.Equal(WorkerPodStatus.RemovalRequested, terminal.PodStatus);
+        Assert.False(terminal.RemovalRequested);
+
+        WorkerOriginState previous = WorkerOriginState.FromState(terminal);
+        Task<IResult> poll = ManagementApiHandlers.PostInfraInstanceStateAsync(
+            previous, new DefaultHttpContext().Request, manager);
+
+        Assert.False(poll.IsCompleted);
+        Assert.Equal(1, manager.PendingWaiterCount);
+        clock.Timers.Single().Fire();
+        Assert.IsType<NoContent>(await poll.WaitAsync(TestTimeout));
+        await clock.VerifyTimersDisposedAsync();
+        Assert.Equal(0, manager.PendingWaiterCount);
+    }
+
     private static WorkerPodStateManager CreateManager(TimeProvider? timeProvider = null)
     {
         IOptions<WorkerProxyOptions> options = Options.Create(new WorkerProxyOptions { PodName = "pod" });

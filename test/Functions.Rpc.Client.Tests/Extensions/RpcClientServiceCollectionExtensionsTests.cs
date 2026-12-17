@@ -2,11 +2,13 @@
 // Licensed under the MIT License. See License.txt in the project root for license information.
 
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.Azure.WebJobs.Script;
 using Microsoft.Azure.WebJobs.Script.Configuration;
 using Microsoft.Azure.WebJobs.Script.Description;
+using Microsoft.Azure.WebJobs.Script.ExtensionBundle;
 using Microsoft.Azure.WebJobs.Script.Grpc.Messages;
 using Microsoft.Azure.WebJobs.Script.Grpc.TokenServiceProxy;
 using Microsoft.Azure.WebJobs.Script.Host;
@@ -16,6 +18,7 @@ using Microsoft.Azure.WebJobs.Script.Workers;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Time.Testing;
 using Moq;
 using Xunit;
 
@@ -38,6 +41,8 @@ public sealed class RpcClientServiceCollectionExtensionsTests
         AssertSingleton<IDuplexChannelFactory<StreamingMessage>, FunctionRpcDuplexChannelFactory>(services);
         AssertSingleton<IRpcClientWorkerChannelFactory, RpcClientWorkerChannelFactory>(services);
         AssertRegistryServices(services);
+        AssertSingleton<IExtensionPathProvider, RpcClientExtensionPathProvider>(services);
+        AssertSingleton<IRuntimeDrainManager, RuntimeDrainManager>(services);
         AssertSingleton<IWorkerFunctionMetadataProvider, RpcClientWorkerFunctionMetadataProvider>(services);
         Assert.DoesNotContain(services, descriptor => descriptor.ServiceType == typeof(RpcClientScriptHostStartupCoordinator));
         Assert.DoesNotContain(services, descriptor => descriptor.ServiceType == typeof(IHostedService));
@@ -46,6 +51,34 @@ public sealed class RpcClientServiceCollectionExtensionsTests
 
         InvalidOperationException exception = Assert.Throws<InvalidOperationException>(() => services.AddRpcClientServices());
         Assert.Contains(nameof(RpcClientServiceCollectionExtensions.AddRpcClientServices), exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AddRpcClientServices_RuntimeDrainUsesRootHostLifetime()
+    {
+        FakeTimeProvider time = new();
+        Mock<IRuntimeDrainWorkerManager> workers = new(MockBehavior.Strict);
+        workers.Setup(value => value.CloseAdmission()).Returns(new RuntimeDrainStart(
+            ["non-http-1", "non-http-2"], ["http-1"]));
+        workers.Setup(value => value.BeginDrainingWorkers(It.IsAny<IReadOnlyList<string>>()));
+        using IHost host = new HostBuilder()
+            .ConfigureServices(services =>
+            {
+                services.AddRpcClientServices();
+                services.AddSingleton(workers.Object);
+                services.AddSingleton<TimeProvider>(time);
+            })
+            .Build();
+        await host.StartAsync();
+        RuntimeDrainManager manager = Assert.IsType<RuntimeDrainManager>(
+            host.Services.GetRequiredService<IRuntimeDrainManager>());
+        manager.BeginDrain(RuntimeDrainMode.Phased);
+
+        await host.StopAsync();
+        await manager.ScheduleCompletion.WaitAsync(TimeSpan.FromSeconds(5));
+        time.Advance(TimeSpan.FromMinutes(1));
+
+        workers.Verify(value => value.BeginDrainingWorkers(It.IsAny<IReadOnlyList<string>>()), Times.Once);
     }
 
     [Fact]
@@ -178,6 +211,30 @@ public sealed class RpcClientServiceCollectionExtensionsTests
         Assert.False(channelDisposed);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ClientCompositionReplacesDefaultPathsRegardlessOfCommonRegistrationOrder(bool commonFirst)
+    {
+        ServiceCollection services = new();
+        services.AddLogging();
+        if (commonFirst)
+        {
+            ScriptHostBuilderExtensions.AddCommonServices(services);
+        }
+
+        services.AddRpcClientServices();
+        if (!commonFirst)
+        {
+            ScriptHostBuilderExtensions.AddCommonServices(services);
+        }
+
+        AssertSingleton<IExtensionPathProvider, RpcClientExtensionPathProvider>(services);
+        await using ServiceProvider provider = services.BuildServiceProvider();
+        Assert.IsType<RpcClientExtensionPathProvider>(provider.GetRequiredService<IExtensionPathProvider>());
+        Assert.Same(provider.GetRequiredService<IExtensionPathProvider>(), provider.GetRequiredService<IExtensionPathProvider>());
+    }
+
     [Fact]
     public void RegistrationMethods_ValidateArguments()
     {
@@ -205,7 +262,12 @@ public sealed class RpcClientServiceCollectionExtensionsTests
     private static void AssertRegistryServices(IServiceCollection services)
     {
         AssertSingleton<WorkerChannelRegistry, WorkerChannelRegistry>(services);
-        foreach (Type serviceType in new[] { typeof(IWorkerChannelRegistry), typeof(IHostConfigurationSourceProvider) })
+        foreach (Type serviceType in new[]
+        {
+            typeof(IWorkerChannelRegistry),
+            typeof(IHostConfigurationSourceProvider),
+            typeof(IRuntimeDrainWorkerManager)
+        })
         {
             ServiceDescriptor descriptor = Assert.Single(services.Where(service => service.ServiceType == serviceType));
             Assert.Equal(ServiceLifetime.Singleton, descriptor.Lifetime);

@@ -11,8 +11,9 @@ namespace Azure.Functions.WorkerProxy.Management;
 /// Describes assignment identity and the caller-selected startup mode.
 /// </summary>
 /// <remarks>
-/// All fields except <see cref="MaxHttpConcurrency"/> are required. The directory may be empty for Preconfigured but must be nonblank
-/// for SpecializationRequired. Configuration is currently retained for retry comparison only.
+/// Core assignment fields are required. The directory may be empty for Preconfigured but must be nonblank
+/// for SpecializationRequired. Requested versions are retained for attribution and retry comparison,
+/// not as evidence of applied configuration.
 /// </remarks>
 internal sealed class WorkerAssignRequest
 {
@@ -55,4 +56,16 @@ internal sealed class WorkerAssignRequest
     public Dictionary<string, string?>? Environment { get; init; }
 
     public string? FunctionAppDirectory { get; init; }
+
+    /// <summary>
+    /// Gets the requested configuration version in Unix epoch seconds, or null when unspecified.
+    /// </summary>
+    [JsonNumberHandling(JsonNumberHandling.AllowReadingFromString)]
+    public long? ConfigLastModifiedTime { get; init; }
+
+    /// <summary>
+    /// Gets the requested content version in Unix epoch seconds, or null when unspecified.
+    /// </summary>
+    [JsonNumberHandling(JsonNumberHandling.AllowReadingFromString)]
+    public long? ContentLastModifiedTime { get; init; }
 }

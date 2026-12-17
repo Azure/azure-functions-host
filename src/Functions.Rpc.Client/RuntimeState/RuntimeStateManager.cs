@@ -138,7 +138,6 @@ internal sealed partial class RuntimeStateManager : BackgroundService, IRuntimeS
 
             // Capture the invalidation marker before reading registry inputs so concurrent changes trigger another pass.
             Task registryChanged = _channelRegistry.GetChangeTask();
-
             wakeups.Clear();
             wakeups.Add(registryChanged);
             bool invalidated = false;
@@ -225,7 +224,7 @@ internal sealed partial class RuntimeStateManager : BackgroundService, IRuntimeS
         long httpCapacity = 0;
         foreach (WorkerChannel channel in readiness.GetAwaiter().GetResult())
         {
-            if (channel is RpcClientWorkerChannel { IsHttpFunctionGroup: true, IsReadyForInvocations: true, MaxHttpConcurrency: { } concurrency })
+            if (channel is RpcClientWorkerChannel { IsHttpFunctionGroup: true, IsHttpCapacityAvailable: true, MaxHttpConcurrency: { } concurrency })
             {
                 httpCapacity += concurrency;
             }

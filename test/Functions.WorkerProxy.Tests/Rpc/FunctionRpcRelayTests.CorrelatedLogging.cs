@@ -2,6 +2,7 @@
 // Licensed under the MIT License. See License.txt in the project root for license information.
 
 using System;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -9,9 +10,12 @@ using System.Threading;
 using System.Threading.Tasks;
 using Azure.Functions.WorkerProxy.Rpc;
 using Azure.Functions.WorkerProxy.State;
+using Grpc.Core;
 using Microsoft.Azure.WebJobs.Script.Grpc.Messages;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Moq;
 using Xunit;
 
 namespace Azure.Functions.WorkerProxy.Tests;
@@ -78,6 +82,70 @@ public partial class FunctionRpcRelayTests
         }
 
         Assert.DoesNotContain(generator.ProxyRecords, record => record.ToString().Contains(sentinel, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Relay_LogsWorkerTerminateReceiptAndForwarding()
+    {
+        CapturingEventGenerator generator = new();
+        await using WorkerProxyWebApplicationFactory factory = CreateSystemLoggingFactory(generator);
+        using CancellationTokenSource timeout = new(TestTimeout);
+        await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
+        await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
+        StreamingMessage startStream = CreateStartStream();
+        startStream.StartStream.WorkerId = "terminate-worker";
+        await worker.WriteAsync(startStream, timeout.Token);
+        await runtime.ReadAsync(timeout.Token);
+
+        StreamingMessage terminate = new()
+        {
+            WorkerTerminate = new() { GracePeriod = Google.Protobuf.WellKnownTypes.Duration.FromTimeSpan(TimeSpan.FromSeconds(5)) }
+        };
+        await runtime.WriteAsync(terminate, timeout.Token);
+        Assert.Equal(terminate, await worker.ReadAsync(timeout.Token));
+        await WaitForLogAsync(() => generator.ProxyRecords.Count(record =>
+            string.Equals(record.EventName, "ProtocolMessageObserved", StringComparison.Ordinal)
+            && record.Message.StartsWith("FunctionRpc WorkerTerminate reached ", StringComparison.Ordinal)) >= 2, timeout.Token);
+
+        CapturedProxyLog[] records = generator.ProxyRecords.Where(record =>
+            string.Equals(record.EventName, "ProtocolMessageObserved", StringComparison.Ordinal)
+            && record.Message.StartsWith("FunctionRpc WorkerTerminate reached ", StringComparison.Ordinal)).ToArray();
+        Assert.Equal(2, records.Length);
+        foreach (string stage in new[] { "RequestReceived", "RequestForwarded" })
+        {
+            CapturedProxyLog record = Assert.Single(records, record =>
+                string.Equals(record.Message, $"FunctionRpc WorkerTerminate reached {stage} with RPC status (null).", StringComparison.Ordinal));
+            Assert.Equal(LogLevel.Information, record.Level);
+            Assert.Equal("terminate-worker", record.Context!.WorkerId);
+        }
+    }
+
+    [Fact]
+    public async Task Relay_LogsWorkerDrainingReceiptWithoutForwarding()
+    {
+        CapturingEventGenerator generator = new();
+        await using WorkerProxyWebApplicationFactory factory = CreateSystemLoggingFactory(generator);
+        using CancellationTokenSource timeout = new(TestTimeout);
+        await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
+        await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
+        StreamingMessage startStream = CreateStartStream();
+        startStream.StartStream.WorkerId = "draining-worker";
+        await worker.WriteAsync(startStream, timeout.Token);
+        await runtime.ReadAsync(timeout.Token);
+
+        await runtime.WriteAsync(new() { WorkerDraining = new() }, timeout.Token);
+        StreamingMessage marker = CreateMessage("after-draining");
+        await runtime.WriteAsync(marker, timeout.Token);
+        Assert.Equal(marker, await worker.ReadAsync(timeout.Token));
+        await WaitForLogAsync(() => generator.ProxyRecords.Any(record =>
+            record.Message.StartsWith("FunctionRpc WorkerDraining reached ", StringComparison.Ordinal)), timeout.Token);
+
+        CapturedProxyLog record = Assert.Single(generator.ProxyRecords, record =>
+            record.Message.StartsWith("FunctionRpc WorkerDraining reached ", StringComparison.Ordinal));
+        Assert.Equal("ProtocolMessageObserved", record.EventName);
+        Assert.Equal("FunctionRpc WorkerDraining reached RequestReceived with RPC status (null).", record.Message);
+        Assert.Equal(LogLevel.Information, record.Level);
+        Assert.Equal("draining-worker", record.Context!.WorkerId);
     }
 
     [Theory]
@@ -152,6 +220,7 @@ public partial class FunctionRpcRelayTests
             {
                 Assert.Equal("telemetry-worker", record.Context!.WorkerId);
                 Assert.Equal(preLink.Context.ProxySessionId, record.Context.ProxySessionId);
+                Assert.Equal("test-app", record.Context.FunctionAppName);
             });
             foreach (string stage in new[] { "RequestForwarded", "RequestReceived", "ResponseForwarded", "ResponseReceived" })
             {
@@ -206,7 +275,8 @@ public partial class FunctionRpcRelayTests
         Assert.Contains(generator.ProxyRecords, record =>
             string.Equals(record.EventName, "SessionTerminated", StringComparison.Ordinal)
             && string.Equals(record.Context?.WorkerId, "telemetry-worker", StringComparison.Ordinal)
-            && record.Context?.ProxySessionId == preLink.Context.ProxySessionId);
+            && record.Context?.ProxySessionId == preLink.Context.ProxySessionId
+            && string.Equals(record.Context?.FunctionAppName, "test-app", StringComparison.Ordinal));
         Assert.Equal(8, generator.ProxyRecords.Count(record =>
             string.Equals(record.EventName, "ProtocolMessageObserved", StringComparison.Ordinal)));
         Assert.DoesNotContain(generator.ProxyRecords, record =>
@@ -214,6 +284,63 @@ public partial class FunctionRpcRelayTests
         Assert.DoesNotContain(generator.ProxyRecords, record =>
             record.Message.Contains(sentinel, StringComparison.Ordinal)
             || (record.Context?.ToString().Contains(sentinel, StringComparison.Ordinal) ?? false));
+    }
+
+    [Fact]
+    public async Task Relay_LatePreAssignmentFailureDoesNotAcquireReplacementAppIdentity()
+    {
+        CapturingEventGenerator generator = new();
+        await using WorkerProxyWebApplicationFactory factory = CreateSystemLoggingFactory(generator);
+        WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
+        await using FunctionRpcRelay relay = new(factory.Services.GetRequiredService<ILogger<FunctionRpcRelay>>(),
+            CreateCapabilityProvider(), manager, Mock.Of<IHostApplicationLifetime>());
+        using CancellationTokenSource timeout = new(TestTimeout);
+        using CancellationTokenSource oldCall = new();
+        TaskCompletionSource<bool> delayedRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Mock<IAsyncStreamReader<StreamingMessage>> oldReader = new();
+        oldReader.Setup(reader => reader.MoveNext(It.IsAny<CancellationToken>())).Returns(delayedRead.Task);
+        Task<FunctionRpcRelayTerminalState> oldWorker = relay.AttachAsync(FunctionRpcRelaySide.Worker,
+            oldReader.Object, new TestServerStreamWriter(), oldCall.Token);
+        try
+        {
+            long oldSession = Assert.IsType<long>(manager.State.SessionId);
+            oldCall.Cancel();
+            await oldWorker.WaitAsync(timeout.Token);
+            Assert.Null(manager.AcceptedFunctionAppName);
+            Assert.False(manager.State.RemovalRequested);
+
+            StreamingMessage newStart = CreateStartStream();
+            newStart.StartStream.WorkerId = "new-worker";
+            Task<FunctionRpcRelayTerminalState> replacement = relay.AttachAsync(FunctionRpcRelaySide.Worker,
+                new SingleMessageThenBlockStreamReader(newStart), new TestServerStreamWriter(), timeout.Token);
+            await WaitForLogAsync(() => string.Equals(manager.State.WorkerId, "new-worker", StringComparison.Ordinal), timeout.Token);
+            long newSession = Assert.IsType<long>(manager.State.SessionId);
+            Assert.NotEqual(oldSession, newSession);
+            Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(CreateWorkerAssignment("new-group")));
+
+            delayedRead.TrySetException(new IOException("late-error"));
+            await WaitForLogAsync(() => generator.ProxyRecords.Any(record =>
+                string.Equals(record.EventName, "SecondaryStreamFailure", StringComparison.Ordinal)), timeout.Token);
+            CapturedProxyLog late = Assert.Single(generator.ProxyRecords, record =>
+                string.Equals(record.EventName, "SecondaryStreamFailure", StringComparison.Ordinal));
+            Assert.Equal(oldSession, late.Context!.ProxySessionId);
+            Assert.Null(late.Context.WorkerId);
+            Assert.Null(late.Context.FunctionAppName);
+            Assert.Equal("test-app", manager.AcceptedFunctionAppName);
+
+            await relay.StopAsync(timeout.Token);
+            await replacement.WaitAsync(timeout.Token);
+            CapturedProxyLog terminated = Assert.Single(generator.ProxyRecords, record =>
+                string.Equals(record.EventName, "SessionTerminated", StringComparison.Ordinal)
+                && record.Context?.ProxySessionId == newSession);
+            Assert.Equal("new-worker", terminated.Context!.WorkerId);
+            Assert.Equal("test-app", terminated.Context.FunctionAppName);
+        }
+        finally
+        {
+            delayedRead.TrySetResult(false);
+            await relay.StopAsync(timeout.Token);
+        }
     }
 
     private static async Task WaitForLogAsync(Func<bool> predicate, CancellationToken cancellationToken)

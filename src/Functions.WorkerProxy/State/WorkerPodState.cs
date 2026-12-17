@@ -20,6 +20,8 @@ namespace Azure.Functions.WorkerProxy.State;
 /// <param name="IsAlwaysReady">Whether the assignment belongs to an always-ready allocation.</param>
 /// <param name="StartupTime">The worker proxy startup time, retained across state revisions.</param>
 /// <param name="MaxHttpConcurrency">The assigned maximum HTTP concurrency, when specified.</param>
+/// <param name="ConfigLastModifiedTime">The requested configuration version, when supplied.</param>
+/// <param name="ContentLastModifiedTime">The requested content version, when supplied.</param>
 internal sealed record WorkerPodState(
     string PodName,
     long Revision,
@@ -32,7 +34,9 @@ internal sealed record WorkerPodState(
     string? FunctionGroupName,
     bool? IsAlwaysReady,
     DateTimeOffset StartupTime,
-    int? MaxHttpConcurrency = null)
+    int? MaxHttpConcurrency = null,
+    long? ConfigLastModifiedTime = null,
+    long? ContentLastModifiedTime = null)
 {
     /// <summary>
     /// Gets the identity supplied by the current admitted Runtime stream.
@@ -50,6 +54,11 @@ internal sealed record WorkerPodState(
     public bool RemovalRequested { get; init; }
 
     /// <summary>
+    /// Gets a value indicating whether the Host has started draining this worker.
+    /// </summary>
+    public bool IsDraining { get; init; }
+
+    /// <summary>
     /// Gets a value indicating whether the assigned worker has completed initialization with an identified Runtime.
     /// </summary>
     public bool IsRuntimeInitialized => IsWorkerReady &&
@@ -61,6 +70,8 @@ internal sealed record WorkerPodState(
     // This is worker-pod eligibility, not proof of runtime initialization, function loading, or HTTP serving readiness.
     public WorkerPodStatus PodStatus => RemovalRequested || AssignmentState is WorkerAssignmentState.Failed or WorkerAssignmentState.Terminated
         ? WorkerPodStatus.RemovalRequested
+        : IsDraining
+        ? WorkerPodStatus.Draining
         : AssignmentState == WorkerAssignmentState.Ready && IsWorkerReady
         ? WorkerPodStatus.Running
         : WorkerPodStatus.Starting;

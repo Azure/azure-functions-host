@@ -81,7 +81,9 @@ internal static class WorkerAssignRequestValidator
             environment,
             functionAppDirectory,
             request.MaxHttpConcurrency,
-            request.HttpProxyEndpoint);
+            request.HttpProxyEndpoint,
+            request.ConfigLastModifiedTime,
+            request.ContentLastModifiedTime);
 
         return true;
     }

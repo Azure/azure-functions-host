@@ -18,9 +18,25 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Diagnostics.HealthChecks
         private readonly IPolicyEvaluator _policy = policy ?? throw new ArgumentNullException(nameof(policy));
         private readonly IAuthorizationPolicyProvider _provider = provider ?? throw new ArgumentNullException(nameof(provider));
 
+        // Client-supplied identity headers that must never be trusted on the health check
+        // branch. The platform (EasyAuth) normally strips these before the host sees them,
+        // but the health check pipeline runs upstream of the in-process EasyAuth middleware
+        // on some SKUs (e.g. Linux Consumption). A caller could therefore forge these headers
+        // to inject an admin identity and read the expanded health document. We strip them
+        // here so authentication only honors keys or a validated admin token.
+        private static readonly string[] ClientPrincipalHeaders =
+        [
+            ScriptConstants.EasyAuthIdentityHeader,
+            "x-ms-client-principal-id",
+            "x-ms-client-principal-name",
+            "x-ms-client-principal-idp",
+        ];
+
         public async Task InvokeAsync(HttpContext context)
         {
             ArgumentNullException.ThrowIfNull(context);
+
+            StripClientSuppliedIdentityHeaders(context.Request);
 
             // We only authenticate if ?expand=true is present, as that reveals more information.
             if (!HealthCheckHelpers.IsExpandedHealthCheck(context.Request))
@@ -51,6 +67,14 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Diagnostics.HealthChecks
             }
 
             await _next(context);
+        }
+
+        private static void StripClientSuppliedIdentityHeaders(HttpRequest request)
+        {
+            foreach (string header in ClientPrincipalHeaders)
+            {
+                request.Headers.Remove(header);
+            }
         }
     }
 }

@@ -37,14 +37,29 @@ public class ServerWorkerCompositionTests
         Assert.True(exception.Message.Contains(typeof(WebJobsScriptHostService).FullName, StringComparison.Ordinal));
     }
 
-    [Fact]
-    public void ConfigureScriptHostServices_RegistersExistingStandardServices()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ConfigureScriptHostServices_RegistersExistingStandardServices(bool validSyncEnvironment)
     {
         var expected = new ServiceCollection();
         expected.AddRpcScriptHostServices();
+        if (validSyncEnvironment)
+        {
+            expected.AddSingleton<IHostedService, FunctionsSyncService>();
+        }
+
+        var environment = new TestEnvironment();
+        if (validSyncEnvironment)
+        {
+            environment.SetEnvironmentVariable(EnvironmentSettingNames.WebSiteAuthEncryptionKey, "test-key");
+        }
 
         var actual = new ServiceCollection();
-        using ServiceProvider rootServiceProvider = new ServiceCollection().BuildServiceProvider();
+        using ServiceProvider rootServiceProvider = new ServiceCollection()
+            .AddSingleton<IEnvironment>(environment)
+            .AddSingleton<IScriptWebHostEnvironment>(new ScriptWebHostEnvironment(environment))
+            .BuildServiceProvider();
 
         ServerWorkerComposition.Instance.ConfigureScriptHostServices(actual, rootServiceProvider);
 

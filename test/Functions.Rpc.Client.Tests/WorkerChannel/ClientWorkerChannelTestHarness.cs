@@ -36,12 +36,20 @@ internal sealed class ClientWorkerChannelTestHarness : IAsyncDisposable
 
     internal TestDuplexChannel<StreamingMessage> Transport { get; }
 
-    internal static async Task<ClientWorkerChannelTestHarness> CreateAsync(string workerId, IScriptEventManager eventManager = null,
-        string advertisedHttpUri = null, IHttpProxyService httpProxyService = null,
-        string functionGroupName = "function:TestFunction", string maxHttpConcurrency = null, bool handlesInvocationCancel = false)
+    internal static async Task<ClientWorkerChannelTestHarness> CreateAsync(
+        string workerId,
+        IScriptEventManager eventManager = null,
+        string advertisedHttpUri = null,
+        IHttpProxyService httpProxyService = null,
+        string functionGroupName = "function:TestFunction",
+        string maxHttpConcurrency = null,
+        bool handlesInvocationCancel = false,
+        bool handlesWorkerTerminate = false,
+        IMetricsLogger metricsLogger = null,
+        bool? isAlwaysReady = null)
     {
         TestDuplexChannel<StreamingMessage> transport = new();
-        RpcClientWorkerChannel channel = CreateFactory(eventManager ?? new ScriptEventManager(), httpProxyService)
+        RpcClientWorkerChannel channel = CreateFactory(eventManager ?? new ScriptEventManager(), httpProxyService, metricsLogger)
             .Create(workerId, transport);
         Task start = channel.StartAsync(CancellationToken.None);
 
@@ -70,6 +78,11 @@ internal sealed class ClientWorkerChannelTestHarness : IAsyncDisposable
             initResponse.Capabilities.Add(RpcWorkerConstants.HandlesInvocationCancelMessage, bool.TrueString);
         }
 
+        if (handlesWorkerTerminate)
+        {
+            initResponse.Capabilities.Add(RpcWorkerConstants.HandlesWorkerTerminateMessage, bool.TrueString);
+        }
+
         if (functionGroupName is not null)
         {
             initResponse.Capabilities.Add(RpcClientWorkerChannel.FunctionGroupNameCapability, functionGroupName);
@@ -78,6 +91,11 @@ internal sealed class ClientWorkerChannelTestHarness : IAsyncDisposable
         if (maxHttpConcurrency is not null)
         {
             initResponse.Capabilities.Add(RpcClientWorkerChannel.MaxHttpConcurrencyCapability, maxHttpConcurrency);
+        }
+
+        if (isAlwaysReady is { } alwaysReady)
+        {
+            initResponse.Capabilities.Add(RpcClientWorkerChannel.IsAlwaysReadyCapability, alwaysReady.ToString());
         }
 
         await transport.SendResponseAsync(new() { WorkerInitResponse = initResponse });
@@ -141,7 +159,8 @@ internal sealed class ClientWorkerChannelTestHarness : IAsyncDisposable
 
     public ValueTask DisposeAsync() => Channel.DisposeAsync();
 
-    private static RpcClientWorkerChannelFactory CreateFactory(IScriptEventManager eventManager, IHttpProxyService httpProxyService)
+    private static RpcClientWorkerChannelFactory CreateFactory(
+        IScriptEventManager eventManager, IHttpProxyService httpProxyService, IMetricsLogger metricsLogger)
     {
         Mock<IScriptHostManager> hostManager = new();
         hostManager.As<IServiceProvider>()
@@ -165,6 +184,6 @@ internal sealed class ClientWorkerChannelTestHarness : IAsyncDisposable
             Options.Create(new FunctionsHostingConfigOptions()),
             appCapabilitiesStore.Object,
             httpProxyService ?? Mock.Of<IHttpProxyService>(),
-            Mock.Of<IMetricsLogger>());
+            metricsLogger ?? Mock.Of<IMetricsLogger>());
     }
 }

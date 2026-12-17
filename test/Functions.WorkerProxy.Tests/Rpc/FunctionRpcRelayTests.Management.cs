@@ -219,7 +219,7 @@ public partial class FunctionRpcRelayTests
             Assert.Equal(WorkerStatus.RemovalRequested, terminated.Status);
             Assert.Equal(WorkerLinkState.Unlinked, terminated.Link.State);
             Assert.Null(terminated.Link.Runtime);
-            Assert.False(terminated.IsUnhealthy);
+            Assert.True(terminated.IsUnhealthy);
             await AssertReadinessAsync(management, "/admin/worker/ready", HttpStatusCode.ServiceUnavailable, timeout.Token);
             await AssertReadinessAsync(management, "/admin/instance/ready", HttpStatusCode.OK, timeout.Token);
             using HttpResponseMessage terminalReplay = await PutManagementJsonAsync(
@@ -597,7 +597,6 @@ public partial class FunctionRpcRelayTests
             wireRoot,
             "functionsContainerType",
             "self",
-            "isDiscoveryPod",
             "isAlwaysReady",
             "functionGroup",
             "configLastModifiedTime",
@@ -632,7 +631,6 @@ public partial class FunctionRpcRelayTests
         Assert.Equal("unknown", placeholder.Self.ResourceNamespace);
         Assert.Equal("test-worker-pod", placeholder.Self.PodName);
         Assert.Equal(new FunctionAppIdentity("unknown", 0, "unknown"), placeholder.Self.App);
-        Assert.False(placeholder.IsDiscoveryPod);
         Assert.False(placeholder.IsAlwaysReady);
         Assert.Null(placeholder.FunctionGroup);
         Assert.Equal(0, placeholder.ConfigLastModifiedTime);
@@ -692,11 +690,10 @@ public partial class FunctionRpcRelayTests
         using HttpResponseMessage assignedResponse = await assignmentPoll;
         WorkerOriginState assigned = await ReadManagementStateAsync(assignedResponse, timeout.Token);
         Assert.Equal(placeholder.Self, assigned.Self);
-        Assert.False(assigned.IsDiscoveryPod);
         Assert.False(assigned.IsAlwaysReady);
         Assert.Equal("deployment:validation", assigned.FunctionGroup);
-        Assert.Equal(0, assigned.ConfigLastModifiedTime);
-        Assert.Equal(0, assigned.ContentLastModifiedTime);
+        Assert.Equal(111, assigned.ConfigLastModifiedTime);
+        Assert.Equal(222, assigned.ContentLastModifiedTime);
         Assert.Equal(placeholder.StartupTime, assigned.StartupTime);
         Assert.Equal(3, assigned.RevisionId);
         Assert.Equal(WorkerStatus.Starting, assigned.Status);
@@ -723,7 +720,11 @@ public partial class FunctionRpcRelayTests
         await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
         await worker.WriteAsync(CreateStartStream(), timeout.Token);
         await WaitForWorkerReadyAsync(manager, timeout.Token);
-        await AssignWorkerAsync(management, timeout.Token);
+        string assignment = ManagementAssignment.Replace("\"isAlwaysReady\":false",
+            "\"isAlwaysReady\":false,\"configLastModifiedTime\":1761868800,\"contentLastModifiedTime\":1761868801", StringComparison.Ordinal);
+        using HttpResponseMessage assignmentResponse = await PutManagementJsonAsync(
+            management, "/admin/worker/assignment", assignment, timeout.Token);
+        Assert.Equal(HttpStatusCode.Created, assignmentResponse.StatusCode);
         WorkerOriginState assigned = await ReadManagementStateAsync(management, timeout.Token);
 
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
@@ -750,16 +751,18 @@ public partial class FunctionRpcRelayTests
         WorkerOriginState terminated = await ReadManagementStateAsync(terminatedResponse, timeout.Token);
         Assert.Equal(assigned.Self, terminated.Self);
         Assert.Equal(assigned.IsAlwaysReady, terminated.IsAlwaysReady);
-        Assert.Equal(runtimeCloses ? null : assigned.FunctionGroup, terminated.FunctionGroup);
+        Assert.Equal(assigned.FunctionGroup, terminated.FunctionGroup);
+        Assert.Equal(1761868800, terminated.ConfigLastModifiedTime);
+        Assert.Equal(1761868801, terminated.ContentLastModifiedTime);
         Assert.Equal(assigned.StartupTime, terminated.StartupTime);
         Assert.Equal(assigned.RevisionId + 1, terminated.RevisionId);
         Assert.Equal(
-            runtimeCloses ? WorkerAssignmentState.Unassigned : WorkerAssignmentState.Terminated,
+            runtimeCloses ? WorkerAssignmentState.Unassigned : WorkerAssignmentState.Failed,
             manager.State.AssignmentState);
-        Assert.Equal(runtimeCloses, manager.State.RemovalRequested);
+        Assert.True(manager.State.RemovalRequested);
         Assert.Equal(WorkerStatus.RemovalRequested, terminated.Status);
         Assert.Equal(new WorkerLink(WorkerLinkState.Unlinked), terminated.Link);
-        Assert.False(terminated.IsUnhealthy);
+        Assert.Equal(!runtimeCloses, terminated.IsUnhealthy);
     }
 
     private static async Task<HttpResponseMessage> PutManagementJsonAsync(

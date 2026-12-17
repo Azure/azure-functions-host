@@ -2,10 +2,15 @@
 // Licensed under the MIT License. See License.txt in the project root for license information.
 
 using System;
+using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using System.Threading;
+using System.Threading.RateLimiting;
 using System.Threading.Tasks;
+using Google.Protobuf.WellKnownTypes;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Azure.WebJobs.Script;
 using Microsoft.Azure.WebJobs.Script.AppCapabilities;
@@ -16,6 +21,7 @@ using Microsoft.Azure.WebJobs.Script.Eventing;
 using Microsoft.Azure.WebJobs.Script.Grpc;
 using Microsoft.Azure.WebJobs.Script.Grpc.Messages;
 using Microsoft.Azure.WebJobs.Script.Http;
+using Microsoft.Azure.WebJobs.Script.Workers;
 using Microsoft.Azure.WebJobs.Script.Workers.Rpc;
 using Microsoft.Azure.WebJobs.Script.Workers.SharedMemoryDataTransfer;
 using Microsoft.Extensions.Logging;
@@ -30,24 +36,37 @@ namespace Azure.Functions.Rpc.Client;
 /// Concurrent and repeated starts share one initialization attempt. A token already canceled when <see cref="StartAsync"/> is called does not
 /// begin initialization. Once initialization begins, cancellation only stops the individual caller's wait; shared initialization continues
 /// until it succeeds, fails, times out, or the channel is disposed.
+/// HTTP assignment concurrency counts accepted invocations from buffer admission through worker response handling and HTTP response
+/// completion. These slots belong to the channel, not the ScriptHost-scoped dispatcher. HTTP completion is observed without forcing
+/// finalization or delaying the invocation result; worker processing and the natural response lifetime must both finish before release.
+/// Idle accounting and draining use that same completion boundary; permanent channel termination ends all remaining ownership.
 /// </remarks>
 internal sealed partial class RpcClientWorkerChannel : WorkerChannel
 {
     internal const string FunctionGroupNameCapability = "FunctionGroupName";
     internal const string IsAlwaysReadyCapability = "IsAlwaysReady";
     internal const string MaxHttpConcurrencyCapability = "MaxHttpConcurrency";
+    private const string InvocationCompletionProperty = nameof(RpcClientWorkerChannel) + "." + nameof(InvocationCompletion);
 
     private static readonly TimeSpan InitialIdleThreshold = TimeSpan.FromMinutes(5);
     private readonly TaskCompletionSource<Exception> _functionLoadFailure = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Lock _lifecycleLock = new();
     private readonly ILogger _logger;
+    private readonly CancellationTokenSource _payloadShutdown = new();
     private readonly TaskCompletionSource _startCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private ExtensionPayloadReceiver _extensionPayloadReceiver;
+    private Task _drainTask;
+    // Initialized only for HTTP workers, using the concurrency limit established during WorkerInit.
+    private ConcurrencyLimiter _httpConcurrency;
+    private Task _capacityAvailable;
+    // Startup transitions are serialized, but admission and eligibility read this state without taking the lifecycle lock.
     private LifecycleState _lifecycleState;
     private TimeProvider _activityTimeProvider = TimeProvider.System;
     private long? _idleSince;
     private int _ongoingRequests;
     private bool _hasReceivedRequest;
-    private volatile bool _retiring;
+    private bool _runtimeDrainSelected;
+    private volatile bool _draining;
 
     public RpcClientWorkerChannel(
         string workerId,
@@ -82,7 +101,7 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
             appCapabilitiesStore,
             httpProxyService)
     {
-        _logger = logger;
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         Completion = ownedChannel.Reader.Completion;
     }
 
@@ -96,6 +115,8 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
     internal Task Completion { get; }
 
     internal HostConfiguration HostConfiguration { get; private set; }
+
+    internal string ExtensionPayloadCapability => GetCapabilityState(WorkerExtensionPayloadManager.CapabilityName);
 
     /// <summary>
     /// Gets the assigned group captured from the initial successful response, or null before initialization.
@@ -145,10 +166,96 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
         }
     }
 
-    internal bool IsTerminated => Completion.IsCompleted || FunctionLoadFailure.IsCompleted;
+    internal bool IsTerminated => Interlocked.CompareExchange(ref _lifecycleState, default, default) is LifecycleState.Disposed
+        || Completion.IsCompleted || FunctionLoadFailure.IsCompleted;
+
+    internal bool IsDraining
+    {
+        get
+        {
+            lock (_lifecycleLock)
+            {
+                return _draining;
+            }
+        }
+    }
 
     // Keep readiness snapshots nonblocking; dispatch and retirement recheck under the lifecycle lock.
-    internal bool IsReadyForInvocations => !_retiring && !IsTerminated && IsChannelReadyForInvocations();
+    internal bool IsReadyForInvocations => !_draining && !IsTerminated && IsChannelReadyForInvocations();
+
+    internal bool IsHttpCapacityAvailable
+    {
+        get
+        {
+            return IsReadyForInvocations;
+        }
+    }
+
+    internal bool TryStartFunctionMetadataRequest(out Task<List<RawFunctionMetadata>> metadataTask)
+    {
+        lock (_lifecycleLock)
+        {
+            if (_draining || IsTerminated)
+            {
+                metadataTask = null;
+                return false;
+            }
+
+            try
+            {
+                metadataTask = GetFunctionMetadata();
+            }
+            catch (Exception exception) when (!Utility.IsFatal(exception))
+            {
+                metadataTask = Task.FromException<List<RawFunctionMetadata>>(exception);
+            }
+
+            return true;
+        }
+    }
+
+    internal bool TryDispatchInvocation(ScriptInvocationContext context)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        lock (_lifecycleLock)
+        {
+            if (!IsReadyForInvocationsLocked())
+            {
+                return false;
+            }
+
+            if (!TryPostInvocation(context))
+            {
+                context.ResultSource.TrySetException(
+                    new InvalidOperationException($"Worker '{Id}' is no longer accepting invocations."));
+            }
+        }
+
+        return true;
+    }
+
+    internal bool IsScaleInCandidate(string functionGroup, bool isAlwaysReady)
+    {
+        lock (_lifecycleLock)
+        {
+            return IsScaleInEligibleLocked(functionGroup, isAlwaysReady);
+        }
+    }
+
+    internal bool TryBeginScaleIn(string functionGroup, bool isAlwaysReady, out Task drainTask)
+    {
+        lock (_lifecycleLock)
+        {
+            if (!IsScaleInEligibleLocked(functionGroup, isAlwaysReady))
+            {
+                drainTask = Task.CompletedTask;
+                return false;
+            }
+
+            drainTask = BeginDrainLocked();
+            return true;
+        }
+    }
 
     internal void StartIdleTracking(TimeProvider timeProvider)
     {
@@ -160,20 +267,84 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
         }
     }
 
-    internal bool TryClaimIdleRetirement(TimeSpan threshold, out TimeSpan idleDuration)
+    internal bool TryClaimIdleRetirement(TimeSpan threshold, out TimeSpan idleDuration, out Task drainTask)
     {
         lock (_lifecycleLock)
         {
             idleDuration = _idleSince is long since ? _activityTimeProvider.GetElapsedTime(since) : TimeSpan.Zero;
             TimeSpan idleThreshold = _hasReceivedRequest ? threshold : InitialIdleThreshold;
-            if (!IsHttpFunctionGroup || IsAlwaysReady is true || !IsReadyForInvocations ||
+            if (!IsHttpFunctionGroup || IsAlwaysReady is true || !IsReadyForInvocationsLocked() ||
                 _ongoingRequests != 0 || idleDuration <= idleThreshold)
             {
+                drainTask = null;
                 return false;
             }
 
-            _retiring = true;
+            drainTask = BeginDrainLocked();
             return true;
+        }
+    }
+
+    private Task BeginDrainLocked()
+    {
+        _draining = true;
+        Task drainTask = DrainInvocationsAsync();
+        Task notificationTask = NotifyWorkerProxyDrainingAsync();
+        _drainTask = Task.WhenAll(drainTask, notificationTask);
+        return _drainTask;
+    }
+
+    internal async Task TerminateWorkerAsync()
+    {
+        if (string.IsNullOrEmpty(GetCapabilityState(RpcWorkerConstants.HandlesWorkerTerminateMessage)))
+        {
+            return;
+        }
+
+        int gracePeriodSeconds = WorkerConstants.WorkerTerminateGracePeriodInSeconds;
+        try
+        {
+            await SendStreamingMessageAsync(new()
+            {
+                WorkerTerminate = new()
+                {
+                    GracePeriod = Duration.FromTimeSpan(TimeSpan.FromSeconds(gracePeriodSeconds))
+                }
+            }).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (!Utility.IsFatal(exception))
+        {
+            LogMessages.WorkerTerminateSendFailed(_logger, exception, Id);
+            return;
+        }
+
+        Task channelCompletion = Completion;
+        Task timeout = Task.Delay(TimeSpan.FromSeconds(gracePeriodSeconds));
+        if (await Task.WhenAny(channelCompletion, timeout).ConfigureAwait(false) != channelCompletion)
+        {
+            LogMessages.WorkerTerminateGracePeriodElapsed(_logger, Id, gracePeriodSeconds);
+            return;
+        }
+
+        try
+        {
+            await channelCompletion.ConfigureAwait(false);
+        }
+        catch (Exception exception) when (!Utility.IsFatal(exception))
+        {
+            LogMessages.WorkerTerminateConnectionClosed(_logger, exception, Id);
+        }
+    }
+
+    private async Task NotifyWorkerProxyDrainingAsync()
+    {
+        try
+        {
+            await SendStreamingMessageAsync(new() { WorkerDraining = new() }).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (!Utility.IsFatal(exception))
+        {
+            LogMessages.DrainingNotificationFailed(_logger, exception, Id);
         }
     }
 
@@ -181,7 +352,223 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
     {
         lock (_lifecycleLock)
         {
-            _retiring = true;
+            _draining = true;
+        }
+    }
+
+    /// <summary>
+    /// Selects this channel for Runtime drain once, joining an existing scale-in or idle-retirement drain when one is active.
+    /// </summary>
+    /// <param name="drainTask">The channel's shared drain task.</param>
+    /// <param name="drainStarted"><see langword="true"/> when this call began the drain and the caller owns its unlink.</param>
+    /// <returns><see langword="false"/> when the channel was already selected, or is terminated without an active drain.</returns>
+    internal bool TryBeginRuntimeDrain(out Task drainTask, out bool drainStarted)
+    {
+        lock (_lifecycleLock)
+        {
+            drainStarted = false;
+            if (_runtimeDrainSelected || (_drainTask is null && IsTerminated))
+            {
+                drainTask = null;
+                return false;
+            }
+
+            _runtimeDrainSelected = true;
+            if (_drainTask is null)
+            {
+                BeginDrainLocked();
+                drainStarted = true;
+            }
+
+            drainTask = _drainTask;
+            return true;
+        }
+    }
+
+    internal void ExpireRuntimeDrain(Exception exception)
+    {
+        ArgumentNullException.ThrowIfNull(exception);
+        lock (_lifecycleLock)
+        {
+            _draining = true;
+        }
+
+        Shutdown(exception);
+    }
+
+    /// <summary>
+    /// Observes available capacity without reserving it. Call after failed admission and retry admission when it completes.
+    /// One pending zero-permit acquisition is shared across dispatchers; canceling a caller's wait does not cancel it.
+    /// </summary>
+    internal Task GetCapacityAvailableAsync()
+    {
+        lock (_lifecycleLock)
+        {
+            if (IsTerminated || _draining || _httpConcurrency is null)
+            {
+                return Task.CompletedTask;
+            }
+
+            if (_capacityAvailable is null || _capacityAvailable.IsCompleted)
+            {
+                _capacityAvailable = WaitForCapacityAsync(_httpConcurrency);
+            }
+
+            return _capacityAvailable;
+        }
+    }
+
+    /// <summary>
+    /// Reserves a channel-owned slot before posting. Rejection rolls back the lease; accepted work owns it through final completion.
+    /// </summary>
+    /// <remarks>The limiter and base posting synchronize ownership; lifecycle disposal may race acquisition without serializing admission.</remarks>
+    internal bool TryAcceptInvocation(ScriptInvocationContext context, out bool atCapacity)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        atCapacity = false;
+
+        if (IsTerminated)
+        {
+            return false;
+        }
+
+        ConcurrencyLimiter limiter = Interlocked.CompareExchange(ref _httpConcurrency, null, null);
+        if (limiter is null)
+        {
+            lock (_lifecycleLock)
+            {
+                return !_draining && !IsTerminated && base.TryPostInvocation(context);
+            }
+        }
+
+        if (context.Properties.ContainsKey(InvocationCompletionProperty))
+        {
+            throw new InvalidOperationException("The invocation already owns a worker concurrency lease.");
+        }
+
+        RateLimitLease lease;
+        try
+        {
+            lease = limiter.AttemptAcquire(1);
+        }
+        catch (ObjectDisposedException) when (IsTerminated)
+        {
+            // Shutdown won the race after the terminal check; no ownership was acquired.
+            return false;
+        }
+
+        if (!lease.IsAcquired)
+        {
+            lease.Dispose();
+            atCapacity = !IsTerminated;
+            return false;
+        }
+
+        bool accepted = false;
+        try
+        {
+            HttpRequest request = null;
+            bool waitForHttp = context.FunctionMetadata.IsHttpTriggerFunction() && TryGetHttpRequest(context, out request);
+            bool trackActivity = IsAlwaysReady is not true;
+            InvocationCompletion completion = new(this, context, lease, waitForHttp, trackActivity);
+            context.Properties.Add(InvocationCompletionProperty, completion);
+            if (waitForHttp)
+            {
+                // Register before posting: invocation completion may unblock the HTTP pipeline immediately.
+                request.HttpContext.Response.OnCompleted(static state => ((InvocationCompletion)state).OnHttpCompletedAsync(), completion);
+            }
+
+            // Admission must be atomic with upstream idle-retirement/scale-in claims.
+            lock (_lifecycleLock)
+            {
+                accepted = !_draining && !IsTerminated && base.TryPostInvocation(context);
+                if (accepted && trackActivity)
+                {
+                    OngoingRequests++;
+                }
+            }
+            return accepted;
+        }
+        finally
+        {
+            if (!accepted)
+            {
+                context.Properties.Remove(InvocationCompletionProperty);
+                lease.Dispose();
+            }
+        }
+    }
+
+    /// <inheritdoc />
+    public override bool TryPostInvocation(ScriptInvocationContext invocationContext)
+        => TryAcceptInvocation(invocationContext, out _);
+
+    /// <inheritdoc />
+    protected override void OnInvocationCompleted(ScriptInvocationContext context)
+    {
+        if (context.Properties.TryGetValue(InvocationCompletionProperty, out object value) && value is InvocationCompletion completion)
+        {
+            completion.OnInvocationCompleted();
+        }
+        else
+        {
+            base.OnInvocationCompleted(context);
+        }
+    }
+
+    /// <summary>
+    /// Ends accepted ownership and on-demand activity before returning the lease or completing a drain wait.
+    /// </summary>
+    private void ReleaseCompletedInvocation(ScriptInvocationContext context, bool trackActivity)
+    {
+        lock (_lifecycleLock)
+        {
+            base.OnInvocationCompleted(context);
+            if (trackActivity)
+            {
+                _ongoingRequests--;
+                RecordIdleTime();
+            }
+        }
+    }
+
+    /// <inheritdoc />
+    protected override Task GetInvocationCompletionTask(ScriptInvocationContext context)
+        => context.Properties.TryGetValue(InvocationCompletionProperty, out object value) && value is InvocationCompletion completion
+            ? completion.Completion : base.GetInvocationCompletionTask(context);
+
+    /// <inheritdoc />
+    protected override void OnInvocationTerminated(ScriptInvocationContext context)
+    {
+        if (context.Properties.TryGetValue(InvocationCompletionProperty, out object value) && value is InvocationCompletion completion)
+        {
+            completion.Terminate();
+        }
+    }
+
+    /// <summary>
+    /// Uses the limiter's level-triggered availability observation without consuming a worker slot.
+    /// Disposal completes a pending observation with a failed lease; dispatch must resample channel eligibility.
+    /// </summary>
+    private static async Task WaitForCapacityAsync(ConcurrencyLimiter limiter)
+    {
+        using RateLimitLease available = await limiter.AcquireAsync(0);
+    }
+
+    /// <inheritdoc />
+    protected override async Task OnInvocationSendFailureAsync(ScriptInvocationContext context)
+    {
+        // Forwarding precedes the outbound write. A failed write must not free a slot while HTTP is active.
+        if (context.Properties.TryGetValue(ScriptConstants.HttpProxyTask, out object value) && value is Task forwardingTask)
+        {
+            try
+            {
+                await forwardingTask;
+            }
+            catch (Exception exception) when (!Utility.IsFatal(exception))
+            {
+                LogMessages.ForwardingCleanupFailed(_logger, exception, Id, context.ExecutionContext.InvocationId);
+            }
         }
     }
 
@@ -203,7 +590,7 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
 
             if (_lifecycleState is LifecycleState.NotStarted)
             {
-                _lifecycleState = LifecycleState.Started;
+                Interlocked.Exchange(ref _lifecycleState, LifecycleState.Started);
 
                 try
                 {
@@ -235,6 +622,7 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
 
         lock (_lifecycleLock)
         {
+            ObjectDisposedException.ThrowIf(_lifecycleState is LifecycleState.Disposed, this);
             if (FunctionGroupName is not null)
             {
                 return;
@@ -267,29 +655,152 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
             MaxHttpConcurrency = maxHttpConcurrency;
             IsAlwaysReady = response.Capabilities.TryGetValue(IsAlwaysReadyCapability, out string alwaysReady)
                 && bool.TryParse(alwaysReady, out bool parsed) ? parsed : null;
+            if (maxHttpConcurrency is { } limit)
+            {
+                Interlocked.Exchange(ref _httpConcurrency, new(new() { PermitLimit = limit, QueueLimit = 0 }));
+            }
         }
+    }
+
+    internal async Task ReceiveExtensionPayloadAsync(Stream destination, CancellationToken cancellationToken)
+    {
+        using CancellationTokenSource operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _payloadShutdown.Token);
+        ExtensionPayloadReceiver receiver = new(destination, operation.Token);
+        lock (_lifecycleLock)
+        {
+            ObjectDisposedException.ThrowIf(_lifecycleState is LifecycleState.Disposed, this);
+            if (_extensionPayloadReceiver is not null)
+            {
+                throw new InvalidOperationException("An extension payload is already being received from this worker.");
+            }
+
+            _extensionPayloadReceiver = receiver;
+        }
+
+        try
+        {
+            PayloadLog.TransferRequested(_logger, Id, receiver.RequestId);
+            await SendStreamingMessageAsync(new()
+            {
+                RequestId = receiver.RequestId,
+                ExtensionPayloadRequest = new(),
+            });
+            Task completed = await Task.WhenAny(receiver.Completion, Completion).WaitAsync(operation.Token);
+            if (!ReferenceEquals(completed, receiver.Completion))
+            {
+                throw new IOException("The worker stream closed before its extension payload completed.");
+            }
+
+            await receiver.Completion;
+            PayloadLog.TransferReceived(_logger, Id, receiver.RequestId, receiver.ReceivedBytes);
+        }
+        finally
+        {
+            await operation.CancelAsync();
+            await receiver.StopAsync();
+            lock (_lifecycleLock)
+            {
+                if (ReferenceEquals(_extensionPayloadReceiver, receiver))
+                {
+                    _extensionPayloadReceiver = null;
+                }
+            }
+        }
+    }
+
+    protected override async ValueTask ProcessInboundMessageAsync(StreamingMessage message)
+    {
+        if (message.ContentCase is not StreamingMessage.ContentOneofCase.ExtensionPayloadResponse)
+        {
+            await base.ProcessInboundMessageAsync(message);
+            return;
+        }
+
+        ExtensionPayloadReceiver receiver;
+        lock (_lifecycleLock)
+        {
+            receiver = _extensionPayloadReceiver;
+        }
+
+        if (receiver is null || !string.Equals(message.RequestId, receiver.RequestId, StringComparison.Ordinal))
+        {
+            PayloadLog.LateResponse(_logger, Id);
+            return;
+        }
+
+        await receiver.ReceiveAsync(message.ExtensionPayloadResponse);
     }
 
     protected override void OnFunctionLoadError(Exception exception) => _functionLoadFailure.TrySetResult(exception);
 
     protected override void OnMetadataRequestError(Exception exception) => FailPendingMetadataRequest(exception);
 
-    protected override void OnChannelFailure(Exception exception) => FailPendingMetadataRequest(exception);
+    /// <inheritdoc />
+    protected override void OnChannelFailure(Exception exception)
+    {
+        StopAdmission();
+        if (exception is not null)
+        {
+            FailPendingMetadataRequest(exception);
+        }
+    }
 
+    /// <inheritdoc />
     protected override void Dispose(bool disposing)
+    {
+        StopAdmission();
+
+        Exception failure = null;
+        if (disposing)
+        {
+            ObjectDisposedException exception = new(GetType().FullName);
+            // Metadata callers did not request cancellation; fail so host startup can retry.
+            FailPendingMetadataRequest(exception);
+            StopAcceptingInvocations();
+            Shutdown(exception);
+            try
+            {
+                _payloadShutdown.Cancel();
+            }
+            catch (Exception cancellationException)
+            {
+                failure = cancellationException;
+            }
+        }
+
+        try
+        {
+            base.Dispose(disposing);
+        }
+        catch (Exception exception)
+        {
+            failure = AggregateException.Combine(failure, exception);
+        }
+        finally
+        {
+            if (disposing)
+            {
+                _payloadShutdown.Dispose();
+            }
+        }
+
+        if (failure is not null)
+        {
+            ExceptionDispatchInfo.Capture(failure).Throw();
+        }
+    }
+
+    /// <summary>
+    /// Makes the channel ineligible before disposing its limiter, waking shared availability waits without allowing readmission.
+    /// Active leases remain invocation-owned and can be safely returned after limiter disposal.
+    /// </summary>
+    private void StopAdmission()
     {
         lock (_lifecycleLock)
         {
-            _lifecycleState = LifecycleState.Disposed;
+            Interlocked.Exchange(ref _lifecycleState, LifecycleState.Disposed);
+            _httpConcurrency?.Dispose();
         }
-
-        if (disposing)
-        {
-            // Metadata callers did not request cancellation; fail so host startup can retry.
-            FailPendingMetadataRequest(new ObjectDisposedException(GetType().FullName));
-        }
-
-        base.Dispose(disposing);
     }
 
     private async Task CompleteStartAsync()
@@ -319,61 +830,6 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
         }
     }
 
-    internal static Task GetHttpResponseCompletionTask(ScriptInvocationContext context)
-    {
-        HttpRequest request = context.Inputs?.Select(input => input.Val).OfType<HttpRequest>()
-            .FirstOrDefault(request => request.HttpContext.Items.ContainsKey(ScriptConstants.AzureFunctionsHttpTriggerContext));
-        if (request is null)
-        {
-            return Task.CompletedTask;
-        }
-
-        TaskCompletionSource responseCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        request.HttpContext.Response.OnCompleted(() =>
-        {
-            responseCompleted.TrySetResult();
-            return Task.CompletedTask;
-        });
-        return responseCompleted.Task;
-    }
-
-    internal async Task ObserveRequestCompletionAsync(ScriptInvocationContext context, Task responseCompleted)
-    {
-        try
-        {
-            try
-            {
-                await context.ResultSource.Task.ConfigureAwait(false);
-            }
-            catch (Exception)
-            {
-                // The invoker owns failure reporting; this observer only tracks request lifetime.
-            }
-
-            if (context.Properties.TryGetValue(ScriptConstants.HttpProxyTask, out object value) && value is Task forwarding)
-            {
-                try
-                {
-                    await forwarding.ConfigureAwait(false);
-                }
-                catch (Exception)
-                {
-                    // The proxy/invoker owns failure reporting; still wait for response completion.
-                }
-            }
-
-            await responseCompleted.ConfigureAwait(false);
-        }
-        finally
-        {
-            lock (_lifecycleLock)
-            {
-                _ongoingRequests--;
-                RecordIdleTime();
-            }
-        }
-    }
-
     private void RecordIdleTime()
     {
         if (_ongoingRequests == 0 && _idleSince is null)
@@ -381,6 +837,14 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
             _idleSince = _activityTimeProvider.GetTimestamp();
         }
     }
+
+    private bool IsScaleInEligibleLocked(string functionGroup, bool isAlwaysReady)
+        => IsReadyForInvocationsLocked() &&
+            string.Equals(FunctionGroupName, functionGroup,
+                IsHttpFunctionGroup ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) &&
+            IsAlwaysReady == isAlwaysReady;
+
+    private bool IsReadyForInvocationsLocked() => !_draining && !IsTerminated && IsChannelReadyForInvocations();
 
     private static TimeSpan ValidateStartStreamTimeout(TimeSpan startStreamTimeout)
     {
@@ -402,5 +866,113 @@ internal sealed partial class RpcClientWorkerChannel : WorkerChannel
         [LoggerMessage(907, LogLevel.Warning,
             "Worker {WorkerId} did not advertise valid IsAlwaysReady metadata; treating this worker as on-demand for idle retirement.")]
         public static partial void AlwaysReadyMetadataMissing(ILogger logger, string workerId);
+    }
+
+    private static partial class LogMessages
+    {
+        [LoggerMessage(1000, LogLevel.Warning, "Failed to notify WorkerProxy that worker {WorkerId} is draining.")]
+        public static partial void DrainingNotificationFailed(ILogger logger, Exception exception, string workerId);
+
+        [LoggerMessage(1001, LogLevel.Warning, "Failed to send WorkerTerminate to worker {WorkerId}; closing the Host channel.")]
+        public static partial void WorkerTerminateSendFailed(ILogger logger, Exception exception, string workerId);
+
+        [LoggerMessage(1002, LogLevel.Warning, "Worker {WorkerId} did not disconnect within {GracePeriodSeconds} seconds after WorkerTerminate; closing the Host channel.")]
+        public static partial void WorkerTerminateGracePeriodElapsed(ILogger logger, string workerId, int gracePeriodSeconds);
+
+        [LoggerMessage(1003, LogLevel.Debug, "Worker {WorkerId} disconnected while handling WorkerTerminate.")]
+        public static partial void WorkerTerminateConnectionClosed(ILogger logger, Exception exception, string workerId);
+
+        [LoggerMessage(1004, LogLevel.Debug, "HTTP forwarding cleanup failed for worker {WorkerId} while handling invocation {InvocationId}.")]
+        public static partial void ForwardingCleanupFailed(ILogger logger, Exception exception, string workerId, Guid invocationId);
+    }
+
+    private static partial class PayloadLog
+    {
+        [LoggerMessage(1, LogLevel.Debug, "Ignoring an extension payload response without a matching active request for worker {WorkerId}.")]
+        public static partial void LateResponse(ILogger logger, string workerId);
+
+        [LoggerMessage(2, LogLevel.Information, "Requesting extension payload from worker {WorkerId}, request {RequestId}.")]
+        public static partial void TransferRequested(ILogger logger, string workerId, string requestId);
+
+        [LoggerMessage(3, LogLevel.Information, "Received complete extension payload from worker {WorkerId}, request {RequestId}, {SizeBytes} bytes.")]
+        public static partial void TransferReceived(ILogger logger, string workerId, string requestId, ulong sizeBytes);
+    }
+
+    /// <summary>
+    /// Joins worker completion with the owned server response lifetime and returns the concurrency lease exactly once.
+    /// Manual HTTP invocations and webhook functions without a server response need only worker completion.
+    /// </summary>
+    private sealed class InvocationCompletion(
+        RpcClientWorkerChannel channel, ScriptInvocationContext context, RateLimitLease lease, bool waitForHttp, bool trackActivity)
+    {
+        private const int HttpCompleted = 1;
+        private const int InvocationCompleted = 2;
+        private readonly ScriptInvocationContext _context = context;
+        private readonly RpcClientWorkerChannel _channel = channel;
+        private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private RateLimitLease _lease = lease;
+        private int _completed = waitForHttp ? 0 : HttpCompleted;
+
+        /// <summary>
+        /// Gets the end of accepted ownership, independent of when the invocation result is delivered.
+        /// </summary>
+        internal Task Completion => _completion.Task;
+
+        /// <summary>
+        /// Observes natural response completion without forcing finalization or delaying the invocation result.
+        /// </summary>
+        internal Task OnHttpCompletedAsync()
+        {
+            if (Interlocked.Or(ref _completed, HttpCompleted) == InvocationCompleted)
+            {
+                Release();
+            }
+
+            return Task.CompletedTask;
+        }
+
+        /// <summary>
+        /// Releases only when both worker processing and any owned response lifetime have ended.
+        /// </summary>
+        internal void OnInvocationCompleted()
+        {
+            if (Interlocked.Or(ref _completed, InvocationCompleted) == HttpCompleted)
+            {
+                Release();
+            }
+        }
+
+        /// <summary>
+        /// Ends ownership unconditionally when the worker channel is permanently terminated.
+        /// </summary>
+        internal void Terminate() => Release();
+
+        /// <summary>
+        /// Ends lifecycle ownership before publishing capacity, returning the permit even if lifecycle cleanup fails.
+        /// </summary>
+        private void Release()
+        {
+            RateLimitLease lease = Interlocked.Exchange(ref _lease, null);
+            if (lease is null)
+            {
+                return;
+            }
+
+            try
+            {
+                _channel.ReleaseCompletedInvocation(_context, trackActivity);
+            }
+            finally
+            {
+                try
+                {
+                    lease.Dispose();
+                }
+                finally
+                {
+                    _completion.TrySetResult();
+                }
+            }
+        }
     }
 }

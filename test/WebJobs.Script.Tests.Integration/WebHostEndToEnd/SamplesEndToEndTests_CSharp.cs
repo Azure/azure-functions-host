@@ -25,6 +25,7 @@ using Microsoft.Azure.WebJobs.Script.WebHost.Authentication;
 using Microsoft.Azure.WebJobs.Script.WebHost.Middleware;
 using Microsoft.Azure.WebJobs.Script.WebHost.Models;
 using Microsoft.Azure.WebJobs.Script.WebHost.Security;
+using Microsoft.Azure.WebJobs.Script.WebHost.Security.Authentication;
 using Microsoft.Azure.WebJobs.Script.Workers.Rpc;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -518,6 +519,52 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.EndToEnd
             HttpRequestMessage request = new(HttpMethod.Get, uri);
             HttpResponseMessage response = await _fixture.Host.HttpClient.SendAsync(request);
             Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+        }
+
+        [Theory]
+        [InlineData("/admin/health?expand=true")]
+        [InlineData("/admin/health/live?expand=true")]
+        [InlineData("/admin/health/ready?expand=true")]
+        public async Task HealthCheck_ForgedEasyAuthAdminIdentity_Fail(string uri)
+        {
+            // A client-supplied x-ms-client-principal header carrying a forged admin authlevel
+            // claim must not grant access to the expanded health document. The health check
+            // pipeline runs upstream of the in-process EasyAuth middleware on some SKUs, so
+            // HealthCheckAuthMiddleware strips these headers before authenticating.
+            var vars = new Dictionary<string, string>
+            {
+                { "WEBSITE_AUTH_ENABLED", "TRUE" }
+            };
+            using (_fixture.Host.WebHostServices.CreateScopedEnvironment(vars))
+            {
+                HttpRequestMessage request = new(HttpMethod.Get, uri);
+                MockForgedAdminEasyAuth(request);
+                HttpResponseMessage response = await _fixture.Host.HttpClient.SendAsync(request);
+                Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+            }
+        }
+
+        [Theory]
+        [InlineData("/admin/health?expand=true")]
+        [InlineData("/admin/health/live?expand=true")]
+        [InlineData("/admin/health/ready?expand=true")]
+        public async Task HealthCheck_AdminToken_WithForgedIdentity_Succeeds(string uri)
+        {
+            // A legitimate admin token must still succeed even when a forged identity header is
+            // present, confirming the header strip does not discard real credentials.
+            var vars = new Dictionary<string, string>
+            {
+                { "WEBSITE_AUTH_ENABLED", "TRUE" }
+            };
+            using (_fixture.Host.WebHostServices.CreateScopedEnvironment(vars))
+            {
+                HttpRequestMessage request = new(HttpMethod.Get, uri);
+                string token = _fixture.Host.GenerateAdminJwtToken();
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                MockForgedAdminEasyAuth(request);
+                HttpResponseMessage response = await _fixture.Host.HttpClient.SendAsync(request);
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            }
         }
 
         [Fact]
@@ -1490,6 +1537,23 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.EndToEnd
     {
       ""typ"": ""http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier"",
       ""val"": """ + id + @"""
+    }
+  ],
+  ""name_typ"": ""http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name"",
+  ""role_typ"": ""http://schemas.microsoft.com/ws/2008/06/identity/claims/role""
+}";
+            string easyAuthHeaderValue = Convert.ToBase64String(Encoding.UTF8.GetBytes(userIdentityJson));
+            request.Headers.Add("x-ms-client-principal", easyAuthHeaderValue);
+        }
+
+        internal static void MockForgedAdminEasyAuth(HttpRequestMessage request)
+        {
+            string userIdentityJson = @"{
+  ""auth_typ"": ""aad"",
+  ""claims"": [
+    {
+      ""typ"": """ + SecurityConstants.AuthLevelClaimType + @""",
+      ""val"": ""Admin""
     }
   ],
   ""name_typ"": ""http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name"",

@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using System.Xml.Linq;
 using Azure.Functions.Host.Controllers;
 using Azure.Functions.Host.HostState;
+using Azure.Functions.Host.Models;
 using Azure.Functions.Host.WorkerLink;
 using Azure.Functions.Rpc.Client;
 using Microsoft.AspNetCore.Hosting;
@@ -28,6 +29,7 @@ using Microsoft.Azure.WebJobs.Script.WebHost;
 using Microsoft.Azure.WebJobs.Script.WebHost.Composition;
 using Microsoft.Azure.WebJobs.Script.WebHost.Configuration;
 using Microsoft.Azure.WebJobs.Script.WebHost.DependencyInjection;
+using Microsoft.Azure.WebJobs.Script.WebHost.Management;
 using Microsoft.Azure.WebJobs.Script.WebHost.Metrics;
 using Microsoft.Azure.WebJobs.Script.Workers;
 using Microsoft.Extensions.Configuration;
@@ -144,7 +146,7 @@ public class ClientWorkerCompositionTests
     }
 
     [Fact]
-    public void ConfigureWebHostServices_UsesSystemTextJsonOnlyForWorkerLinkRequests()
+    public void ConfigureWebHostServices_UsesSystemTextJsonOnlyForComputeManagementRequests()
     {
         ServiceCollection services = new();
         IMvcBuilder mvcBuilder = services.AddMvc().AddNewtonsoftJson();
@@ -152,17 +154,24 @@ public class ClientWorkerCompositionTests
         using ServiceProvider provider = services.BuildServiceProvider();
         MvcOptions options = provider.GetRequiredService<IOptions<MvcOptions>>().Value;
         WorkerLinkRequestInputFormatter formatter = Assert.IsType<WorkerLinkRequestInputFormatter>(options.InputFormatters[0]);
+        RuntimeDrainRequestInputFormatter drainFormatter = Assert.IsType<RuntimeDrainRequestInputFormatter>(options.InputFormatters[1]);
         EmptyModelMetadataProvider metadataProvider = new();
         DefaultHttpContext context = new();
         context.Request.ContentType = "application/json";
 
         InputFormatterContext linkContext = new(context, "request", new ModelStateDictionary(),
             metadataProvider.GetMetadataForType(typeof(WorkerLinkRequest)), (stream, encoding) => new StreamReader(stream, encoding));
+        InputFormatterContext drainContext = new(context, "request", new ModelStateDictionary(),
+            metadataProvider.GetMetadataForType(typeof(RuntimeDrainRequest)), (stream, encoding) => new StreamReader(stream, encoding));
         InputFormatterContext unrelatedContext = new(context, "request", new ModelStateDictionary(),
             metadataProvider.GetMetadataForType(typeof(object)), (stream, encoding) => new StreamReader(stream, encoding));
 
         Assert.True(formatter.CanRead(linkContext));
+        Assert.False(formatter.CanRead(drainContext));
         Assert.False(formatter.CanRead(unrelatedContext));
+        Assert.True(drainFormatter.CanRead(drainContext));
+        Assert.False(drainFormatter.CanRead(linkContext));
+        Assert.False(drainFormatter.CanRead(unrelatedContext));
         Assert.Contains(options.InputFormatters, value => value is NewtonsoftJsonInputFormatter);
     }
 
@@ -179,6 +188,24 @@ public class ClientWorkerCompositionTests
         partManager.PopulateFeature(feature);
 
         Assert.Contains(feature.Controllers, controller => controller == typeof(WorkerLinkController).GetTypeInfo());
+        Assert.Contains(feature.Controllers, controller => controller == typeof(WorkerScaleInController).GetTypeInfo());
+    }
+
+    [Fact]
+    public void StandardWebHost_DoesNotDiscoverWorkerManagementControllers()
+    {
+        using IHost host = new HostBuilder()
+            .ConfigureWebHostDefaults(builder => builder
+                .UseSetting(WebHostDefaults.ApplicationKey, typeof(Startup).Assembly.GetName().Name)
+                .ConfigureServices(services => services.AddWebJobsScriptHost(new ConfigurationBuilder().Build()))
+                .Configure(_ => { }))
+            .Build();
+        ApplicationPartManager parts = host.Services.GetRequiredService<ApplicationPartManager>();
+        ControllerFeature feature = new();
+        parts.PopulateFeature(feature);
+
+        Assert.DoesNotContain(feature.Controllers, controller => controller.Assembly == typeof(WorkerScaleInController).Assembly);
+        Assert.Null(host.Services.GetService<IWorkerChannelRegistry>());
     }
 
     [Fact]
@@ -361,6 +388,49 @@ public class ClientWorkerCompositionTests
         using ServiceProvider provider = services.BuildServiceProvider();
 
         Assert.False(provider.GetRequiredService<IOptions<StandbyOptions>>().Value.SupportsPlaceholderScriptHost);
+    }
+
+    [Fact]
+    public async Task ScriptHostBuilds_DoNotRegisterBackgroundSync_AndPreserveExplicitSync()
+    {
+        var environment = new Mock<IEnvironment>();
+        environment.Setup(value => value.GetEnvironmentVariable(EnvironmentSettingNames.WebSiteAuthEncryptionKey))
+            .Returns("test-key");
+        var sourceProvider = new Mock<IHostConfigurationSourceProvider>();
+        sourceProvider.Setup(value => value.GetConfigurationSource())
+            .Returns(HostConfigurationSnapshot.Parse("""{"version":"2.0"}"""));
+
+        IHost rootHost = CreateRootHost(out IServiceCollection rootServices, configureServices: services =>
+        {
+            services.AddSingleton(environment.Object);
+            services.AddSingleton(sourceProvider.Object);
+        });
+        try
+        {
+            var webHostEnvironment = rootHost.Services.GetRequiredService<IScriptWebHostEnvironment>();
+            Assert.False(webHostEnvironment.InStandbyMode);
+            Assert.IsType<FunctionsSyncManager>(rootHost.Services.GetRequiredService<IFunctionsSyncManager>());
+
+            for (int build = 0; build < 2; build++)
+            {
+                using IHost scriptHost = new HostBuilder()
+                    .AddWebScriptHost(
+                        rootHost.Services,
+                        rootServices,
+                        rootHost.Services.GetRequiredService<IOptions<ScriptApplicationHostOptions>>().Value)
+                    .ConfigureServices(services =>
+                    {
+                        Assert.DoesNotContain(services, descriptor =>
+                            descriptor.ServiceType == typeof(IHostedService) &&
+                            descriptor.ImplementationType == typeof(FunctionsSyncService));
+                    })
+                    .Build();
+            }
+        }
+        finally
+        {
+            await ((IAsyncDisposable)rootHost).DisposeAsync();
+        }
     }
 
     [Fact]
