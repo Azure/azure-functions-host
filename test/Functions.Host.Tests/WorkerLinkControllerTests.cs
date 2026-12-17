@@ -443,6 +443,12 @@ public class WorkerLinkControllerTests
     [InlineData("https://100.64.1.12:50053%2f")]
     [InlineData("https://100.64.1.12:0")]
     [InlineData(" https://100.64.1.12:50053")]
+    [InlineData("https://100.64.1.12:50053\n")]
+    [InlineData("https://100.64.1.12:50053/%2e%2e")]
+    [InlineData("https://100.64.1.12:50053//")]
+    [InlineData("https://100.64.1.12")]
+    [InlineData("https://100.64.1.12:048800")]
+    [InlineData("[::]:50053")]
     public async Task LinkWorker_InvalidGrpcEndpoint_ReturnsBadRequest(string? grpcEndpoint)
     {
         WorkerLinkRequest request = ValidRequest();

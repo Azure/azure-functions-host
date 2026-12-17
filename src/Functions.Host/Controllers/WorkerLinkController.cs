@@ -5,7 +5,6 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
-using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -225,8 +224,9 @@ public sealed partial class WorkerLinkController : Controller
         return StatusCode(statusCode, new WorkerLinkErrorResponse(new WorkerLinkError(code, detail)));
     }
 
-    // Accept either a scheme-less host:port authority (normalized to https://) or an explicit https:// authority
-    // without credentials, non-root paths, queries, fragments, backslashes, percent-encoding, or whitespace/control chars.
+    // Accept a scheme-less host:port authority (normalized to https://) or an explicit https:// authority, only when it
+    // is already canonical: scheme, host, and an explicit port, optionally followed by one '/' after an explicit scheme.
+    // Comparing the input against its parsed form rejects anything Uri would trim, unescape, collapse, or default.
     private static bool TryParseEndpoint(string? value, [NotNullWhen(true)] out Uri? endpoint)
     {
         endpoint = null;
@@ -235,44 +235,20 @@ public sealed partial class WorkerLinkController : Controller
             return false;
         }
 
-        foreach (char ch in value)
-        {
-            if (char.IsWhiteSpace(ch) || char.IsControl(ch) || ch is '\\' or '%' or '@' or '?' or '#')
-            {
-                return false;
-            }
-        }
-
         bool hasScheme = value.Contains("://", StringComparison.Ordinal);
-        if (!hasScheme && value.Contains('/', StringComparison.Ordinal))
-        {
-            return false;
-        }
-
         string candidate = hasScheme ? value : $"{Uri.UriSchemeHttps}://{value}";
+        string authority = hasScheme && candidate.EndsWith('/') ? candidate[..^1] : candidate;
         if (!Uri.TryCreate(candidate, UriKind.Absolute, out Uri? parsed)
             || !string.Equals(parsed.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
-            || string.IsNullOrWhiteSpace(parsed.Host)
-            || parsed.Port is < 1 or > 65535
-            || !string.IsNullOrEmpty(parsed.UserInfo)
-            || !string.Equals(parsed.AbsolutePath, "/", StringComparison.Ordinal)
-            || !string.IsNullOrEmpty(parsed.Query)
-            || !string.IsNullOrEmpty(parsed.Fragment)
+            || parsed.Port == 0
+            || !string.Equals(
+                authority,
+                parsed.GetComponents(UriComponents.SchemeAndServer | UriComponents.StrongPort, UriFormat.UriEscaped),
+                StringComparison.OrdinalIgnoreCase)
             || (IPAddress.TryParse(parsed.Host.Trim('[', ']'), out IPAddress? ip)
                 && (ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any))))
         {
             return false;
-        }
-
-        // Scheme-less inputs must specify an explicit non-zero-padded port.
-        if (!hasScheme)
-        {
-            int separator = value.LastIndexOf(':');
-            if (separator <= 0
-                || !value.AsSpan(separator + 1).Equals(parsed.Port.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal))
-            {
-                return false;
-            }
         }
 
         endpoint = parsed;
