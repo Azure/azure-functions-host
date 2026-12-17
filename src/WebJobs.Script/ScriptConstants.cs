@@ -205,7 +205,6 @@ namespace Microsoft.Azure.WebJobs.Script
         public const string DefaultExtensionBundleDirectory = "FuncExtensionBundles";
         public const int ExtensionBundleV3MajorVersion = 3;
         public const int ExtensionBundleV4MajorVersion = 4;
-        public const int WorkflowsExtensionBundleV1MajorVersion = 1;
         public const string ExtensionBundleDirectory = "ExtensionBundles";
         public const string ExtensionBundleDefaultSourceUri = "https://cdn.functions.azure.com/public";
         public const string ExtensionBundleMetadataFile = "bundle.json";
@@ -267,7 +266,7 @@ namespace Microsoft.Azure.WebJobs.Script
         public static readonly string ExtensionRequirementsSection = $"{FunctionsHostingEnvironmentConfigSectionName}:extensionRequirements";
         public static readonly string MaximumBundleV3Version = "FunctionRuntimeV4MaxBundleV3Version";
         public static readonly string MaximumBundleV4Version = "FunctionRuntimeV4MaxBundleV4Version";
-        public static readonly string MaximumWorkflowsBundleV1Version = "FunctionRuntimeV4MaxWorkflowsBundleV1Version";
+        public static readonly string DisabledWorkflowsBundleVersions = "FunctionRuntimeV4DisabledWorkflowsBundleVersions";
 
         // HTTP Proxying constants
         public static readonly string HttpProxyingEnabled = "HttpProxyingEnabled";

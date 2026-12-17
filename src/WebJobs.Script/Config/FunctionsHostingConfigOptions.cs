@@ -156,13 +156,14 @@ namespace Microsoft.Azure.WebJobs.Script.Config
         }
 
         /// <summary>
-        /// Gets the highest version of the workflows (Logic Apps) extension bundle v1 supported.
+        /// Gets a string delimited by '|' that contains the workflows (Logic Apps) extension bundle versions the host must not load.
+        /// Example value: "1.200.12|1.200.13".
         /// </summary>
-        internal string MaximumWorkflowsBundleV1Version
+        internal string DisabledWorkflowsBundleVersions
         {
             get
             {
-                return GetFeature(ScriptConstants.MaximumWorkflowsBundleV1Version);
+                return GetFeature(ScriptConstants.DisabledWorkflowsBundleVersions);
             }
         }
 

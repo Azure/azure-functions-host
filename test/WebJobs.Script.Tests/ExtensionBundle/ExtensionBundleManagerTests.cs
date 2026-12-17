@@ -421,20 +421,24 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
         }
 
         [Theory]
-        [InlineData(null, "1.200.12")] // no cap: highest version wins
-        [InlineData("1.194.47", "1.194.47")] // cap matches a version on disk
-        [InlineData("1.199.0", "1.194.47")] // cap not on disk: highest version at or below the cap
-        [InlineData("1.100.0.16", "1.100.0.16")] // four-part versions
-        [InlineData("1.300.0", "1.200.12")] // cap above every version
-        [InlineData("1.0.0", null)] // no version at or below the cap in this list: caller tries the next location
-        [InlineData("not-a-version", "1.200.12")] // invalid cap: cap ignored
-        public void LimitMaxVersion_WorkflowsBundle(string hostConfigVersion, string expectedVersion)
+        [InlineData(null, "1.200.12")] // nothing disabled: highest version wins
+        [InlineData("", "1.200.12")]
+        [InlineData("1.200.12", "1.194.47")] // latest disabled: previous version wins
+        [InlineData("1.200.12|1.194.47", "1.194.31")] // two versions disabled
+        [InlineData(" 1.200.12 | 1.194.47 ", "1.194.31")] // whitespace is ignored
+        [InlineData("1.200.12.0", "1.194.47")] // 1.200.12.0 and 1.200.12 are the same version
+        [InlineData("1.194.47", "1.200.12")] // disabling an older version does not change the selection
+        [InlineData("1.300.0", "1.200.12")] // a version that is not in the list has no effect
+        [InlineData("not-a-version", "1.200.12")] // invalid entry is ignored
+        [InlineData("not-a-version|1.200.12", "1.194.47")] // valid entries still apply
+        [InlineData("1.200.12|1.194.47|1.194.31|1.100.0.16", null)] // every version disabled: caller tries the next location
+        public void DisabledVersions_WorkflowsBundle(string disabledVersions, string expectedVersion)
         {
             var range = VersionRange.Parse("[1.*, 2.0.0)");
             var hostingConfiguration = new FunctionsHostingConfigOptions();
-            if (hostConfigVersion is not null)
+            if (disabledVersions is not null)
             {
-                hostingConfiguration.Features.Add(ScriptConstants.MaximumWorkflowsBundleV1Version, hostConfigVersion);
+                hostingConfiguration.Features.Add(ScriptConstants.DisabledWorkflowsBundleVersions, disabledVersions);
             }
 
             var options = GetTestExtensionBundleOptions(ScriptConstants.WorkFlowExtensionBundleId, "[1.*, 2.0.0)");
@@ -445,18 +449,31 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
             Assert.Equal(expectedVersion, resolvedVersion);
         }
 
+        [Fact]
+        public void DisabledVersions_WorkflowsBundle_NewerReleaseIsPickedUp()
+        {
+            // After a rollback, the next release is not in the disabled list, so it is used without a configuration change.
+            var hostingConfiguration = new FunctionsHostingConfigOptions();
+            hostingConfiguration.Features.Add(ScriptConstants.DisabledWorkflowsBundleVersions, "1.200.12");
+
+            var manager = GetExtensionBundleManager(GetTestExtensionBundleOptions(ScriptConstants.WorkFlowExtensionBundleId, "[1.*, 2.0.0)"), GetTestAppServiceEnvironment());
+            var versions = new List<string>(GetWorkflowsVersionsList()) { "1.200.13" };
+
+            Assert.Equal("1.200.13", manager.FindBestVersionMatch(VersionRange.Parse("[1.*, 2.0.0)"), versions, ScriptConstants.WorkFlowExtensionBundleId, hostingConfiguration));
+        }
+
         [Theory]
         [InlineData(ScriptConstants.StandardPlatformChannelNameUpper, null, "1.194.47")] // channel picks n-1
-        [InlineData(ScriptConstants.StandardPlatformChannelNameUpper, "1.194.40", "1.194.31")] // cap lowers the channel choice
-        [InlineData(ScriptConstants.StandardPlatformChannelNameUpper, "1.200.12", "1.194.47")] // cap does not raise the channel choice
-        [InlineData(ScriptConstants.LatestPlatformChannelNameUpper, "1.194.47", "1.194.47")]
-        public void LimitMaxVersion_WorkflowsBundle_WithReleaseChannel(string platformReleaseChannelName, string hostConfigVersion, string expectedVersion)
+        [InlineData(ScriptConstants.StandardPlatformChannelNameUpper, "1.200.12", "1.194.47")] // latest disabled: the channel choice is not affected
+        [InlineData(ScriptConstants.StandardPlatformChannelNameUpper, "1.194.47", "1.194.31")] // channel choice disabled: the version before it wins
+        [InlineData(ScriptConstants.LatestPlatformChannelNameUpper, "1.200.12", "1.194.47")]
+        public void DisabledVersions_WorkflowsBundle_WithReleaseChannel(string platformReleaseChannelName, string disabledVersions, string expectedVersion)
         {
             var range = VersionRange.Parse("[1.*, 2.0.0)");
             var hostingConfiguration = new FunctionsHostingConfigOptions();
-            if (hostConfigVersion is not null)
+            if (disabledVersions is not null)
             {
-                hostingConfiguration.Features.Add(ScriptConstants.MaximumWorkflowsBundleV1Version, hostConfigVersion);
+                hostingConfiguration.Features.Add(ScriptConstants.DisabledWorkflowsBundleVersions, disabledVersions);
             }
 
             var options = GetTestExtensionBundleOptions(ScriptConstants.WorkFlowExtensionBundleId, "[1.*, 2.0.0)");
@@ -468,32 +485,34 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
         }
 
         [Fact]
-        public void LimitMaxVersion_CapsDoNotCrossBundleIds()
+        public void DisabledVersions_DoNotCrossBundleIds()
         {
             var hostingConfiguration = new FunctionsHostingConfigOptions();
-            hostingConfiguration.Features.Add(ScriptConstants.MaximumWorkflowsBundleV1Version, "1.194.47");
-            hostingConfiguration.Features.Add(ScriptConstants.MaximumBundleV4Version, "4.1.0");
+            hostingConfiguration.Features.Add(ScriptConstants.DisabledWorkflowsBundleVersions, "4.3.0|1.200.12");
+            hostingConfiguration.Features.Add(ScriptConstants.MaximumBundleV4Version, "1.0.0");
 
             var workflowsManager = GetExtensionBundleManager(GetTestExtensionBundleOptions(ScriptConstants.WorkFlowExtensionBundleId, "[1.*, 2.0.0)"), GetTestAppServiceEnvironment());
             var defaultManager = GetExtensionBundleManager(GetTestExtensionBundleOptions(BundleId, "[4.*, 5.0.0)"), GetTestAppServiceEnvironment());
 
-            // The default bundle ignores the workflows cap, and the workflows bundle ignores the default bundle caps.
-            Assert.Equal("4.1.0", defaultManager.FindBestVersionMatch(VersionRange.Parse("[4.*, 5.0.0)"), GetLargeVersionsList(), ScriptConstants.DefaultExtensionBundleId, hostingConfiguration));
+            // The default bundle ignores the workflows disabled list, and the workflows bundle ignores the default bundle caps.
+            hostingConfiguration.Features.Remove(ScriptConstants.MaximumBundleV4Version);
+            Assert.Equal("4.3.0", defaultManager.FindBestVersionMatch(VersionRange.Parse("[4.*, 5.0.0)"), GetLargeVersionsList(), ScriptConstants.DefaultExtensionBundleId, hostingConfiguration));
+            hostingConfiguration.Features.Add(ScriptConstants.MaximumBundleV4Version, "1.0.0");
             Assert.Equal("1.194.47", workflowsManager.FindBestVersionMatch(VersionRange.Parse("[1.*, 2.0.0)"), GetWorkflowsVersionsList(), ScriptConstants.WorkFlowExtensionBundleId, hostingConfiguration));
 
-            hostingConfiguration.Features.Remove(ScriptConstants.MaximumWorkflowsBundleV1Version);
+            hostingConfiguration.Features.Remove(ScriptConstants.DisabledWorkflowsBundleVersions);
             Assert.Equal("1.200.12", workflowsManager.FindBestVersionMatch(VersionRange.Parse("[1.*, 2.0.0)"), GetWorkflowsVersionsList(), ScriptConstants.WorkFlowExtensionBundleId, hostingConfiguration));
         }
 
         [Fact]
-        public async Task WorkflowsCap_NotMetInProbingPath_UsesDownloadCache()
+        public async Task DisabledVersion_OnlyVersionInProbingPath_UsesDownloadCache()
         {
             using var root = new WorkflowsBundleFolders();
-            root.AddVersions(root.ProbingPath, "1.199.0", "1.200.12");
+            root.AddVersions(root.ProbingPath, "1.200.12");
             root.AddVersions(root.DownloadPath, "1.194.47");
             var cdn = new WorkflowsCdnHandler(WorkflowsCdnMode.Available, "1.194.47", "1.200.12");
 
-            var manager = GetWorkflowsBundleManager(root, "1.194.47", cdn);
+            var manager = GetWorkflowsBundleManager(root, "1.200.12", cdn);
             string path = await manager.GetExtensionBundlePath(new HttpClient(cdn));
 
             Assert.Equal(Path.Combine(root.DownloadPath, "1.194.47"), path);
@@ -501,13 +520,13 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
         }
 
         [Fact]
-        public async Task WorkflowsCap_NotMetLocally_DownloadsCappedVersionFromCdn()
+        public async Task DisabledVersion_NoEnabledVersionLocally_DownloadsFromCdn()
         {
             using var root = new WorkflowsBundleFolders();
             root.AddVersions(root.ProbingPath, "1.200.12");
             var cdn = new WorkflowsCdnHandler(WorkflowsCdnMode.Available, "1.194.31", "1.194.47", "1.200.12");
 
-            var manager = GetWorkflowsBundleManager(root, "1.194.47", cdn);
+            var manager = GetWorkflowsBundleManager(root, "1.200.12", cdn);
             string path = await manager.GetExtensionBundlePath(new HttpClient(cdn));
 
             Assert.Equal(Path.Combine(root.DownloadPath, "1.194.47"), path);
@@ -515,16 +534,18 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
         }
 
         [Theory]
+        [InlineData(WorkflowsCdnMode.Available)] // the CDN has only the disabled version
         [InlineData(WorkflowsCdnMode.IndexNotFound)]
         [InlineData(WorkflowsCdnMode.Throws)]
         [InlineData(WorkflowsCdnMode.ZipNotFound)]
-        public async Task WorkflowsCap_NotMetAnywhere_UsesUncappedLocalBundle(WorkflowsCdnMode mode)
+        public async Task DisabledVersion_NoEnabledVersionAnywhere_UsesDisabledLocalBundle(WorkflowsCdnMode mode)
         {
             using var root = new WorkflowsBundleFolders();
-            root.AddVersions(root.ProbingPath, "1.194.47", "1.200.12");
-            var cdn = new WorkflowsCdnHandler(mode, "1.0.0", "1.200.12");
+            root.AddVersions(root.ProbingPath, "1.200.12");
+            string[] cdnVersions = mode == WorkflowsCdnMode.Available ? ["1.200.12"] : ["1.194.47", "1.200.12"];
+            var cdn = new WorkflowsCdnHandler(mode, cdnVersions);
 
-            var manager = GetWorkflowsBundleManager(root, "1.0.0", cdn);
+            var manager = GetWorkflowsBundleManager(root, "1.200.12", cdn);
             string path = await manager.GetExtensionBundlePath(new HttpClient(cdn));
 
             Assert.Equal(Path.Combine(root.ProbingPath, "1.200.12"), path);
@@ -533,13 +554,13 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
         [Theory]
         [InlineData(WorkflowsCdnMode.IndexNotFound)]
         [InlineData(WorkflowsCdnMode.Throws)]
-        public async Task WorkflowsCap_NotMetAnywhere_DetailsReportUncappedVersion(WorkflowsCdnMode mode)
+        public async Task DisabledVersion_NoEnabledVersionAnywhere_DetailsReportDisabledVersion(WorkflowsCdnMode mode)
         {
             using var root = new WorkflowsBundleFolders();
             root.AddVersions(root.ProbingPath, "1.200.12");
             var cdn = new WorkflowsCdnHandler(mode, "1.200.12");
 
-            var manager = GetWorkflowsBundleManager(root, "1.0.0", cdn);
+            var manager = GetWorkflowsBundleManager(root, "1.200.12", cdn);
             var details = await manager.GetExtensionBundleDetails();
 
             Assert.Equal("1.200.12", details.Version);
@@ -547,29 +568,32 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
 
         [Theory]
         [InlineData(null, "1.200.12")]
-        [InlineData("1.194.47", "1.194.47")]
+        [InlineData("1.200.12", "1.194.47")]
+        [InlineData("1.200.12|1.194.47", "1.194.31")]
         [InlineData("not-a-version", "1.200.12")]
-        public async Task WorkflowsCap_MetInProbingPath_DoesNotCallCdn(string cap, string expectedVersion)
+        public async Task DisabledVersion_EnabledVersionInProbingPath_DoesNotCallCdn(string disabledVersions, string expectedVersion)
         {
             using var root = new WorkflowsBundleFolders();
             root.AddVersions(root.ProbingPath, "1.194.31", "1.194.47", "1.200.12");
             var cdn = new WorkflowsCdnHandler(WorkflowsCdnMode.Throws);
 
-            var manager = GetWorkflowsBundleManager(root, cap, cdn);
+            var manager = GetWorkflowsBundleManager(root, disabledVersions, cdn);
             string path = await manager.GetExtensionBundlePath(new HttpClient(cdn));
 
             Assert.Equal(Path.Combine(root.ProbingPath, expectedVersion), path);
             Assert.Equal(0, cdn.RequestCount);
         }
 
-        [Fact]
-        public async Task NoWorkflowsCap_CdnFailure_StillThrows()
+        [Theory]
+        [InlineData(null)]
+        [InlineData("not-a-version")]
+        public async Task NoDisabledWorkflowsVersions_CdnFailure_StillThrows(string disabledVersions)
         {
-            // Without a cap the CDN error handling is unchanged: nothing local matches, so the CDN error surfaces.
+            // Without valid disabled versions the CDN error handling is unchanged: nothing local matches, so the CDN error surfaces.
             using var root = new WorkflowsBundleFolders();
             var cdn = new WorkflowsCdnHandler(WorkflowsCdnMode.Throws);
 
-            var manager = GetWorkflowsBundleManager(root, null, cdn);
+            var manager = GetWorkflowsBundleManager(root, disabledVersions, cdn);
             await Assert.ThrowsAsync<HttpRequestException>(() => manager.GetExtensionBundlePath(new HttpClient(cdn)));
         }
 
@@ -881,7 +905,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
             return new List<string>() { "1.194.31", "1.200.12", "1.100.0.16", "1.194.47", "2.0.0" };
         }
 
-        private ExtensionBundleManager GetWorkflowsBundleManager(WorkflowsBundleFolders folders, string cap, HttpMessageHandler cdn)
+        private ExtensionBundleManager GetWorkflowsBundleManager(WorkflowsBundleFolders folders, string disabledVersions, HttpMessageHandler cdn)
         {
             var options = new ExtensionBundleOptions
             {
@@ -892,9 +916,9 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
             options.ProbingPaths.Add(folders.ProbingPath);
 
             var hostingConfiguration = new FunctionsHostingConfigOptions();
-            if (cap is not null)
+            if (disabledVersions is not null)
             {
-                hostingConfiguration.Features.Add(ScriptConstants.MaximumWorkflowsBundleV1Version, cap);
+                hostingConfiguration.Features.Add(ScriptConstants.DisabledWorkflowsBundleVersions, disabledVersions);
             }
 
             var httpClientFactory = new Mock<IHttpClientFactory>();
