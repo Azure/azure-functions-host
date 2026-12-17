@@ -56,15 +56,18 @@ internal sealed class ClientInstanceManager : LegionInstanceManager
             return Task.FromResult("workerMtls is required in split-compute mode.");
         }
 
-        if (!MtlsCredentials.TryValidatePresence(
+        if (!MtlsCredentials.TryLoad(
             mtls.LeafCertificatePem,
             mtls.LeafPrivateKeyPem,
             mtls.CaTrustBundlePem,
             mtls.ExpectedPeerSpiffeId,
+            out MtlsCredentials? credentials,
             out string? invalidField))
         {
-            return Task.FromResult($"workerMtls.{invalidField} is required.");
+            return Task.FromResult($"workerMtls.{invalidField} is missing or invalid.");
         }
+
+        credentials.Dispose();
 
         return Task.FromResult<string>(null!);
     }

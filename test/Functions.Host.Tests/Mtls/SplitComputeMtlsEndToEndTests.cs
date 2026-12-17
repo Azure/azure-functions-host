@@ -451,27 +451,59 @@ public sealed class SplitComputeMtlsEndToEndTests
         Assert.Equal(StatusCodes.Status400BadRequest, missingBadRequest.StatusCode);
         Assert.True(webHostEnv.InStandbyMode);
 
-        // 2. Structurally malformed workerMtls returns 400 without echoing key material.
-        IActionResult malformedResult = await controller.Assign(new HostAssignmentRequest
-        {
-            AssignmentContext = new HostAssignmentContext
+        // 2. Malformed workerMtls (blank, unparseable PEM, mismatched key, invalid CA) returns 400 without echoing key material.
+        string workerPrivateKeyFragment = pair.WorkerLeaf.PrivateKeyPem.Split('\n', StringSplitOptions.RemoveEmptyEntries)[1];
+        WorkerMtlsContext[] malformedContexts =
+        [
+            new()
             {
-                SiteId = 1,
-                SiteName = "split-app",
-                Environment = new Dictionary<string, string>(),
-                WorkerMtls = new WorkerMtlsContext
-                {
-                    LeafCertificatePem = "   ",
-                    LeafPrivateKeyPem = pair.RuntimeLeaf.PrivateKeyPem,
-                    CaTrustBundlePem = [pair.CaCertificatePem],
-                    ExpectedPeerSpiffeId = pair.WorkerSpiffeId,
-                },
+                LeafCertificatePem = "   ",
+                LeafPrivateKeyPem = pair.RuntimeLeaf.PrivateKeyPem,
+                CaTrustBundlePem = [pair.CaCertificatePem],
+                ExpectedPeerSpiffeId = pair.WorkerSpiffeId,
             },
-        });
-        ObjectResult malformedBadRequest = Assert.IsType<ObjectResult>(malformedResult);
-        Assert.Equal(StatusCodes.Status400BadRequest, malformedBadRequest.StatusCode);
-        Assert.DoesNotContain(privateKeyFragment, malformedBadRequest.Value?.ToString() ?? string.Empty, StringComparison.Ordinal);
-        Assert.True(webHostEnv.InStandbyMode);
+            new()
+            {
+                LeafCertificatePem = "invalid-pem",
+                LeafPrivateKeyPem = pair.RuntimeLeaf.PrivateKeyPem,
+                CaTrustBundlePem = [pair.CaCertificatePem],
+                ExpectedPeerSpiffeId = pair.WorkerSpiffeId,
+            },
+            new()
+            {
+                LeafCertificatePem = pair.RuntimeLeaf.CertificatePem,
+                LeafPrivateKeyPem = pair.WorkerLeaf.PrivateKeyPem,
+                CaTrustBundlePem = [pair.CaCertificatePem],
+                ExpectedPeerSpiffeId = pair.WorkerSpiffeId,
+            },
+            new()
+            {
+                LeafCertificatePem = pair.RuntimeLeaf.CertificatePem,
+                LeafPrivateKeyPem = pair.RuntimeLeaf.PrivateKeyPem,
+                CaTrustBundlePem = ["not-a-ca"],
+                ExpectedPeerSpiffeId = pair.WorkerSpiffeId,
+            },
+        ];
+        foreach (WorkerMtlsContext malformedMtls in malformedContexts)
+        {
+            IActionResult malformedResult = await controller.Assign(new HostAssignmentRequest
+            {
+                AssignmentContext = new HostAssignmentContext
+                {
+                    SiteId = 1,
+                    SiteName = "split-app",
+                    Environment = new Dictionary<string, string>(),
+                    WorkerMtls = malformedMtls,
+                },
+            });
+            ObjectResult malformedBadRequest = Assert.IsType<ObjectResult>(malformedResult);
+            Assert.Equal(StatusCodes.Status400BadRequest, malformedBadRequest.StatusCode);
+            string errorBody = malformedBadRequest.Value?.ToString() ?? string.Empty;
+            Assert.DoesNotContain(privateKeyFragment, errorBody, StringComparison.Ordinal);
+            Assert.DoesNotContain(workerPrivateKeyFragment, errorBody, StringComparison.Ordinal);
+            Assert.DoesNotContain("PRIVATE KEY", errorBody, StringComparison.Ordinal);
+            Assert.True(webHostEnv.InStandbyMode);
+        }
 
         // 3. Warmup request skips workerMtls validation and stays in standby.
         IActionResult warmupResult = await controller.Assign(new HostAssignmentRequest
