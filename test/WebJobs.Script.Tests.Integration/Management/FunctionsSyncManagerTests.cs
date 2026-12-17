@@ -705,6 +705,27 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Managment
             }
         }
 
+        [Fact]
+        public async Task TrySyncTriggers_SqlDisabled_NonHttpGroupWorker_PublishesToSql()
+        {
+            _sku = ScriptConstants.FlexConsumptionSku;
+            _targetGroup = FunctionGroups.Durable;
+            _sqlDisabled = "1";
+
+            var meshServiceClientMock = new Mock<IMeshServiceClient>(MockBehavior.Strict);
+            var syncManager = CreateFunctionsSyncManager(meshServiceClientMock.Object);
+
+            using (var env = new TestScopedEnvironmentVariable(_vars))
+            {
+                // This worker doesn't notify the platform, so the SQL publish isn't skipped.
+                var syncResult = await syncManager.TrySyncTriggersAsync();
+                Assert.True(syncResult.Success, $"SyncTriggers should return success true. Error: '{syncResult.Error}'");
+                Assert.False(syncResult.PlatformStoreFailed);
+                Assert.Equal(1, _mockHttpHandler.RequestCount);
+                meshServiceClientMock.Verify(p => p.NotifyTriggersChanged(), Times.Never());
+            }
+        }
+
         private void VerifyResultWithCacheOn(string connection = DefaultTestConnection, string expectedTaskHub = "TestHubValue", string durableVersion = "V2")
         {
             var result = VerifyResultCommon(connection, expectedTaskHub, durableVersion);

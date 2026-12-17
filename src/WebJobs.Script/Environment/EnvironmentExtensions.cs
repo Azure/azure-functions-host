@@ -407,13 +407,14 @@ namespace Microsoft.Azure.WebJobs.Script
         /// <summary>
         /// Gets a value indicating whether the platform stores the sync triggers payload instead of the host publishing
         /// it to SQL. The platform sets <c>FUNCTIONS_SYNC_TRIGGERS_SQL_DISABLED=1</c> only on Flex Consumption workers
-        /// whose payload it stores as the only copy.
+        /// whose payload it stores as the only copy. It applies only to workers that notify the platform (see
+        /// <see cref="ShouldNotifyPlatformOnSync"/>), so the SQL publish is never skipped without a platform store.
         /// </summary>
         /// <param name="environment">The environment to verify.</param>
         /// <returns><see langword="true"/> if the SQL publish is disabled; otherwise, <see langword="false"/>.</returns>
         public static bool IsSyncTriggersSqlDisabled(this IEnvironment environment)
         {
-            return environment.IsFlexConsumptionSku()
+            return environment.ShouldNotifyPlatformOnSync()
                 && string.Equals(environment.GetEnvironmentVariable(EnvironmentSettingNames.FunctionsSyncTriggersSqlDisabled), "1", StringComparison.Ordinal);
         }
 

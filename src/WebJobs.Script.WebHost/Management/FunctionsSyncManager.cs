@@ -129,7 +129,7 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Management
                     // The platform stores the payload on foreground syncs and pulls it from the host itself, so the
                     // hash blob and payload (with secrets) aren't read here. Background syncs only republish to SQL,
                     // so they do nothing.
-                    if (!isBackgroundSync && _environment.ShouldNotifyPlatformOnSync() && !await NotifyPlatformTriggersStoreAsync())
+                    if (!isBackgroundSync && !await NotifyPlatformTriggersStoreAsync())
                     {
                         SetPlatformStoreFailed(result);
                     }

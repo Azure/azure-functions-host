@@ -5,11 +5,13 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Threading.Tasks;
 using Microsoft.Azure.WebJobs.Script.WebHost.Models;
 using Microsoft.Extensions.Logging;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 
 namespace Microsoft.Azure.WebJobs.Script.WebHost.Management
 {
@@ -139,6 +141,25 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Management
             });
 
             response.EnsureSuccessStatusCode();
+
+            // With the SQL publish disabled the platform's store is the only copy, so only a confirmed store counts: any
+            // other 2xx (an appserver that answers without waiting for the store) fails like an unstored payload.
+            if (_environment.IsSyncTriggersSqlDisabled() && !await IsTriggersStoreConfirmedAsync(response))
+            {
+                throw new HttpRequestException("The platform didn't confirm that it stored the triggers payload.", null, HttpStatusCode.BadGateway);
+            }
+        }
+
+        private static async Task<bool> IsTriggersStoreConfirmedAsync(HttpResponseMessage response)
+        {
+            try
+            {
+                return string.Equals((string)JObject.Parse(await response.Content.ReadAsStringAsync())["status"], "stored", StringComparison.Ordinal);
+            }
+            catch (JsonReaderException)
+            {
+                return false;
+            }
         }
 
         private async Task PublishActivities(IEnumerable<ContainerFunctionExecutionActivity> activities)
