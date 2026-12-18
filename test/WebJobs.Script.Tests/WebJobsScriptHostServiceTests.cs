@@ -150,6 +150,64 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
             mockEventManager.Verify(_ => _.Publish(It.IsAny<HostStartEvent>()), Times.Once());
         }
 
+        [Theory]
+        [InlineData(true, ScriptConstants.DynamicSku, EnvironmentSettingNames.FunctionsTimeZone, 1)]
+        [InlineData(true, ScriptConstants.DynamicSku, EnvironmentSettingNames.FunctionsWebsiteTimeZone, 1)]
+        [InlineData(true, ScriptConstants.DynamicSku, null, 0)]
+        [InlineData(false, ScriptConstants.DynamicSku, EnvironmentSettingNames.FunctionsTimeZone, 1)]
+        [InlineData(true, ScriptConstants.FlexConsumptionSku, EnvironmentSettingNames.FunctionsTimeZone, 0)]
+        public async Task StartAsync_LogsUnsupportedTimeZoneForLinuxConsumption(bool isLegion, string sku, string timeZoneSetting, int expectedCount)
+        {
+            string containerSetting = isLegion ? EnvironmentSettingNames.WebsitePodName : EnvironmentSettingNames.ContainerName;
+            _mockEnvironment.Setup(e => e.GetEnvironmentVariable(containerSetting)).Returns("test-container");
+            _mockEnvironment.Setup(e => e.GetEnvironmentVariable(EnvironmentSettingNames.AzureWebsiteSku)).Returns(sku);
+
+            if (isLegion)
+            {
+                _mockEnvironment.Setup(e => e.GetEnvironmentVariable(EnvironmentSettingNames.LegionServiceHost)).Returns("legion-host");
+            }
+
+            if (timeZoneSetting is not null)
+            {
+                _mockEnvironment.Setup(e => e.GetEnvironmentVariable(timeZoneSetting)).Returns("Europe/Berlin");
+            }
+
+            var hostBuilder = new Mock<IScriptHostBuilder>();
+            hostBuilder.Setup(b => b.BuildHost(It.IsAny<bool>(), It.IsAny<bool>())).Returns(_host.Object);
+            _host.Setup(h => h.StartAsync(It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+            var loggerProvider = (TestLoggerProvider)_host.Object.Services.GetRequiredService<ILoggerProvider>();
+
+            using var hostService = new WebJobsScriptHostService(
+                _monitor, hostBuilder.Object, NullLoggerFactory.Instance,
+                _mockScriptWebHostEnvironment.Object, _mockEnvironment.Object,
+                _hostPerformanceManager, _healthMonitorOptions, new TestMetricsLogger(),
+                new Mock<IHostApplicationLifetime>().Object, _mockConfig, new TestScriptEventManager(), _hostMetrics,
+                _mockWorkerRuntimeResolver.Object, _functionsHostingConfigOptions,
+                _workerConfigCacheInvalidator, _mockAppCapabilitiesStore.Object);
+
+            await hostService.StartAsync(CancellationToken.None);
+
+            Assert.Equal(ScriptHostState.Running, hostService.State);
+            var logs = loggerProvider.GetAllLogMessages();
+            string message = Script.Properties.Resources.LinuxConsumptionRemoveTimeZone;
+            var diagnostics = logs.Where(log => log.State?.Any(entry =>
+                string.Equals(entry.Key, ScriptConstants.ErrorCodeKey, StringComparison.Ordinal) &&
+                string.Equals(entry.Value as string, DiagnosticEventConstants.LinuxConsumptionTimeZoneErrorCode, StringComparison.Ordinal)) is true).ToArray();
+
+            Assert.Equal(expectedCount, diagnostics.Length);
+            Assert.All(diagnostics, log =>
+            {
+                Assert.Equal(LogLevel.Error, log.Level);
+                Assert.Equal(message, log.FormattedMessage);
+
+                var state = Assert.IsAssignableFrom<IDictionary<string, object>>(log.State);
+                Assert.Equal(string.Empty, state[ScriptConstants.DiagnosticEventKey]);
+                Assert.Equal(DiagnosticEventConstants.LinuxConsumptionTimeZoneErrorHelpLink, state[ScriptConstants.HelpLinkKey]);
+            });
+            Assert.Equal(expectedCount, logs.Count(log => log.Level == LogLevel.Warning &&
+                string.Equals(log.FormattedMessage, message, StringComparison.Ordinal)));
+        }
+
         [Fact]
         public async Task HostInitialization_OnInitializationException_MaintainsErrorInformation()
         {
