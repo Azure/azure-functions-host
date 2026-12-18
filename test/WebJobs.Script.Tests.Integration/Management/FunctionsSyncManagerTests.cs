@@ -451,22 +451,26 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Managment
             }
         }
 
-        [Fact]
-        public async Task TrySyncTriggers_MaxSyncTriggersPayloadSize_Succeeds()
+        [Theory]
+        [InlineData(HttpStatusCode.OK)]
+        [InlineData(HttpStatusCode.BadRequest)]
+        public async Task TrySyncTriggers_FallbackPayloadFitsWithinLimit(HttpStatusCode statusCode)
         {
             // create a dummy file that pushes us over size
             string maxString = new string('x', ScriptConstants.MaxTriggersStringLength + 1);
             _function1 = $"{{ bindings: [], test: '{maxString}'}}";
+            _mockHttpHandler.MockStatusCode = statusCode;
 
             using (var env = new TestScopedEnvironmentVariable(_vars))
             {
                 Assert.True(_functionsSyncManager.ArmCacheEnabled);
 
                 var result = await _functionsSyncManager.TrySyncTriggersAsync();
-                Assert.True(result.Success);
+                VerifySyncOutcome(result, LogLevel.Debug);
+                Assert.Contains(_loggerProvider.GetAllLogMessages(), m => m.Level == LogLevel.Warning && m.FormattedMessage.EndsWith("Reverting to minimal format.", StringComparison.Ordinal));
 
                 string syncString = _contentBuilder.ToString();
-                Assert.True(syncString.Length < ScriptConstants.MaxTriggersStringLength);
+                Assert.True(Encoding.UTF8.GetByteCount(syncString) < ScriptConstants.MaxTriggersStringLength);
                 var syncContent = JObject.Parse(syncString);
 
                 Assert.Equal(3, syncContent.Count);
@@ -478,6 +482,118 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Managment
                 JObject hostConfig = (JObject)syncContent["hostConfig"];
                 Assert.Equal(2, hostConfig.Count);
             }
+        }
+
+        [Theory]
+        [InlineData("1", HttpStatusCode.BadRequest, LogLevel.Error)]
+        [InlineData("0", HttpStatusCode.BadRequest, LogLevel.Error)]
+        [InlineData("1", HttpStatusCode.RequestEntityTooLarge, LogLevel.Error)]
+        [InlineData("1", HttpStatusCode.OK, LogLevel.Debug)]
+        [InlineData("1", HttpStatusCode.InternalServerError, LogLevel.Debug)]
+        public async Task TrySyncTriggers_OversizedMinimalPayload_LogsErrorOnlyForSizeRejections(string armCacheEnabled, HttpStatusCode statusCode, LogLevel expectedLevel)
+        {
+            string route = new string('x', ScriptConstants.MaxTriggersStringLength + 1);
+            SetHttpTriggerRoute(route);
+            _mockEnvironment.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.AzureWebsiteArmCacheEnabled)).Returns(armCacheEnabled);
+            _mockHttpHandler.MockStatusCode = statusCode;
+
+            using var env = new TestScopedEnvironmentVariable(_vars);
+            var result = await _functionsSyncManager.TrySyncTriggersAsync();
+
+            VerifySyncOutcome(result, expectedLevel);
+            var payload = JObject.Parse(_contentBuilder.ToString());
+            Assert.Null(payload["functions"]);
+            Assert.Equal(route, (string)payload["triggers"][0]["route"]);
+        }
+
+        [Theory]
+        [InlineData(0, LogLevel.Debug)]
+        [InlineData(1, LogLevel.Error)]
+        public async Task TrySyncTriggers_DirectMinimalPayload_UsesUtf8ByteLimit(int bytesOverLimit, LogLevel expectedLevel)
+        {
+            _mockEnvironment.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.AzureWebsiteArmCacheEnabled)).Returns("0");
+            _mockHttpHandler.MockStatusCode = HttpStatusCode.RequestEntityTooLarge;
+            using var env = new TestScopedEnvironmentVariable(_vars);
+
+            // Measure the envelope so the multibyte request lands exactly at the limit or one byte over.
+            const string prefix = "\u00e9";
+            SetHttpTriggerRoute(prefix);
+            var baseline = await _functionsSyncManager.GetTriggersAsync();
+            ResetMockFileSystem();
+            int size = ScriptConstants.MaxTriggersStringLength + bytesOverLimit;
+            SetHttpTriggerRoute(prefix + new string('x', size - Encoding.UTF8.GetByteCount(baseline.Content)));
+
+            var result = await _functionsSyncManager.TrySyncTriggersAsync();
+
+            Assert.True(_contentBuilder.Length <= ScriptConstants.MaxTriggersStringLength);
+            Assert.Equal(size, Encoding.UTF8.GetByteCount(_contentBuilder.ToString()));
+            VerifySyncOutcome(result, expectedLevel);
+        }
+
+        [Fact]
+        public async Task TrySyncTriggers_OversizedExtendedPayload_LogsDebug()
+        {
+            string metadata = new string('\u00e9', ScriptConstants.MaxTriggersStringLength / 2);
+            _function1 = $"{{ bindings: [], test: '{metadata}'}}";
+            _mockHttpHandler.MockStatusCode = HttpStatusCode.BadRequest;
+
+            using var env = new TestScopedEnvironmentVariable(_vars);
+            var result = await _functionsSyncManager.TrySyncTriggersAsync();
+
+            string content = _contentBuilder.ToString();
+            Assert.True(Encoding.UTF8.GetByteCount(content) > ScriptConstants.MaxTriggersStringLength);
+            Assert.NotNull(JObject.Parse(content)["functions"]);
+            VerifySyncOutcome(result, LogLevel.Debug);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task TrySyncTriggers_OversizedMinimalPayloadOnKubernetes_LogsDebug(bool isContainerApp)
+        {
+            SetupKubernetesEnvironment(isContainerApp);
+            _mockEnvironment.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.AzureWebsiteArmCacheEnabled)).Returns("0");
+            _mockHttpHandler.MockStatusCode = HttpStatusCode.BadRequest;
+            SetHttpTriggerRoute(new string('x', ScriptConstants.MaxTriggersStringLength + 1));
+
+            using var env = new TestScopedEnvironmentVariable(_vars);
+            var result = await _functionsSyncManager.TrySyncTriggersAsync();
+
+            VerifySyncOutcome(result, LogLevel.Debug);
+            Assert.Equal("/api/operations/settriggers", _mockHttpHandler.LastRequest.RequestUri.AbsolutePath);
+            Assert.True(_contentBuilder.Length > ScriptConstants.MaxTriggersStringLength);
+        }
+
+        private void SetHttpTriggerRoute(string route)
+        {
+            _function1 = $$"""
+                {
+                    "scriptFile": "main.py",
+                    "bindings": [
+                        { "name": "req", "type": "httpTrigger", "direction": "in", "authLevel": "anonymous", "route": "{{route}}" }
+                    ]
+                }
+                """;
+        }
+
+        private void VerifySyncOutcome(TriggersOperationResult result, LogLevel expectedLevel)
+        {
+            Assert.Equal(1, _mockHttpHandler.RequestCount);
+            bool expectedSuccess = _mockHttpHandler.MockStatusCode is HttpStatusCode.OK;
+            Assert.Equal(expectedSuccess, result.Success);
+            Assert.Equal(expectedSuccess ? null : $"SyncTriggers call failed (StatusCode={_mockHttpHandler.MockStatusCode}).", result.Error);
+
+            var logs = _loggerProvider.GetAllLogMessages().Where(m => string.Equals(m.Category, SyncManagerLogCategory, StringComparison.Ordinal));
+            var outcome = Assert.Single(logs, m => m.Level == LogLevel.Error || m.FormattedMessage.StartsWith("SyncTriggers call ", StringComparison.Ordinal));
+            Assert.Equal(expectedLevel, outcome.Level);
+            string expectedMessage = result.Error ?? "SyncTriggers call succeeded.";
+            if (expectedLevel == LogLevel.Error)
+            {
+                int size = Encoding.UTF8.GetByteCount(_contentBuilder.ToString());
+                expectedMessage += $" The minimal payload size of {size} bytes exceeds the limit of {ScriptConstants.MaxTriggersStringLength} bytes.";
+            }
+
+            Assert.Equal(expectedMessage, outcome.FormattedMessage);
         }
 
         [Fact]
@@ -493,6 +609,23 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Managment
             }
         }
 
+        private void SetupKubernetesEnvironment(bool isContainerApp)
+        {
+            _mockEnvironment.Setup(p => p.GetEnvironmentVariable("FUNCTIONS_API_SERVER")).Returns("https://appname.azurewebsites.net");
+            if (isContainerApp)
+            {
+                _mockEnvironment.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.ManagedEnvironment)).Returns("true");
+                _mockEnvironment.Setup(p => p.GetEnvironmentVariable("CONTAINER_APP_NAME")).Returns("appname");
+                _mockEnvironment.Setup(p => p.GetEnvironmentVariable("CONTAINER_APP_NAMESPACE")).Returns("appns");
+                _mockEnvironment.Setup(p => p.GetEnvironmentVariable("CONTAINER_APP_REVISION")).Returns("appname--r1");
+            }
+            else
+            {
+                _mockEnvironment.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.KubernetesServiceHost)).Returns("kubhost");
+                _mockEnvironment.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.PodNamespace)).Returns("podns");
+            }
+        }
+
         [Fact]
         public async Task TrySyncTriggers_ManagedAppEnv_WithNo_AzureWebJobsStorage_ReturnsTrue()
         {
@@ -501,11 +634,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Managment
 
             using (var env = new TestScopedEnvironmentVariable(_vars))
             {
-                _mockEnvironment.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.ManagedEnvironment)).Returns("true");
-                _mockEnvironment.Setup(p => p.GetEnvironmentVariable("FUNCTIONS_API_SERVER")).Returns("https://appname.azurewebsites.net");
-                _mockEnvironment.Setup(p => p.GetEnvironmentVariable("CONTAINER_APP_NAME")).Returns("appname");
-                _mockEnvironment.Setup(p => p.GetEnvironmentVariable("CONTAINER_APP_NAMESPACE")).Returns("appns");
-                _mockEnvironment.Setup(p => p.GetEnvironmentVariable("CONTAINER_APP_REVISION")).Returns("appname--r1");
+                SetupKubernetesEnvironment(isContainerApp: true);
 
                 // _functionsSyncManager is initialized in the constructor with all the secrets from environment,
                 // so HostAzureBlobStorageProvider will have AzureWebJobsStorage defined in both ActiveHostConfigurationSource
@@ -530,9 +659,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Managment
 
             using (var env = new TestScopedEnvironmentVariable(_vars))
             {
-                _mockEnvironment.Setup(p => p.GetEnvironmentVariable("FUNCTIONS_API_SERVER")).Returns("https://appname.azurewebsites.net");
-                _mockEnvironment.Setup(p => p.GetEnvironmentVariable("KUBERNETES_SERVICE_HOST")).Returns("kubhost");
-                _mockEnvironment.Setup(p => p.GetEnvironmentVariable("POD_NAMESPACE")).Returns("podns");
+                SetupKubernetesEnvironment(isContainerApp: false);
 
                 // _functionsSyncManager is initialized in the constructor with all the secrets from environment,
                 // so HostAzureBlobStorageProvider will have AzureWebJobsStorage defined in both ActiveHostConfigurationSource
