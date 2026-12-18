@@ -203,13 +203,17 @@ internal sealed class MtlsCredentials : IDisposable
     private static X509Certificate2 LoadLeafCertificateWithPrivateKey(string certPem, string keyPem)
     {
         X509Certificate2 pemCertificate = X509Certificate2.CreateFromPem(certPem, keyPem);
+
+        // Split compute runs only on Flex Consumption, which is Linux-only, so production always returns here and
+        // the private key stays in process memory. The Windows path below is only for local development and tests.
         if (!OperatingSystem.IsWindows())
         {
             return pemCertificate;
         }
 
-        // Windows SChannel cannot use ephemeral CNG keys from CreateFromPem directly.
-        // Round-trip through an ephemeral in-memory PKCS#12 buffer and zero the buffer afterward.
+        // Windows SChannel cannot use ephemeral CNG keys from CreateFromPem directly, so round-trip through an
+        // in-memory PKCS#12 buffer that is zeroed afterward. The re-imported key stays in the user's key store
+        // until the certificate is disposed.
         byte[] pfxBytes = pemCertificate.Export(X509ContentType.Pkcs12);
         try
         {
