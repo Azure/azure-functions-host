@@ -34,6 +34,7 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
         private readonly string _platformReleaseChannel;
         private readonly IHttpClientFactory _httpClientFactory;
         private string _extensionBundleVersion;
+        private bool _repairSkippedLogged;
 
         public ExtensionBundleManager(ExtensionBundleOptions options, IEnvironment environment, ILoggerFactory loggerFactory, FunctionsHostingConfigOptions configOption, IHttpClientFactory httpClientFactory)
         {
@@ -214,8 +215,19 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
                 return false;
             }
 
-            if (_configOption.ExtensionBundleRepairDisabled || IsBundleInstallationComplete(bundlePath))
+            if (IsBundleInstallationComplete(bundlePath))
             {
+                return true;
+            }
+
+            if (_options.DisableRepair || _configOption.ExtensionBundleRepairDisabled)
+            {
+                if (!_repairSkippedLogged)
+                {
+                    _repairSkippedLogged = true;
+                    _logger.ExtensionBundleRepairSkipped(bundlePath);
+                }
+
                 return true;
             }
 

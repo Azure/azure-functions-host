@@ -140,6 +140,12 @@ namespace Microsoft.Azure.WebJobs.Script.Diagnostics.Extensions
             new EventId(120, nameof(ExtensionBundleVerificationCompleted)),
             "Verified extension bundle at {bundlePath} in {totalMilliseconds} ms. Stage timings: {stageTimings}.");
 
+        private static readonly Action<ILogger, string, Exception> _extensionBundleRepairSkipped =
+            LoggerMessage.Define<string>(
+            LogLevel.Information,
+            new EventId(121, nameof(ExtensionBundleRepairSkipped)),
+            "Extension bundle at {bundlePath} does not have an install completion marker. Repair is disabled, so the existing bundle will be used without verification.");
+
         public static void ExtensionBundleInstallIncomplete(this ILogger logger, string bundlePath)
         {
             _extensionBundleInstallIncomplete(logger, bundlePath, null);
@@ -158,6 +164,11 @@ namespace Microsoft.Azure.WebJobs.Script.Diagnostics.Extensions
         public static void ExtensionBundleVerificationCompleted(this ILogger logger, string bundlePath, long totalMilliseconds, string stageTimings)
         {
             _extensionBundleVerificationCompleted(logger, bundlePath, totalMilliseconds, stageTimings, null);
+        }
+
+        public static void ExtensionBundleRepairSkipped(this ILogger logger, string bundlePath)
+        {
+            _extensionBundleRepairSkipped(logger, bundlePath, null);
         }
 
         public static void ExtensionBundleInstalledByAnotherInstance(this ILogger logger, string bundlePath)

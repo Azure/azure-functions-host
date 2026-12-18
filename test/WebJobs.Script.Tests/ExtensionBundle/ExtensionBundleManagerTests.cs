@@ -979,6 +979,44 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
         }
 
         [Fact]
+        public async Task GetExtensionBundle_DisableRepairOption_UsesUnmarkedBundleWithoutVerification()
+        {
+            var options = GetTestExtensionBundleOptions(BundleId, "[2.*, 3.0.0)");
+            options.DisableRepair = true;
+            string bundlePath = Path.Combine(_downloadPath, "2.0.0");
+            Directory.CreateDirectory(bundlePath);
+            File.WriteAllText(Path.Combine(bundlePath, "bundle.json"), BundleZipEntries["bundle.json"]);
+
+            var capturingLogger = new CapturingLogger();
+            var manager = new ExtensionBundleManager(options, GetTestAppServiceEnvironment(), new CapturingLoggerFactory(capturingLogger), new FunctionsHostingConfigOptions(), new Mock<IHttpClientFactory>().Object);
+            var handler = new BundleZipHandler("2.0.0", BundleZipEntries);
+
+            await manager.GetExtensionBundleDetails();
+            var path = await manager.GetExtensionBundlePath(new HttpClient(handler));
+
+            Assert.Equal(bundlePath, path);
+            Assert.Equal(0, handler.IndexRequests);
+            Assert.Equal(0, handler.ZipRequests);
+            Assert.False(File.Exists(Path.Combine(bundlePath, ScriptConstants.ExtensionBundleVerificationAttemptedMarkerFile)));
+            Assert.Single(capturingLogger.Entries, e => e.Level == LogLevel.Information && e.Message.Contains("Repair is disabled", StringComparison.Ordinal));
+        }
+
+        [Fact]
+        public async Task GetExtensionBundle_DisableRepairOption_NewDownloadIsMarkedComplete()
+        {
+            var options = GetTestExtensionBundleOptions(BundleId, "[2.*, 3.0.0)");
+            options.DisableRepair = true;
+            var manager = GetExtensionBundleManager(options, GetTestAppServiceEnvironment());
+            var handler = new BundleZipHandler("2.0.1", BundleZipEntries);
+
+            var path = await manager.GetExtensionBundlePath(new HttpClient(handler));
+
+            Assert.Equal(Path.Combine(_downloadPath, "2.0.1"), path);
+            Assert.Equal(1, handler.ZipRequests);
+            Assert.True(File.Exists(Path.Combine(path, ScriptConstants.ExtensionBundleInstallCompleteMarkerFile)));
+        }
+
+        [Fact]
         public void FindBestVersionMatch_IgnoresStagingDirectories()
         {
             var options = GetTestExtensionBundleOptions(BundleId, "[2.*, 3.0.0)");
