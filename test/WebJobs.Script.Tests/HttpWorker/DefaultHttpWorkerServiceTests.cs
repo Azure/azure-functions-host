@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Generic;
 using System.Dynamic;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -12,6 +13,8 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc.Formatters;
+using Microsoft.AspNetCore.Mvc.WebApiCompatShim;
 using Microsoft.Azure.WebJobs.Script.Description;
 using Microsoft.Azure.WebJobs.Script.Exceptions;
 using Microsoft.Azure.WebJobs.Script.Extensions;
@@ -294,6 +297,52 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.HttpWorker
             Assert.NotNull(response);
             Assert.Equal(expectedHttpResponseMessage.StatusCode, response.StatusCode);
             Assert.Equal(expectedResponseContent, await response.Content.ReadAsStringAsync());
+        }
+
+        [Theory]
+        [InlineData(HttpStatusCode.NotModified)]
+        [InlineData(HttpStatusCode.NoContent)]
+        public async Task ProcessSimpleHttpTriggerInvocationRequest_CustomHandler_EnableForwardingHttpRequest_NoBodyStatus_DoesNotWriteBody(HttpStatusCode statusCode)
+        {
+            var handlerMock = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+            var customHandlerOptions = new HttpWorkerOptions()
+            {
+                Port = _defaultPort,
+                EnableForwardingHttpRequest = true
+            };
+            var expires = DateTimeOffset.UtcNow.AddHours(1);
+            handlerMock.Protected().Setup<Task<HttpResponseMessage>>("SendAsync",
+                ItExpr.IsAny<HttpRequestMessage>(),
+                ItExpr.IsAny<CancellationToken>())
+                .ReturnsAsync(() =>
+                {
+                    var handlerResponse = new HttpResponseMessage(statusCode)
+                    {
+                        Content = new ByteArrayContent([])
+                    };
+                    handlerResponse.Headers.ETag = new System.Net.Http.Headers.EntityTagHeaderValue("\"v1\"");
+                    handlerResponse.Content.Headers.Expires = expires;
+                    return handlerResponse;
+                });
+
+            _httpClient = new HttpClient(handlerMock.Object);
+            _defaultHttpWorkerService = new DefaultHttpWorkerService(_httpClient, new OptionsWrapper<HttpWorkerOptions>(customHandlerOptions), _testLogger, _testEnvironment, new OptionsWrapper<ScriptJobHostOptions>(_scriptJobHostOptions), _mockHttpProxyService.Object);
+            var testScriptInvocationContext = HttpWorkerTestUtilities.GetSimpleHttpTriggerScriptInvocationContext(TestFunctionName, _testInvocationId, _functionLogger);
+            await _defaultHttpWorkerService.InvokeAsync(testScriptInvocationContext);
+            var invocationResult = await testScriptInvocationContext.ResultSource.Task;
+
+            var response = invocationResult.Return as HttpResponseMessage;
+            Assert.NotNull(response);
+
+            // Relay it the way HttpBinding does, into a body that throws on any write like Kestrel does for these status codes.
+            var httpContext = new DefaultHttpContext();
+            httpContext.Response.Body = new NoBodyAllowedStream();
+            var writeContext = new OutputFormatterWriteContext(httpContext, (stream, encoding) => new StreamWriter(stream, encoding), typeof(HttpResponseMessage), response);
+            await new HttpResponseMessageOutputFormatter().WriteAsync(writeContext);
+
+            Assert.Equal((int)statusCode, httpContext.Response.StatusCode);
+            Assert.Equal("\"v1\"", httpContext.Response.Headers.ETag.ToString());
+            Assert.Equal(expires.ToString("r"), httpContext.Response.Headers.Expires.ToString());
         }
 
         [Theory]
@@ -726,6 +775,15 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.HttpWorker
             mockHttpContext.Setup(mockHttpContext => mockHttpContext.Items.ContainsKey(ScriptConstants.AzureFunctionsHttpTriggerContext)).Returns(true);
 
             return mockHttpRequest;
+        }
+
+        private sealed class NoBodyAllowedStream : MemoryStream
+        {
+            public override void Write(byte[] buffer, int offset, int count) => throw new InvalidOperationException("Writing to the response body is invalid for this status code.");
+
+            public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) => throw new InvalidOperationException("Writing to the response body is invalid for this status code.");
+
+            public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) => throw new InvalidOperationException("Writing to the response body is invalid for this status code.");
         }
     }
 }

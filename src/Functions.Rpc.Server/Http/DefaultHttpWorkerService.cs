@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
 using System.Threading;
@@ -143,6 +144,7 @@ namespace Microsoft.Azure.WebJobs.Script.Workers.Http
                     AddHeaders(httpRequestMessage, scriptInvocationContext.ExecutionContext.InvocationId.ToString());
 
                     HttpResponseMessage invocationResponse = await SendInvocationRequestAsync(scriptInvocationContext, httpRequestMessage);
+                    RemoveBodyIfNotAllowed(invocationResponse);
 
                     BindingMetadata httpOutputBinding = scriptInvocationContext.FunctionMetadata.OutputBindings.FirstOrDefault();
                     if (httpOutputBinding != null)
@@ -159,6 +161,30 @@ namespace Microsoft.Azure.WebJobs.Script.Workers.Http
             {
                 scriptInvocationContext.ResultSource.TrySetException(responseEx);
             }
+        }
+
+        /// <summary>
+        /// Responses with a 1xx, 204 or 304 status code can't have a body, and Kestrel throws on any write
+        /// to one, even an empty one. The formatter that relays an <see cref="HttpResponseMessage"/> always
+        /// copies its content to the body, and HttpClient always gives the response a (buffered) content, so
+        /// swap it for one that keeps the content headers (e.g. Expires, Last-Modified) but writes nothing.
+        /// </summary>
+        internal static void RemoveBodyIfNotAllowed(HttpResponseMessage response)
+        {
+            if ((int)response.StatusCode >= 200 && response.StatusCode is not (HttpStatusCode.NoContent or HttpStatusCode.NotModified))
+            {
+                return;
+            }
+
+            HttpContent content = response.Content;
+            NoBodyContent noBodyContent = new();
+            foreach (KeyValuePair<string, IEnumerable<string>> header in content.Headers)
+            {
+                noBodyContent.Headers.TryAddWithoutValidation(header.Key, header.Value);
+            }
+
+            response.Content = noBodyContent;
+            content.Dispose();
         }
 
         private async Task<HttpResponseMessage> SendInvocationRequestAsync(ScriptInvocationContext scriptInvocationContext, HttpRequestMessage httpRequestMessage)
@@ -372,6 +398,17 @@ namespace Microsoft.Azure.WebJobs.Script.Workers.Http
             catch (Exception ex)
             {
                 _logger.LogDebug($"Pinging uri '{requestUri}' resulted in exception", ex);
+            }
+        }
+
+        private sealed class NoBodyContent : HttpContent
+        {
+            protected override Task SerializeToStreamAsync(System.IO.Stream stream, TransportContext context) => Task.CompletedTask;
+
+            protected override bool TryComputeLength(out long length)
+            {
+                length = 0;
+                return false;
             }
         }
     }
