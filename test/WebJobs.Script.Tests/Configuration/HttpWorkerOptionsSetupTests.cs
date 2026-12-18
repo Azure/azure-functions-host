@@ -567,8 +567,9 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Configuration
                     'defaultExecutablePath': 'handlerExecutable'
                  },
                  'http': {
+                    'failInvocationOnServerError': true,
                     'routes': [
-                       { 'route': '/alpha', 'authorizationLevel': 'function' },
+                       { 'route': '/alpha', 'authorizationLevel': 'function', 'name': 'alpha', 'methods': [ 'get', 'post' ] },
                        { 'route': '{*catchAll}', 'authorizationLevel': 'function' }
                     ]
                  }
@@ -591,9 +592,20 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Configuration
             Assert.NotNull(options.Http);
             Assert.NotNull(options.Http.Routes);
             Assert.Equal(2, options.Http.Routes.Count());
+            Assert.True(options.Http.FailInvocationOnServerError);
             Assert.Collection(options.Http.Routes,
-                r => Assert.Equal("/alpha", r.Route),
-                r => Assert.Equal("{*catchAll}", r.Route));
+                r =>
+                {
+                    Assert.Equal("/alpha", r.Route);
+                    Assert.Equal("alpha", r.Name);
+                    Assert.Equal(["get", "post"], r.Methods);
+                },
+                r =>
+                {
+                    Assert.Equal("{*catchAll}", r.Route);
+                    Assert.Null(r.Name);
+                    Assert.Null(r.Methods);
+                });
         }
 
         [Theory]

@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Net.Http;
 using System.Net.Sockets;
@@ -95,12 +96,18 @@ namespace Microsoft.Azure.WebJobs.Script.Workers.Http
                     throw new InvalidOperationException($"Cannot proxy the HttpTrigger function {scriptInvocationContext.FunctionMetadata.Name} without an input of type {nameof(HttpRequest)}.");
                 }
 
-                AddProxyingHeaders(httpRequest, scriptInvocationContext.ExecutionContext.InvocationId.ToString());
+                AddProxyingHeaders(httpRequest, scriptInvocationContext);
 
                 // YARP only requires the destination prefix. The path and query string are added by the YARP proxy during SendAsync using info from the HttpContext.
                 _httpProxyService.StartForwarding(scriptInvocationContext, _destinationPrefix);
 
                 await _httpProxyService.EnsureSuccessfulForwardingAsync(scriptInvocationContext); // this will throw if forwarding is unsuccessful
+
+                if (_httpWorkerOptions.Http?.FailInvocationOnServerError == true
+                    && httpRequest.HttpContext.Response.StatusCode is int statusCode and >= StatusCodes.Status500InternalServerError)
+                {
+                    throw new HttpWorkerServerErrorException(statusCode);
+                }
 
                 // this needs to be removed to avoid downstream errors since the HttpResponse is already returned by proxying
                 if (scriptInvocationContext.BindingData.Any(p => string.Equals(ScriptConstants.SystemReturnParameterBindingName, p.Key, StringComparison.OrdinalIgnoreCase)))
@@ -210,11 +217,23 @@ namespace Microsoft.Azure.WebJobs.Script.Workers.Http
             httpRequest.Headers.UserAgent.ParseAdd(_userAgentString);
         }
 
-        private void AddProxyingHeaders(HttpRequest httpRequest, string invocationId)
+        private static void AddProxyingHeaders(HttpRequest httpRequest, ScriptInvocationContext scriptInvocationContext)
         {
-            // if there are existing headers, override them
-            httpRequest.Headers[HttpWorkerConstants.HostVersionHeaderName] = ScriptHost.Version;
-            httpRequest.Headers[HttpWorkerConstants.InvocationIdHeaderName] = invocationId;
+            var headers = httpRequest.Headers;
+            headers[HttpWorkerConstants.HostVersionHeaderName] = ScriptHost.Version;
+            headers[HttpWorkerConstants.InvocationIdHeaderName] = scriptInvocationContext.ExecutionContext.InvocationId.ToString();
+            headers[HttpWorkerConstants.FunctionNameHeaderName] = scriptInvocationContext.FunctionMetadata.Name;
+
+            if (Activity.Current is { IdFormat: ActivityIdFormat.W3C } activity)
+            {
+                headers.Remove("tracestate");
+                headers.Remove("Request-Id");
+                headers["traceparent"] = activity.Id;
+                if (!string.IsNullOrEmpty(activity.TraceStateString))
+                {
+                    headers["tracestate"] = activity.TraceStateString;
+                }
+            }
         }
 
         internal string GetPathValue(HttpWorkerOptions httpWorkerOptions, string functionName, HttpRequest httpRequest)

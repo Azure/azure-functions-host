@@ -196,6 +196,61 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Workers.Http
         }
 
         [Fact]
+        public async Task GetFunctionMetadataAsync_NamedRoutesWithMethods_UsesNameAndMethods()
+        {
+            var hostMeta = new Mock<IHostFunctionMetadataProvider>(MockBehavior.Strict);
+            hostMeta.Setup(m => m.GetFunctionMetadataAsync(It.IsAny<IEnumerable<RpcWorkerConfig>>(), false))
+                .ReturnsAsync([]);
+
+            var routes = new[]
+            {
+                new HttpWorkerRoute { Route = "/users", Name = "list-users", Methods = ["get"], AuthorizationLevel = AuthorizationLevel.Function },
+                new HttpWorkerRoute { Route = "/users/{id}", AuthorizationLevel = AuthorizationLevel.Function }
+            };
+
+            var provider = CreateProvider(CreateHttpWorkerOptions(routes), hostMeta.Object);
+
+            var result = await provider.GetFunctionMetadataAsync();
+
+            Assert.Equal(["list-users", "http-handler2"], result.Select(f => f.Name));
+            var trigger1 = result[0].Bindings.Single(b => (string)b.Raw?["type"] == "httpTrigger");
+            var trigger2 = result[1].Bindings.Single(b => (string)b.Raw?["type"] == "httpTrigger");
+            Assert.Equal(["GET"], ((JArray)trigger1.Raw["methods"]).Select(m => m.ToString()));
+            Assert.Equal(9, ((JArray)trigger2.Raw["methods"]).Count);
+            Assert.Empty(provider.FunctionErrors);
+        }
+
+        [Fact]
+        public async Task GetFunctionMetadataAsync_InvalidNamesAndMethods_SkippedAndErrorsCollected()
+        {
+            var hostMeta = new Mock<IHostFunctionMetadataProvider>(MockBehavior.Strict);
+            hostMeta.Setup(m => m.GetFunctionMetadataAsync(It.IsAny<IEnumerable<RpcWorkerConfig>>(), false))
+                .ReturnsAsync([]);
+
+            var routes = new[]
+            {
+                new HttpWorkerRoute { Route = "/a", Name = "orders", Methods = ["fetch"], AuthorizationLevel = AuthorizationLevel.Function },
+                new HttpWorkerRoute { Route = "/b", Name = "orders", Methods = ["get"], AuthorizationLevel = AuthorizationLevel.Function },
+                new HttpWorkerRoute { Route = "/c", Name = "ORDERS", AuthorizationLevel = AuthorizationLevel.Function },
+                new HttpWorkerRoute { Route = "/d", Name = "1bad name", AuthorizationLevel = AuthorizationLevel.Function },
+                new HttpWorkerRoute { Route = "/e", Name = "http-handler6", AuthorizationLevel = AuthorizationLevel.Function },
+                new HttpWorkerRoute { Route = "/f", Methods = ["get", "fetch"], AuthorizationLevel = AuthorizationLevel.Function },
+                new HttpWorkerRoute { Route = "/g", Methods = [], AuthorizationLevel = AuthorizationLevel.Function }
+            };
+
+            var provider = CreateProvider(CreateHttpWorkerOptions(routes), hostMeta.Object);
+
+            var result = await provider.GetFunctionMetadataAsync();
+
+            Assert.Equal(["orders", "http-handler6", "http-handler7"], result.Select(f => f.Name));
+            Assert.Equal(9, ((JArray)result[2].Bindings.Single(b => (string)b.Raw?["type"] == "httpTrigger").Raw["methods"]).Count);
+            Assert.Equal(
+                ["customHandler.http.routes[0]", "customHandler.http.routes[2]", "customHandler.http.routes[3]", "customHandler.http.routes[5]"],
+                provider.FunctionErrors.Keys.OrderBy(k => k));
+            Assert.Contains("fetch", provider.FunctionErrors["customHandler.http.routes[5]"].Single());
+        }
+
+        [Fact]
         public async Task GetFunctionMetadataAsync_InvalidRoutes_SkippedAndErrorsCollected()
         {
             var hostMeta = new Mock<IHostFunctionMetadataProvider>(MockBehavior.Strict);
@@ -234,11 +289,11 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Workers.Http
             Assert.False(result[0].IsCodeless());
 
             var errors = provider.FunctionErrors;
-            Assert.True(errors.ContainsKey("http-handler2"));
-            Assert.True(errors.ContainsKey("http-handler3"));
+            Assert.True(errors.ContainsKey("customHandler.http.routes[1]"));
+            Assert.True(errors.ContainsKey("customHandler.http.routes[2]"));
 
-            Assert.Contains("cannot appear consecutively", errors["http-handler2"].First(), StringComparison.OrdinalIgnoreCase);
-            Assert.Contains("invalid", errors["http-handler3"].First(), StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("cannot appear consecutively", errors["customHandler.http.routes[1]"].First(), StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("invalid", errors["customHandler.http.routes[2]"].First(), StringComparison.OrdinalIgnoreCase);
         }
 
         [Theory]
@@ -283,8 +338,8 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Workers.Http
             {
                 Assert.Empty(result);
                 var errors = provider.FunctionErrors;
-                Assert.True(errors.ContainsKey("http-handler1"));
-                var msg = Assert.Single(errors["http-handler1"]);
+                Assert.True(errors.ContainsKey("customHandler.http.routes[0]"));
+                var msg = Assert.Single(errors["customHandler.http.routes[0]"]);
                 Assert.Contains(expectedErrorSubstring, msg, StringComparison.OrdinalIgnoreCase);
             }
         }
