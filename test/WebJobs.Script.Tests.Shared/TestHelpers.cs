@@ -321,29 +321,39 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
             return new DirectoryInfo(path);
         }
 
+        /// <summary>
+        /// Reads a log file during concurrent appends. The result may not include an in-progress flush.
+        /// </summary>
+        public static string[] ReadAllLinesShared(string path)
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream);
+
+            var lines = new List<string>();
+            string line;
+            while ((line = reader.ReadLine()) is not null)
+            {
+                lines.Add(line);
+            }
+
+            return [.. lines];
+        }
+
         private static async Task<string[]> ReadAllLinesSafeAsync(string logFile)
         {
-            // ReadAllLines won't work if the file is being written to.
-            // So try a few more times.
-
-            int count = 0;
-            bool success = false;
-            string[] logs = null;
-
-            while (!success && count++ < 3)
+            // Don't share the write handle: callers expect the current flush to finish before they read.
+            const int maxAttempts = 3;
+            for (int attempt = 1; ; attempt++)
             {
                 try
                 {
-                    logs = File.ReadAllLines(logFile);
-                    success = true;
+                    return File.ReadAllLines(logFile);
                 }
-                catch (IOException)
+                catch (IOException) when (attempt < maxAttempts)
                 {
                     await Task.Delay(500);
                 }
             }
-
-            return logs;
         }
 
         public static async Task<string> ReadStreamToEnd(Stream stream)
