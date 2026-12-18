@@ -274,6 +274,9 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Integration.Host
             _exceededCounters.Add("Bar");
             Assert.False(_scriptHostService.IsHostHealthy());
 
+            Assert.Contains(_testHost.GetWebHostLogMessages(), p => p.EventId.Id == 532 && p.Level == LogLevel.Warning
+                && p.FormattedMessage == "Host thresholds exceeded: [Foo, Bar]. For more information, see https://aka.ms/functions-thresholds.");
+
             var ex = Assert.Throws<InvalidOperationException>(() => _scriptHostService.IsHostHealthy(true));
             Assert.Equal("Host thresholds exceeded: [Foo, Bar]. For more information, see https://aka.ms/functions-thresholds.", ex.Message);
 
