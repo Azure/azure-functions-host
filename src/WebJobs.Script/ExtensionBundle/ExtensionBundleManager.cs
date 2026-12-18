@@ -53,7 +53,24 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
                     _extensionBundleVersion = Path.GetFileName(path);
                 }
 
-                _extensionBundleVersion = _extensionBundleVersion ?? await GetLatestMatchingBundleVersionAsync();
+                if (_extensionBundleVersion == null)
+                {
+                    string disabledBundlePath = GetDisabledWorkflowsBundlePathForFallback();
+                    try
+                    {
+                        _extensionBundleVersion = await GetLatestMatchingBundleVersionAsync();
+                    }
+                    catch (Exception ex) when (disabledBundlePath != null && !ex.IsFatal())
+                    {
+                        LogWorkflowsBundleSourceError(ex);
+                    }
+
+                    if (_extensionBundleVersion == null && disabledBundlePath != null)
+                    {
+                        LogNoEnabledWorkflowsBundle(disabledBundlePath);
+                        _extensionBundleVersion = Path.GetFileName(disabledBundlePath);
+                    }
+                }
 
                 return new ExtensionBundleDetails()
                 {
@@ -100,6 +117,7 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
         private async Task<string> GetBundle(HttpClient httpClient)
         {
             bool bundleFound = TryLocateExtensionBundle(out string bundlePath);
+            string disabledBundlePath = bundleFound ? null : GetDisabledWorkflowsBundlePathForFallback();
 
             if ((_environment.IsAppService()
                 || _environment.IsCoreTools()
@@ -107,19 +125,71 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
                 || _environment.IsContainer())
                 && (!bundleFound || _options.EnsureLatest))
             {
-                string latestBundleVersion = await GetLatestMatchingBundleVersionAsync(httpClient);
-                if (string.IsNullOrEmpty(latestBundleVersion))
+                string latestBundleVersion = null;
+                try
                 {
-                    return null;
+                    latestBundleVersion = await GetLatestMatchingBundleVersionAsync(httpClient);
+                    if (!string.IsNullOrEmpty(latestBundleVersion))
+                    {
+                        _extensionBundleVersion = latestBundleVersion;
+                        bundlePath = await DownloadExtensionBundleAsync(latestBundleVersion, httpClient);
+                    }
+                }
+                catch (Exception ex) when (disabledBundlePath != null && !ex.IsFatal())
+                {
+                    LogWorkflowsBundleSourceError(ex);
+                    latestBundleVersion = null;
                 }
 
-                _extensionBundleVersion = latestBundleVersion;
-                bundlePath = await DownloadExtensionBundleAsync(latestBundleVersion, httpClient);
+                if (string.IsNullOrEmpty(latestBundleVersion) || bundlePath == null)
+                {
+                    return UseDisabledWorkflowsBundle(disabledBundlePath);
+                }
             }
+            else if (!bundleFound)
+            {
+                bundlePath = UseDisabledWorkflowsBundle(disabledBundlePath);
+            }
+
             return bundlePath;
         }
 
-        internal bool TryLocateExtensionBundle(out string bundlePath)
+        // When workflows bundle versions are disabled, each location skips them, so a location that has only disabled versions
+        // is passed over and the next location, then the CDN, is tried. If no source has a version that is not disabled, the host
+        // loads the bundle it would load if nothing were disabled, so that disabling every version does not stop the host.
+        private bool HasDisabledWorkflowsBundleVersions()
+        {
+            return string.Equals(_options.Id, ScriptConstants.WorkFlowExtensionBundleId, StringComparison.OrdinalIgnoreCase)
+                && GetDisabledWorkflowsBundleVersions(_configOption, logInvalidEntries: false).Count > 0;
+        }
+
+        private string GetDisabledWorkflowsBundlePathForFallback()
+        {
+            return HasDisabledWorkflowsBundleVersions() && TryLocateExtensionBundle(out string path, skipDisabledWorkflowsVersions: false) ? path : null;
+        }
+
+        private string UseDisabledWorkflowsBundle(string disabledBundlePath)
+        {
+            if (disabledBundlePath != null)
+            {
+                LogNoEnabledWorkflowsBundle(disabledBundlePath);
+                _extensionBundleVersion = Path.GetFileName(disabledBundlePath);
+            }
+
+            return disabledBundlePath;
+        }
+
+        private void LogNoEnabledWorkflowsBundle(string disabledBundlePath)
+        {
+            _logger.LogWarning("No workflows extension bundle version that is not disabled by hosting configuration ({disabledVersions}) was found in any location. The bundle at {bundlePath} will be used.", _configOption.DisabledWorkflowsBundleVersions, disabledBundlePath);
+        }
+
+        private void LogWorkflowsBundleSourceError(Exception ex)
+        {
+            _logger.LogWarning(ex, "Unable to get a workflows extension bundle version that is not disabled by hosting configuration ({disabledVersions}) from {bundleSource}.", _configOption.DisabledWorkflowsBundleVersions, _cdnUri);
+        }
+
+        internal bool TryLocateExtensionBundle(out string bundlePath, bool skipDisabledWorkflowsVersions = true)
         {
             bundlePath = null;
             string bundleMetatdataFile = null;
@@ -135,7 +205,7 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
                 if (FileUtility.DirectoryExists(path))
                 {
                     var bundleDirectories = FileUtility.EnumerateDirectories(path);
-                    string version = FindBestVersionMatch(_options.Version, bundleDirectories, _options.Id, _configOption);
+                    string version = FindBestVersionMatch(_options.Version, bundleDirectories, _options.Id, _configOption, skipDisabledWorkflowsVersions);
 
                     if (!string.IsNullOrEmpty(version))
                     {
@@ -323,7 +393,7 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
             return matchingBundleVersion;
         }
 
-        internal string FindBestVersionMatch(VersionRange versionRange, IEnumerable<string> versions, string bundleId, FunctionsHostingConfigOptions configOption)
+        internal string FindBestVersionMatch(VersionRange versionRange, IEnumerable<string> versions, string bundleId, FunctionsHostingConfigOptions configOption, bool skipDisabledWorkflowsVersions = true)
         {
             var bundleVersions = versions.Select(p =>
             {
@@ -337,6 +407,11 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
             }).Where(v => v != null).OrderByDescending(version => version.Version).ToList();
 
             var matchingVersion = ResolvePlatformReleaseChannelVersion(bundleVersions);
+
+            if (skipDisabledWorkflowsVersions && string.Equals(bundleId, ScriptConstants.WorkFlowExtensionBundleId, StringComparison.OrdinalIgnoreCase))
+            {
+                return SkipDisabledWorkflowsBundleVersions(matchingVersion, bundleVersions, configOption)?.ToString();
+            }
 
             if (bundleId != ScriptConstants.DefaultExtensionBundleId)
             {
@@ -364,6 +439,58 @@ namespace Microsoft.Azure.WebJobs.Script.ExtensionBundle
             }
 
             return matchingVersion?.ToString();
+        }
+
+        // Skips workflows (Logic Apps) bundle versions that the platform disabled through hosting configuration. The platform
+        // disables a version to roll a stamp back. When the selected version is disabled, this picks the highest earlier version
+        // in this list that is not disabled. A later release that is not disabled is still picked up, so the next rollout needs
+        // no configuration change. It returns null when every candidate in this list is disabled, so the caller tries the next
+        // location. Entries that are not valid versions are ignored.
+        private NuGetVersion SkipDisabledWorkflowsBundleVersions(NuGetVersion matchingVersion, IList<NuGetVersion> orderedByDescBundles, FunctionsHostingConfigOptions configOption)
+        {
+            if (matchingVersion == null)
+            {
+                return null;
+            }
+
+            ISet<NuGetVersion> disabledVersions = GetDisabledWorkflowsBundleVersions(configOption, logInvalidEntries: true);
+            if (!disabledVersions.Contains(matchingVersion))
+            {
+                return matchingVersion;
+            }
+
+            var enabledVersion = orderedByDescBundles.FirstOrDefault(v => v < matchingVersion && !disabledVersions.Contains(v));
+            if (enabledVersion != null)
+            {
+                _logger.LogInformation("Workflows extension bundle version {disabledVersion} is disabled by hosting configuration. Bundle version {enabledVersion} will be used.", matchingVersion, enabledVersion);
+            }
+
+            return enabledVersion;
+        }
+
+        // Reads the '|'-delimited list of disabled workflows bundle versions, for example "1.200.12|1.200.13".
+        private ISet<NuGetVersion> GetDisabledWorkflowsBundleVersions(FunctionsHostingConfigOptions configOption, bool logInvalidEntries)
+        {
+            var disabledVersions = new HashSet<NuGetVersion>();
+            string configuredVersions = configOption?.DisabledWorkflowsBundleVersions;
+            if (string.IsNullOrWhiteSpace(configuredVersions))
+            {
+                return disabledVersions;
+            }
+
+            foreach (string entry in configuredVersions.Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (NuGetVersion.TryParse(entry, out NuGetVersion version))
+                {
+                    disabledVersions.Add(version);
+                }
+                else if (logInvalidEntries)
+                {
+                    _logger.LogWarning("Ignoring disabled workflows extension bundle version '{disabledVersion}' from hosting configuration because it is not a valid version.", entry);
+                }
+            }
+
+            return disabledVersions;
         }
 
         private NuGetVersion ResolvePlatformReleaseChannelVersion(IList<NuGetVersion> orderedByDescBundles) => _platformReleaseChannel.ToUpper() switch

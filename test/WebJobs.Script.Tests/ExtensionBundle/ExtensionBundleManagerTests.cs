@@ -42,6 +42,14 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
             }
         }
 
+        public enum WorkflowsCdnMode
+        {
+            Available,
+            IndexNotFound,
+            ZipNotFound,
+            Throws
+        }
+
         [Fact]
         public void TryLocateExtensionBundle_BundleDoesNotMatch_ReturnsFalse()
         {
@@ -413,6 +421,183 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
         }
 
         [Theory]
+        [InlineData(null, "1.200.12")] // nothing disabled: highest version wins
+        [InlineData("", "1.200.12")]
+        [InlineData("1.200.12", "1.194.47")] // latest disabled: previous version wins
+        [InlineData("1.200.12|1.194.47", "1.194.31")] // two versions disabled
+        [InlineData(" 1.200.12 | 1.194.47 ", "1.194.31")] // whitespace is ignored
+        [InlineData("1.200.12.0", "1.194.47")] // 1.200.12.0 and 1.200.12 are the same version
+        [InlineData("1.194.47", "1.200.12")] // disabling an older version does not change the selection
+        [InlineData("1.300.0", "1.200.12")] // a version that is not in the list has no effect
+        [InlineData("not-a-version", "1.200.12")] // invalid entry is ignored
+        [InlineData("not-a-version|1.200.12", "1.194.47")] // valid entries still apply
+        [InlineData("1.200.12|1.194.47|1.194.31|1.100.0.16", null)] // every version disabled: caller tries the next location
+        public void DisabledVersions_WorkflowsBundle(string disabledVersions, string expectedVersion)
+        {
+            var range = VersionRange.Parse("[1.*, 2.0.0)");
+            var hostingConfiguration = new FunctionsHostingConfigOptions();
+            if (disabledVersions is not null)
+            {
+                hostingConfiguration.Features.Add(ScriptConstants.DisabledWorkflowsBundleVersions, disabledVersions);
+            }
+
+            var options = GetTestExtensionBundleOptions(ScriptConstants.WorkFlowExtensionBundleId, "[1.*, 2.0.0)");
+            var manager = GetExtensionBundleManager(options, GetTestAppServiceEnvironment());
+
+            var resolvedVersion = manager.FindBestVersionMatch(range, GetWorkflowsVersionsList(), ScriptConstants.WorkFlowExtensionBundleId, hostingConfiguration);
+
+            Assert.Equal(expectedVersion, resolvedVersion);
+        }
+
+        [Fact]
+        public void DisabledVersions_WorkflowsBundle_NewerReleaseIsPickedUp()
+        {
+            // After a rollback, the next release is not in the disabled list, so it is used without a configuration change.
+            var hostingConfiguration = new FunctionsHostingConfigOptions();
+            hostingConfiguration.Features.Add(ScriptConstants.DisabledWorkflowsBundleVersions, "1.200.12");
+
+            var manager = GetExtensionBundleManager(GetTestExtensionBundleOptions(ScriptConstants.WorkFlowExtensionBundleId, "[1.*, 2.0.0)"), GetTestAppServiceEnvironment());
+            var versions = new List<string>(GetWorkflowsVersionsList()) { "1.200.13" };
+
+            Assert.Equal("1.200.13", manager.FindBestVersionMatch(VersionRange.Parse("[1.*, 2.0.0)"), versions, ScriptConstants.WorkFlowExtensionBundleId, hostingConfiguration));
+        }
+
+        [Theory]
+        [InlineData(ScriptConstants.StandardPlatformChannelNameUpper, null, "1.194.47")] // channel picks n-1
+        [InlineData(ScriptConstants.StandardPlatformChannelNameUpper, "1.200.12", "1.194.47")] // latest disabled: the channel choice is not affected
+        [InlineData(ScriptConstants.StandardPlatformChannelNameUpper, "1.194.47", "1.194.31")] // channel choice disabled: the version before it wins
+        [InlineData(ScriptConstants.LatestPlatformChannelNameUpper, "1.200.12", "1.194.47")]
+        public void DisabledVersions_WorkflowsBundle_WithReleaseChannel(string platformReleaseChannelName, string disabledVersions, string expectedVersion)
+        {
+            var range = VersionRange.Parse("[1.*, 2.0.0)");
+            var hostingConfiguration = new FunctionsHostingConfigOptions();
+            if (disabledVersions is not null)
+            {
+                hostingConfiguration.Features.Add(ScriptConstants.DisabledWorkflowsBundleVersions, disabledVersions);
+            }
+
+            var options = GetTestExtensionBundleOptions(ScriptConstants.WorkFlowExtensionBundleId, "[1.*, 2.0.0)");
+            var manager = GetExtensionBundleManager(options, GetTestAppServiceEnvironment(platformReleaseChannelName));
+
+            var resolvedVersion = manager.FindBestVersionMatch(range, GetWorkflowsVersionsList(), ScriptConstants.WorkFlowExtensionBundleId, hostingConfiguration);
+
+            Assert.Equal(expectedVersion, resolvedVersion);
+        }
+
+        [Fact]
+        public void DisabledVersions_DoNotCrossBundleIds()
+        {
+            var hostingConfiguration = new FunctionsHostingConfigOptions();
+            hostingConfiguration.Features.Add(ScriptConstants.DisabledWorkflowsBundleVersions, "4.3.0|1.200.12");
+            hostingConfiguration.Features.Add(ScriptConstants.MaximumBundleV4Version, "1.0.0");
+
+            var workflowsManager = GetExtensionBundleManager(GetTestExtensionBundleOptions(ScriptConstants.WorkFlowExtensionBundleId, "[1.*, 2.0.0)"), GetTestAppServiceEnvironment());
+            var defaultManager = GetExtensionBundleManager(GetTestExtensionBundleOptions(BundleId, "[4.*, 5.0.0)"), GetTestAppServiceEnvironment());
+
+            // The default bundle ignores the workflows disabled list, and the workflows bundle ignores the default bundle caps.
+            hostingConfiguration.Features.Remove(ScriptConstants.MaximumBundleV4Version);
+            Assert.Equal("4.3.0", defaultManager.FindBestVersionMatch(VersionRange.Parse("[4.*, 5.0.0)"), GetLargeVersionsList(), ScriptConstants.DefaultExtensionBundleId, hostingConfiguration));
+            hostingConfiguration.Features.Add(ScriptConstants.MaximumBundleV4Version, "1.0.0");
+            Assert.Equal("1.194.47", workflowsManager.FindBestVersionMatch(VersionRange.Parse("[1.*, 2.0.0)"), GetWorkflowsVersionsList(), ScriptConstants.WorkFlowExtensionBundleId, hostingConfiguration));
+
+            hostingConfiguration.Features.Remove(ScriptConstants.DisabledWorkflowsBundleVersions);
+            Assert.Equal("1.200.12", workflowsManager.FindBestVersionMatch(VersionRange.Parse("[1.*, 2.0.0)"), GetWorkflowsVersionsList(), ScriptConstants.WorkFlowExtensionBundleId, hostingConfiguration));
+        }
+
+        [Fact]
+        public async Task DisabledVersion_OnlyVersionInProbingPath_UsesDownloadCache()
+        {
+            using var root = new WorkflowsBundleFolders();
+            root.AddVersions(root.ProbingPath, "1.200.12");
+            root.AddVersions(root.DownloadPath, "1.194.47");
+            var cdn = new WorkflowsCdnHandler(WorkflowsCdnMode.Available, "1.194.47", "1.200.12");
+
+            var manager = GetWorkflowsBundleManager(root, "1.200.12", cdn);
+            string path = await manager.GetExtensionBundlePath(new HttpClient(cdn));
+
+            Assert.Equal(Path.Combine(root.DownloadPath, "1.194.47"), path);
+            Assert.Equal(0, cdn.RequestCount);
+        }
+
+        [Fact]
+        public async Task DisabledVersion_NoEnabledVersionLocally_DownloadsFromCdn()
+        {
+            using var root = new WorkflowsBundleFolders();
+            root.AddVersions(root.ProbingPath, "1.200.12");
+            var cdn = new WorkflowsCdnHandler(WorkflowsCdnMode.Available, "1.194.31", "1.194.47", "1.200.12");
+
+            var manager = GetWorkflowsBundleManager(root, "1.200.12", cdn);
+            string path = await manager.GetExtensionBundlePath(new HttpClient(cdn));
+
+            Assert.Equal(Path.Combine(root.DownloadPath, "1.194.47"), path);
+            Assert.True(File.Exists(Path.Combine(path, ScriptConstants.ExtensionBundleMetadataFile)));
+        }
+
+        [Theory]
+        [InlineData(WorkflowsCdnMode.Available)] // the CDN has only the disabled version
+        [InlineData(WorkflowsCdnMode.IndexNotFound)]
+        [InlineData(WorkflowsCdnMode.Throws)]
+        [InlineData(WorkflowsCdnMode.ZipNotFound)]
+        public async Task DisabledVersion_NoEnabledVersionAnywhere_UsesDisabledLocalBundle(WorkflowsCdnMode mode)
+        {
+            using var root = new WorkflowsBundleFolders();
+            root.AddVersions(root.ProbingPath, "1.200.12");
+            string[] cdnVersions = mode == WorkflowsCdnMode.Available ? ["1.200.12"] : ["1.194.47", "1.200.12"];
+            var cdn = new WorkflowsCdnHandler(mode, cdnVersions);
+
+            var manager = GetWorkflowsBundleManager(root, "1.200.12", cdn);
+            string path = await manager.GetExtensionBundlePath(new HttpClient(cdn));
+
+            Assert.Equal(Path.Combine(root.ProbingPath, "1.200.12"), path);
+        }
+
+        [Theory]
+        [InlineData(WorkflowsCdnMode.IndexNotFound)]
+        [InlineData(WorkflowsCdnMode.Throws)]
+        public async Task DisabledVersion_NoEnabledVersionAnywhere_DetailsReportDisabledVersion(WorkflowsCdnMode mode)
+        {
+            using var root = new WorkflowsBundleFolders();
+            root.AddVersions(root.ProbingPath, "1.200.12");
+            var cdn = new WorkflowsCdnHandler(mode, "1.200.12");
+
+            var manager = GetWorkflowsBundleManager(root, "1.200.12", cdn);
+            var details = await manager.GetExtensionBundleDetails();
+
+            Assert.Equal("1.200.12", details.Version);
+        }
+
+        [Theory]
+        [InlineData(null, "1.200.12")]
+        [InlineData("1.200.12", "1.194.47")]
+        [InlineData("1.200.12|1.194.47", "1.194.31")]
+        [InlineData("not-a-version", "1.200.12")]
+        public async Task DisabledVersion_EnabledVersionInProbingPath_DoesNotCallCdn(string disabledVersions, string expectedVersion)
+        {
+            using var root = new WorkflowsBundleFolders();
+            root.AddVersions(root.ProbingPath, "1.194.31", "1.194.47", "1.200.12");
+            var cdn = new WorkflowsCdnHandler(WorkflowsCdnMode.Throws);
+
+            var manager = GetWorkflowsBundleManager(root, disabledVersions, cdn);
+            string path = await manager.GetExtensionBundlePath(new HttpClient(cdn));
+
+            Assert.Equal(Path.Combine(root.ProbingPath, expectedVersion), path);
+            Assert.Equal(0, cdn.RequestCount);
+        }
+
+        [Theory]
+        [InlineData(null)]
+        [InlineData("not-a-version")]
+        public async Task NoDisabledWorkflowsVersions_CdnFailure_StillThrows(string disabledVersions)
+        {
+            // Without valid disabled versions the CDN error handling is unchanged: nothing local matches, so the CDN error surfaces.
+            using var root = new WorkflowsBundleFolders();
+            var cdn = new WorkflowsCdnHandler(WorkflowsCdnMode.Throws);
+
+            var manager = GetWorkflowsBundleManager(root, disabledVersions, cdn);
+            await Assert.ThrowsAsync<HttpRequestException>(() => manager.GetExtensionBundlePath(new HttpClient(cdn)));
+        }
+
+        [Theory]
         [InlineData(ScriptConstants.LatestPlatformChannelNameUpper, "[4.*, 5.0.0)", "4.2.0", "4.2.0")]
         [InlineData(ScriptConstants.StandardPlatformChannelNameUpper, "[4.*, 5.0.0)", "4.2.0", "4.2.0")]
         [InlineData(ScriptConstants.ExtendedPlatformChannelNameUpper, "[4.*, 5.0.0)", "4.2.0", "4.2.0")]
@@ -715,6 +900,33 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
             { "3.7.0", "3.10.0", "3.11.0", "3.15.0", "3.14.0", "2.16.0", "3.13.0", "3.12.0", "3.9.1", "2.12.1", "2.18.0", "3.16.0", "2.19.0", "3.17.0", "4.0.2", "2.20.0", "3.18.0", "4.1.0", "4.2.0", "2.21.0", "3.19.0", "3.19.2", "4.3.0", "3.20.0" };
         }
 
+        private IList<string> GetWorkflowsVersionsList()
+        {
+            return new List<string>() { "1.194.31", "1.200.12", "1.100.0.16", "1.194.47", "2.0.0" };
+        }
+
+        private ExtensionBundleManager GetWorkflowsBundleManager(WorkflowsBundleFolders folders, string disabledVersions, HttpMessageHandler cdn)
+        {
+            var options = new ExtensionBundleOptions
+            {
+                Id = ScriptConstants.WorkFlowExtensionBundleId,
+                Version = VersionRange.Parse("[1.*, 2.0.0)", true),
+                DownloadPath = folders.DownloadPath
+            };
+            options.ProbingPaths.Add(folders.ProbingPath);
+
+            var hostingConfiguration = new FunctionsHostingConfigOptions();
+            if (disabledVersions is not null)
+            {
+                hostingConfiguration.Features.Add(ScriptConstants.DisabledWorkflowsBundleVersions, disabledVersions);
+            }
+
+            var httpClientFactory = new Mock<IHttpClientFactory>();
+            httpClientFactory.Setup(f => f.CreateClient(It.IsAny<string>())).Returns(() => new HttpClient(cdn, disposeHandler: false));
+
+            return new ExtensionBundleManager(options, GetTestAppServiceEnvironment(), MockNullLoggerFactory.CreateLoggerFactory(), hostingConfiguration, httpClientFactory.Object);
+        }
+
         private Mock<ILogger> GetVerifiableMockLogger(string stringToVerify, LogLevel logLevel)
         {
             var mockLogger = new Mock<ILogger>();
@@ -983,6 +1195,95 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
             public ILogger CreateLogger(string categoryName) => logger;
 
             public void Dispose() { }
+        }
+
+        // Real temp folders for a probing path and a download cache, so the probing loop runs against the file system.
+        private sealed class WorkflowsBundleFolders : IDisposable
+        {
+            private readonly string _root = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+
+            public WorkflowsBundleFolders()
+            {
+                ProbingPath = Path.Combine(_root, "FuncExtensionBundles", ScriptConstants.WorkFlowExtensionBundleId);
+                DownloadPath = Path.Combine(_root, "data", ScriptConstants.WorkFlowExtensionBundleId);
+                Directory.CreateDirectory(ProbingPath);
+                Directory.CreateDirectory(DownloadPath);
+            }
+
+            public string ProbingPath { get; }
+
+            public string DownloadPath { get; }
+
+            public void AddVersions(string path, params string[] versions)
+            {
+                foreach (string version in versions)
+                {
+                    Directory.CreateDirectory(Path.Combine(path, version));
+                    File.WriteAllText(Path.Combine(path, version, ScriptConstants.ExtensionBundleMetadataFile), "{}");
+                }
+            }
+
+            public void Dispose()
+            {
+                if (Directory.Exists(_root))
+                {
+                    Directory.Delete(_root, recursive: true);
+                }
+            }
+        }
+
+        // Serves the workflows bundle index and zips, or fails in the requested way.
+        private sealed class WorkflowsCdnHandler : HttpMessageHandler
+        {
+            private readonly WorkflowsCdnMode _mode;
+            private readonly string[] _versions;
+            private int _requestCount;
+
+            public WorkflowsCdnHandler(WorkflowsCdnMode mode, params string[] versions)
+            {
+                _mode = mode;
+                _versions = versions;
+            }
+
+            public int RequestCount => _requestCount;
+
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                Interlocked.Increment(ref _requestCount);
+                if (_mode == WorkflowsCdnMode.Throws)
+                {
+                    throw new HttpRequestException("CDN unavailable");
+                }
+
+                string path = request.RequestUri.AbsolutePath;
+                if (path.EndsWith(ScriptConstants.ExtensionBundleVersionIndexFile))
+                {
+                    return Task.FromResult(_mode == WorkflowsCdnMode.IndexNotFound
+                        ? new HttpResponseMessage(HttpStatusCode.NotFound)
+                        : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("[" + string.Join(",", _versions.Select(v => $"\"{v}\"")) + "]") });
+                }
+
+                if (_mode == WorkflowsCdnMode.Available
+                    && _versions.Any(v => path.Contains($"{ScriptConstants.WorkFlowExtensionBundleId}.{v}_")))
+                {
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(CreateBundleZip()) });
+                }
+
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            }
+
+            private static byte[] CreateBundleZip()
+            {
+                using var stream = new MemoryStream();
+                using (var archive = new ZipArchive(stream, ZipArchiveMode.Create, leaveOpen: true))
+                {
+                    var entry = archive.CreateEntry(ScriptConstants.ExtensionBundleMetadataFile);
+                    using var writer = new StreamWriter(entry.Open());
+                    writer.Write("{}");
+                }
+
+                return stream.ToArray();
+            }
         }
     }
 }

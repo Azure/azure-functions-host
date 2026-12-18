@@ -156,6 +156,18 @@ namespace Microsoft.Azure.WebJobs.Script.Config
         }
 
         /// <summary>
+        /// Gets a string delimited by '|' that contains the workflows (Logic Apps) extension bundle versions the host must not load.
+        /// Example value: "1.200.12|1.200.13".
+        /// </summary>
+        internal string DisabledWorkflowsBundleVersions
+        {
+            get
+            {
+                return GetFeature(ScriptConstants.DisabledWorkflowsBundleVersions);
+            }
+        }
+
+        /// <summary>
         /// Gets a value indicating whether the host should revert the worker shutdown behavior in the WebHostWorkerChannelManager.
         /// </summary>
         internal bool RevertWorkerShutdownBehavior
