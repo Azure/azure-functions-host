@@ -3,7 +3,9 @@
 
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Diagnostics.CodeAnalysis;
+using Azure.Functions.Mtls;
 using Azure.Functions.WorkerProxy.Http;
 using Azure.Functions.WorkerProxy.State;
 
@@ -20,9 +22,11 @@ internal static class WorkerAssignRequestValidator
     public static bool TryCreateAssignment(
         WorkerAssignRequest request,
         [NotNullWhen(true)] out WorkerAssignment? assignment,
+        [NotNullWhen(true)] out MtlsCredentials? loadedMtls,
         out IReadOnlyList<RequestValidationError> validationErrors)
     {
         assignment = null;
+        loadedMtls = null;
         List<RequestValidationError> errors = [];
         validationErrors = errors;
         WorkerStartupMode? startupMode = ValidateStartupMode(request.StartupMode, errors);
@@ -45,7 +49,7 @@ internal static class WorkerAssignRequestValidator
 
         if (request.HttpProxyEndpoint is { } httpProxyEndpoint
             && !WorkerHttpProxyEndpointResolver.TryResolve(
-                httpProxyEndpoint, WorkerProxyEndpointConfiguration.HttpListenerScheme, out _))
+                httpProxyEndpoint, WorkerProxyEndpointConfiguration.RuntimeFacingScheme, out _))
         {
             errors.Add(new(WorkerApiErrorCodes.InvalidValue, "httpProxyEndpoint"));
         }
@@ -62,14 +66,18 @@ internal static class WorkerAssignRequestValidator
         }
 
         Dictionary<string, string> environment = ValidateAndCopyEnvironment(request.Environment, errors);
+        MtlsCredentialData? mtls = ValidateAndLoadMtls(request.Mtls, errors, out MtlsCredentials? parsedMtls);
 
         if (errors.Count > 0
             || startupMode is not { } selectedStartupMode
             || request.FunctionAppName is not { } functionAppName
             || request.FunctionGroupName is not { } functionGroupName
             || request.FunctionAppDirectory is not { } functionAppDirectory
-            || request.IsAlwaysReady is not { } isAlwaysReady)
+            || request.IsAlwaysReady is not { } isAlwaysReady
+            || mtls is null
+            || parsedMtls is null)
         {
+            parsedMtls?.Dispose();
             return false;
         }
 
@@ -80,12 +88,97 @@ internal static class WorkerAssignRequestValidator
             isAlwaysReady,
             environment,
             functionAppDirectory,
+            mtls,
             request.MaxHttpConcurrency,
             request.HttpProxyEndpoint,
             request.ConfigLastModifiedTime,
             request.ContentLastModifiedTime);
+        loadedMtls = parsedMtls;
 
         return true;
+    }
+
+    private static MtlsCredentialData? ValidateAndLoadMtls(
+        WorkerMtlsRequest? mtls,
+        List<RequestValidationError> errors,
+        out MtlsCredentials? loadedMtls)
+    {
+        loadedMtls = null;
+        if (mtls is null)
+        {
+            errors.Add(new(WorkerApiErrorCodes.Required, "mtls"));
+            return null;
+        }
+
+        int initialErrorCount = errors.Count;
+
+        if (string.IsNullOrWhiteSpace(mtls.LeafCertificatePem))
+        {
+            errors.Add(new(WorkerApiErrorCodes.Required, "mtls.leafCertificatePem"));
+        }
+
+        if (string.IsNullOrWhiteSpace(mtls.LeafPrivateKeyPem))
+        {
+            errors.Add(new(WorkerApiErrorCodes.Required, "mtls.leafPrivateKeyPem"));
+        }
+
+        ImmutableArray<string>.Builder? caBuilder = null;
+        if (mtls.CaTrustBundlePem is null)
+        {
+            errors.Add(new(WorkerApiErrorCodes.Required, "mtls.caTrustBundlePem"));
+        }
+        else if (mtls.CaTrustBundlePem.Length == 0)
+        {
+            errors.Add(new(WorkerApiErrorCodes.InvalidValue, "mtls.caTrustBundlePem"));
+        }
+        else
+        {
+            caBuilder = ImmutableArray.CreateBuilder<string>(mtls.CaTrustBundlePem.Length);
+            foreach (string? caPem in mtls.CaTrustBundlePem)
+            {
+                if (string.IsNullOrWhiteSpace(caPem))
+                {
+                    errors.Add(new(WorkerApiErrorCodes.InvalidValue, "mtls.caTrustBundlePem"));
+                    caBuilder = null;
+                    break;
+                }
+
+                caBuilder.Add(caPem);
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(mtls.ExpectedPeerSpiffeId))
+        {
+            errors.Add(new(WorkerApiErrorCodes.Required, "mtls.expectedPeerSpiffeId"));
+        }
+
+        if (errors.Count > initialErrorCount
+            || mtls.LeafCertificatePem is null
+            || mtls.LeafPrivateKeyPem is null
+            || caBuilder is null
+            || mtls.ExpectedPeerSpiffeId is null)
+        {
+            return null;
+        }
+
+        ImmutableArray<string> caTrustBundle = caBuilder.MoveToImmutable();
+        if (!MtlsCredentials.TryLoad(
+            mtls.LeafCertificatePem,
+            mtls.LeafPrivateKeyPem,
+            caTrustBundle,
+            mtls.ExpectedPeerSpiffeId,
+            out loadedMtls,
+            out string? invalidField))
+        {
+            errors.Add(new(WorkerApiErrorCodes.InvalidValue, $"mtls.{invalidField}"));
+            return null;
+        }
+
+        return new MtlsCredentialData(
+            mtls.LeafCertificatePem,
+            mtls.LeafPrivateKeyPem,
+            caTrustBundle,
+            mtls.ExpectedPeerSpiffeId);
     }
 
     private static WorkerStartupMode? ValidateStartupMode(string? value, List<RequestValidationError> errors)

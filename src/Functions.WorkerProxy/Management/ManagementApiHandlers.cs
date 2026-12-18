@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
+using Azure.Functions.Mtls;
 using Azure.Functions.WorkerProxy.State;
 using Microsoft.AspNetCore.Http;
 
@@ -31,12 +32,12 @@ internal static class ManagementApiHandlers
     public static IResult AssignWorker(WorkerAssignRequest request, WorkerPodStateManager manager)
     {
         if (!WorkerAssignRequestValidator.TryCreateAssignment(
-            request, out WorkerAssignment? assignment, out IReadOnlyList<RequestValidationError> errors))
+            request, out WorkerAssignment? assignment, out MtlsCredentials? loadedMtls, out IReadOnlyList<RequestValidationError> errors))
         {
             return ValidationError(errors);
         }
 
-        return manager.Assign(assignment) switch
+        return manager.Assign(assignment, loadedMtls) switch
         {
             WorkerAssignmentResult.Created => TypedResults.Created("/admin/worker/assignment"),
             WorkerAssignmentResult.AlreadyAssigned => TypedResults.NoContent(),

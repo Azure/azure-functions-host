@@ -19,8 +19,10 @@ using Microsoft.Azure.WebJobs.Script.Metrics;
 using Microsoft.Azure.WebJobs.Script.WebHost;
 using Microsoft.Azure.WebJobs.Script.WebHost.Configuration;
 using Microsoft.Azure.WebJobs.Script.WebHost.Diagnostics;
+using Microsoft.Azure.WebJobs.Script.WebHost.Management;
 using Microsoft.Azure.WebJobs.Script.WebHost.Metrics;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -79,6 +81,7 @@ internal sealed class ClientWorkerComposition : IWorkerComposition
                 ? tracker : (IWorkerInvocationTracker)NullMetricsPublisher.Instance;
         });
         services.AddSingleton<IWebHostWorkerManager, ClientWebHostWorkerManager>();
+        services.Replace(ServiceDescriptor.Singleton<IInstanceManager, ClientInstanceManager>());
 
         // Compute separation does not run a placeholder ScriptHost. The ScriptHost starts after the first worker
         // links, so specialization must not wait to restart it.

@@ -38,6 +38,7 @@ public partial class FunctionRpcRelayTests
     {
         CapturingEventGenerator eventGenerator = new();
         await using WorkerProxyWebApplicationFactory factory = CreateSystemLoggingFactory(eventGenerator);
+        factory.AssignDefaultMtls();
         using CancellationTokenSource timeout = new(TestTimeout);
         await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
@@ -85,11 +86,6 @@ public partial class FunctionRpcRelayTests
             CapturingEventGenerator eventGenerator = new();
             await using WorkerProxyWebApplicationFactory factory = CreateSystemLoggingFactory(eventGenerator);
             using CancellationTokenSource timeout = new(TestTimeout);
-            await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
-            await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
-            await worker.WriteAsync(CreateStartStream("telemetry-worker"), timeout.Token);
-            Assert.NotNull(await runtime.ReadAsync(timeout.Token));
-
             var assignment = new
             {
                 StartupMode = "Preconfigured",
@@ -100,12 +96,18 @@ public partial class FunctionRpcRelayTests
                 {
                     ["AzureFunctionsJobHost__logging__logLevel__Worker"] = "Debug"
                 },
-                FunctionAppDirectory = directory
+                FunctionAppDirectory = directory,
+                Mtls = WorkerProxyMtlsTestHelper.DefaultWorkerMtlsRequest
             };
             using HttpClient managementClient = factory.CreateWorkerProxyClient();
             using HttpResponseMessage assignmentResponse =
                 await managementClient.PutAsJsonAsync("/admin/worker/assignment", assignment, timeout.Token);
             Assert.Equal(HttpStatusCode.Created, assignmentResponse.StatusCode);
+
+            await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
+            await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
+            await worker.WriteAsync(CreateStartStream("telemetry-worker"), timeout.Token);
+            Assert.NotNull(await runtime.ReadAsync(timeout.Token));
 
             StreamingMessage debug =
                 CreateWorkerLog(RpcLog.Types.RpcLogCategory.System, "worker-debug-log", RpcLog.Types.Level.Debug);
@@ -128,13 +130,14 @@ public partial class FunctionRpcRelayTests
     {
         CapturingEventGenerator eventGenerator = new();
         await using WorkerProxyWebApplicationFactory factory = CreateSystemLoggingFactory(eventGenerator);
+        WorkerPodStateManager stateManager = factory.Services.GetRequiredService<WorkerPodStateManager>();
+        Assert.Equal(WorkerAssignmentResult.Created, stateManager.Assign(CreateWorkerAssignment("telemetry-group")));
         using CancellationTokenSource timeout = new(TestTimeout);
         await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
         await InitializeWorkerAsync(
             worker,
             runtime,
-            factory.Services.GetRequiredService<WorkerPodStateManager>(),
             new Dictionary<string, string> { [capability] = bool.TrueString },
             timeout.Token);
 
@@ -150,14 +153,12 @@ public partial class FunctionRpcRelayTests
     private static async Task InitializeWorkerAsync(
         RelayClient worker,
         RelayClient runtime,
-        WorkerPodStateManager stateManager,
         IDictionary<string, string>? capabilities,
         CancellationToken cancellationToken)
     {
         StreamingMessage startStream = CreateStartStream("telemetry-worker");
         await worker.WriteAsync(startStream, cancellationToken);
         Assert.Equal(startStream, await runtime.ReadAsync(cancellationToken));
-        Assert.Equal(WorkerAssignmentResult.Created, stateManager.Assign(CreateWorkerAssignment("telemetry-group")));
 
         StreamingMessage initResponse = CreateInitResponse("telemetry-init", httpUri: null);
         if (capabilities is not null)

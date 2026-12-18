@@ -68,4 +68,9 @@ internal sealed class WorkerAssignRequest
     /// </summary>
     [JsonNumberHandling(JsonNumberHandling.AllowReadingFromString)]
     public long? ContentLastModifiedTime { get; init; }
+
+    /// <summary>
+    /// Gets the required mutual TLS credentials for Runtime-facing <c>:50053</c> and <c>:28080</c> listeners.
+    /// </summary>
+    public WorkerMtlsRequest? Mtls { get; init; }
 }

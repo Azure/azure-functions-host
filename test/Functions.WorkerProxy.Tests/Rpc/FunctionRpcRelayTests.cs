@@ -6,9 +6,11 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Net.Http;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
+using Azure.Functions.Mtls;
 using Azure.Functions.WorkerProxy.Http;
 using Azure.Functions.WorkerProxy.Rpc;
 using Azure.Functions.WorkerProxy.State;
@@ -47,7 +49,7 @@ public partial class FunctionRpcRelayTests
     public async Task FunctionRpc_IsAvailableOnBothRpcListeners(bool runtimeListener)
     {
         FunctionRpcRelaySide side = runtimeListener ? FunctionRpcRelaySide.Runtime : FunctionRpcRelaySide.Worker;
-        await using WorkerProxyWebApplicationFactory factory = CreateFactory();
+        await using WorkerProxyWebApplicationFactory factory = CreateFactory(assignDefaultMtls: true);
         FunctionRpcRelay relay = factory.Services.GetRequiredService<FunctionRpcRelay>();
         using CancellationTokenSource timeout = new(TestTimeout);
         await using RelayClient client = CreateClient(factory, side, timeout.Token);
@@ -66,7 +68,7 @@ public partial class FunctionRpcRelayTests
     public async Task Relay_ConnectsEitherSideFirstAndForwardsBothDirections(bool runtimeConnectsFirst, bool includeHostConfiguration)
     {
         FunctionRpcRelaySide firstSide = runtimeConnectsFirst ? FunctionRpcRelaySide.Runtime : FunctionRpcRelaySide.Worker;
-        await using WorkerProxyWebApplicationFactory factory = CreateFactory();
+        await using WorkerProxyWebApplicationFactory factory = CreateFactory(assignDefaultMtls: true);
         FunctionRpcRelay relay = factory.Services.GetRequiredService<FunctionRpcRelay>();
         using CancellationTokenSource timeout = new(TestTimeout);
         StreamingMessage runtimeMessage = new()
@@ -118,7 +120,7 @@ public partial class FunctionRpcRelayTests
     [Fact]
     public async Task Relay_ConcurrentBidirectionalProducersPreservePerSideOrdering()
     {
-        await using WorkerProxyWebApplicationFactory factory = CreateFactory();
+        await using WorkerProxyWebApplicationFactory factory = CreateFactory(assignDefaultMtls: true);
         using CancellationTokenSource timeout = new(TestTimeout);
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
         await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
@@ -138,7 +140,7 @@ public partial class FunctionRpcRelayTests
     [Fact]
     public async Task Relay_MessagesQueuedBeforePeerConnectsAreDeliveredInOrder()
     {
-        await using WorkerProxyWebApplicationFactory factory = CreateFactory();
+        await using WorkerProxyWebApplicationFactory factory = CreateFactory(assignDefaultMtls: true);
         FunctionRpcRelay relay = factory.Services.GetRequiredService<FunctionRpcRelay>();
         using CancellationTokenSource timeout = new(TestTimeout);
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
@@ -164,7 +166,7 @@ public partial class FunctionRpcRelayTests
     public async Task Relay_RejectsDuplicateSideAttachment(bool duplicateRuntime)
     {
         FunctionRpcRelaySide side = duplicateRuntime ? FunctionRpcRelaySide.Runtime : FunctionRpcRelaySide.Worker;
-        await using WorkerProxyWebApplicationFactory factory = CreateFactory();
+        await using WorkerProxyWebApplicationFactory factory = CreateFactory(assignDefaultMtls: true);
         FunctionRpcRelay relay = factory.Services.GetRequiredService<FunctionRpcRelay>();
         WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
         using CancellationTokenSource timeout = new(TestTimeout);
@@ -188,12 +190,12 @@ public partial class FunctionRpcRelayTests
         await using WorkerProxyWebApplicationFactory factory = new(
             configureServices: services => services.AddSingleton<Microsoft.Extensions.Logging.ILogger<FunctionRpcRelay>>(logger));
         FunctionRpcRelay relay = factory.Services.GetRequiredService<FunctionRpcRelay>();
+        WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
+        Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(CreateWorkerAssignment()));
         using CancellationTokenSource timeout = new(TestTimeout);
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
         await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
         await ExchangeAsync(runtime, worker, "teardown", timeout.Token);
-        WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
-        Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(CreateWorkerAssignment()));
         Task<WorkerStatePollResult> poll = manager.WaitForChangeAsync(manager.State.Revision, timeout.Token);
 
         await runtime.CompleteRequestAsync(timeout.Token);
@@ -209,6 +211,7 @@ public partial class FunctionRpcRelayTests
             GrpcRpcException exception = await reconnect.WriteAndReadRejectionAsync(CreateMessage("reconnect"), timeout.Token);
 
             Assert.Equal(StatusCode.Unavailable, exception.StatusCode);
+            Assert.IsType<HttpRequestException>(exception.Status.DebugException);
         }
         finally
         {
@@ -222,7 +225,7 @@ public partial class FunctionRpcRelayTests
     [Fact]
     public async Task Relay_CallCancellationPropagatesToSibling()
     {
-        await using WorkerProxyWebApplicationFactory factory = CreateFactory();
+        await using WorkerProxyWebApplicationFactory factory = CreateFactory(assignDefaultMtls: true);
         FunctionRpcRelay relay = factory.Services.GetRequiredService<FunctionRpcRelay>();
         using CancellationTokenSource timeout = new(TestTimeout);
         using CancellationTokenSource runtimeCancellation = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
@@ -689,7 +692,7 @@ public partial class FunctionRpcRelayTests
     [Fact]
     public async Task Relay_ApplicationShutdownStopsBothStreams()
     {
-        await using WorkerProxyWebApplicationFactory factory = CreateFactory();
+        await using WorkerProxyWebApplicationFactory factory = CreateFactory(assignDefaultMtls: true);
         FunctionRpcRelay relay = factory.Services.GetRequiredService<FunctionRpcRelay>();
         using CancellationTokenSource timeout = new(TestTimeout);
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
@@ -708,7 +711,7 @@ public partial class FunctionRpcRelayTests
     [Fact]
     public async Task Relay_ConcurrentDisposalIsIdempotent()
     {
-        await using WorkerProxyWebApplicationFactory factory = CreateFactory();
+        await using WorkerProxyWebApplicationFactory factory = CreateFactory(assignDefaultMtls: true);
         FunctionRpcRelay relay = factory.Services.GetRequiredService<FunctionRpcRelay>();
         using CancellationTokenSource timeout = new(TestTimeout);
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
@@ -816,9 +819,9 @@ public partial class FunctionRpcRelayTests
         }
     }
 
-    private static WorkerProxyWebApplicationFactory CreateFactory()
+    private static WorkerProxyWebApplicationFactory CreateFactory(bool assignDefaultMtls = false)
     {
-        return new WorkerProxyWebApplicationFactory();
+        return new WorkerProxyWebApplicationFactory(assignDefaultMtls: assignDefaultMtls);
     }
 
     private static FunctionRpcRelay CreateInProcessRelay(WorkerPodStateManager? stateManager = null)
@@ -848,7 +851,11 @@ public partial class FunctionRpcRelayTests
         return CreateClient(factory.GetFunctionRpcAddress(side), cancellationToken);
     }
 
-    private static RelayClient CreateClient(Uri address, CancellationToken cancellationToken, Metadata? headers = null)
+    private static RelayClient CreateClient(
+        Uri address,
+        CancellationToken cancellationToken,
+        Metadata? headers = null,
+        MtlsCredentialData? runtimeMtls = null)
     {
         UriBuilder normalizedAddress = new(address);
         if (IPAddress.TryParse(address.Host.Trim('[', ']'), out IPAddress? ipAddress)
@@ -857,12 +864,22 @@ public partial class FunctionRpcRelayTests
             normalizedAddress.Host = IPAddress.Loopback.ToString();
         }
 
-        GrpcChannel channel = GrpcChannel.ForAddress(normalizedAddress.Uri);
+        MtlsCredentials? credentials = null;
+        GrpcChannelOptions channelOptions = new();
+        if (string.Equals(normalizedAddress.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        {
+            (SocketsHttpHandler handler, credentials) =
+                WorkerProxyMtlsTestHelper.CreateRuntimeMtlsHandler(runtimeMtls, allowAutoRedirect: false);
+            channelOptions.HttpHandler = handler;
+            channelOptions.DisposeHttpClient = true;
+        }
+
+        GrpcChannel channel = GrpcChannel.ForAddress(normalizedAddress.Uri, channelOptions);
         AsyncDuplexStreamingCall<StreamingMessage, StreamingMessage> call =
             channel.CreateCallInvoker().AsyncDuplexStreamingCall(EventStreamMethod, host: null,
                 new CallOptions(headers: headers, cancellationToken: cancellationToken));
 
-        return new RelayClient(channel, call);
+        return new RelayClient(channel, call, credentials);
     }
 
     private static StreamingMessage CreateMessage(string requestId, string? payload = null)

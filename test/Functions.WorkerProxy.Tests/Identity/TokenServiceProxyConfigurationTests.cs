@@ -155,7 +155,8 @@ public sealed class TokenServiceProxyConfigurationTests
                 "http",
                 false,
                 new Dictionary<string, string> { ["IDENTITY_HEADER"] = "assigned-secret" },
-                "/home/site/wwwroot")));
+                "/home/site/wwwroot",
+                WorkerProxyMtlsTestHelper.DefaultWorkerMtlsData)));
 
         using HttpClient client = new()
         {

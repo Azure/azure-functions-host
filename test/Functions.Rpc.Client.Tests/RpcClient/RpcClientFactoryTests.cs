@@ -6,8 +6,11 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Threading;
 using System.Threading.Tasks;
+using Azure.Functions.Mtls;
+using Azure.Functions.Mtls.Tests;
 using Grpc.Net.Client;
 using Microsoft.Azure.WebJobs.Script.Grpc.Messages;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -49,7 +52,7 @@ public class RpcClientFactoryTests
     public async Task FailedConnectionIsRemovedFromCache()
     {
         int unusedPort = GetUnusedPort();
-        Uri endpoint = new($"http://{IPAddress.Loopback}:{unusedPort}");
+        Uri endpoint = new($"https://{IPAddress.Loopback}:{unusedPort}");
         await using RpcClientFactory factory = CreateFactory();
         using CancellationTokenSource timeoutSource = new(TimeSpan.FromSeconds(1));
 
@@ -71,7 +74,7 @@ public class RpcClientFactoryTests
         }
 
         await using RpcClientFactory factory = CreateFactory(ConnectAsync);
-        Uri endpoint = new("http://localhost:5001");
+        Uri endpoint = new("https://localhost:5001");
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => factory.CreateAsync(endpoint).AsTask());
         FunctionRpc.FunctionRpcClient client = await factory.CreateAsync(endpoint);
@@ -108,7 +111,7 @@ public class RpcClientFactoryTests
         }
 
         await using RpcClientFactory factory = CreateFactory(ConnectAsync);
-        Uri endpoint = new("http://localhost:5001");
+        Uri endpoint = new("https://localhost:5001");
         using CancellationTokenSource firstSource = new();
         using CancellationTokenSource secondSource = new();
         Task<FunctionRpc.FunctionRpcClient> first = factory.CreateAsync(endpoint, firstSource.Token).AsTask();
@@ -160,7 +163,7 @@ public class RpcClientFactoryTests
         }
 
         RpcClientFactory factory = CreateFactory(ConnectAsync);
-        Task<FunctionRpc.FunctionRpcClient> creation = factory.CreateAsync(new Uri("http://localhost:5001")).AsTask();
+        Task<FunctionRpc.FunctionRpcClient> creation = factory.CreateAsync(new Uri("https://localhost:5001")).AsTask();
         await connectionStarted.Task.WaitAsync(TestTimeout);
 
         await factory.DisposeAsync();
@@ -184,18 +187,29 @@ public class RpcClientFactoryTests
     }
 
     [Fact]
-    public void HttpHandlerUsesTransportLivenessDefaults()
+    public void HttpHandlerUsesTransportLivenessAndMtlsDefaults()
     {
-        using SocketsHttpHandler handler = RpcClientFactory.CreateHttpHandler();
+        TestMtlsPair pair = TestRegionalCa.DefaultPair;
+        Assert.True(MtlsCredentials.TryLoad(
+            pair.RuntimeLeaf.CertificatePem, pair.RuntimeLeaf.PrivateKeyPem, [pair.CaCertificatePem], pair.WorkerSpiffeId,
+            out MtlsCredentials credentials, out _));
+        using (credentials)
+        {
+            using SocketsHttpHandler handler = RpcClientFactory.CreateHttpHandler(credentials);
 
-        Assert.Equal(TimeSpan.FromSeconds(5), handler.ConnectTimeout);
-        Assert.Equal(TimeSpan.FromSeconds(5), handler.KeepAlivePingDelay);
-        Assert.Equal(TimeSpan.FromSeconds(5), handler.KeepAlivePingTimeout);
-        Assert.Equal(HttpKeepAlivePingPolicy.Always, handler.KeepAlivePingPolicy);
+            Assert.Equal(TimeSpan.FromSeconds(5), handler.ConnectTimeout);
+            Assert.Equal(TimeSpan.FromSeconds(5), handler.KeepAlivePingDelay);
+            Assert.Equal(TimeSpan.FromSeconds(5), handler.KeepAlivePingTimeout);
+            Assert.Equal(HttpKeepAlivePingPolicy.Always, handler.KeepAlivePingPolicy);
+            Assert.Equal(SslProtocols.Tls13, handler.SslOptions.EnabledSslProtocols);
+            Assert.NotNull(handler.SslOptions.CertificateChainPolicy);
+            Assert.NotNull(handler.SslOptions.LocalCertificateSelectionCallback);
+            Assert.Single(handler.SslOptions.ClientCertificates);
+        }
     }
 
     [Fact]
-    public void ValidateEndpointAcceptsHttpAuthority()
+    public void ValidateEndpointAcceptsHttpsAuthority()
     {
         RpcClientFactory.ValidateEndpoint(new Uri("https://localhost:5001"));
     }
@@ -208,6 +222,7 @@ public class RpcClientFactoryTests
     }
 
     [Theory]
+    [InlineData("http://localhost:5001")]
     [InlineData("ftp://localhost")]
     [InlineData("file:///tmp/rpc.sock")]
     public void ValidateEndpointRejectsUnsupportedScheme(string endpoint)
@@ -216,9 +231,9 @@ public class RpcClientFactoryTests
     }
 
     [Theory]
-    [InlineData("http://localhost/functions")]
-    [InlineData("http://localhost?query=value")]
-    [InlineData("http://localhost#fragment")]
+    [InlineData("https://localhost/functions")]
+    [InlineData("https://localhost?query=value")]
+    [InlineData("https://localhost#fragment")]
     public void ValidateEndpointRejectsCallSpecificComponents(string endpoint)
     {
         Assert.Throws<ArgumentException>(() => RpcClientFactory.ValidateEndpoint(new Uri(endpoint)));
@@ -227,7 +242,7 @@ public class RpcClientFactoryTests
     [Fact]
     public void ValidateEndpointRejectsUserInformation()
     {
-        Uri endpoint = new UriBuilder(Uri.UriSchemeHttp, "localhost")
+        Uri endpoint = new UriBuilder(Uri.UriSchemeHttps, "localhost")
         {
             UserName = "user",
         }.Uri;
@@ -235,11 +250,14 @@ public class RpcClientFactoryTests
         Assert.Throws<ArgumentException>(() => RpcClientFactory.ValidateEndpoint(endpoint));
     }
 
+    private static RuntimeMtlsCredentialProvider CreateReadyProvider()
+        => MtlsValidationTests.CreateDefaultRuntimeProvider();
+
     private static RpcClientFactory CreateFactory()
-        => new(NullLogger<RpcClientFactory>.Instance);
+        => new(NullLogger<RpcClientFactory>.Instance, CreateReadyProvider());
 
     private static RpcClientFactory CreateFactory(Func<GrpcChannel, CancellationToken, Task> connectAsync)
-        => new(NullLogger<RpcClientFactory>.Instance, connectAsync);
+        => new(NullLogger<RpcClientFactory>.Instance, CreateReadyProvider(), connectAsync);
 
     private static int GetUnusedPort()
     {

@@ -2,6 +2,7 @@
 // Licensed under the MIT License. See License.txt in the project root for license information.
 
 using System.Threading.Tasks;
+using Azure.Functions.WorkerProxy.Authentication;
 using Azure.Functions.WorkerProxy.State;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -13,6 +14,12 @@ namespace Azure.Functions.WorkerProxy.Management;
 /// Registers worker lifecycle APIs on the management listener.
 /// </summary>
 /// <remarks>
+/// <para>
+/// Every route registered here requires an <c>x-ms-site-token</c> header: an HS256 JWT signed with this container's
+/// own <c>CONTAINER_ENCRYPTION_KEY</c>, issued by <c>https://legion.core.azurewebsites.net</c>, whose audience is this
+/// pod's name (<c>WEBSITE_POD_NAME</c>, falling back to <c>CONTAINER_NAME</c>). A missing or invalid token returns
+/// <c>401</c> with no body before the request is processed. The liveness route <c>GET /admin/instance/ready</c> is anonymous.
+/// </para>
 /// <para>
 /// Assignment and Worker startup are independent inputs: the platform may send assignment before the Worker
 /// establishes its stream. Assignment is recorded as <c>Assigned</c> until a valid <c>StartStream</c> makes it
@@ -78,14 +85,14 @@ internal static class ManagementApiEndpoints
     public static void Map(IEndpointRouteBuilder endpoints)
     {
         endpoints.MapGet("/admin/worker/ready", ManagementApiHandlers.GetWorkerReady)
-            .AddEndpointFilter(DisableResponseCaching).AllowAnonymous();
+            .AddEndpointFilter(DisableResponseCaching).RequireAuthorization(ContainerManagementAuthenticationHandler.SchemeName);
         endpoints.MapPut("/admin/worker/assignment",
             (WorkerAssignRequest request, WorkerPodStateManager manager) => ManagementApiHandlers.AssignWorker(request, manager))
-            .AllowAnonymous();
+            .RequireAuthorization(ContainerManagementAuthenticationHandler.SchemeName);
         endpoints.MapGet("/admin/worker/state", ManagementApiHandlers.GetWorkerStateAsync)
-            .AddEndpointFilter(DisableResponseCaching).AllowAnonymous();
+            .AddEndpointFilter(DisableResponseCaching).RequireAuthorization(ContainerManagementAuthenticationHandler.SchemeName);
         endpoints.MapPost("/admin/infra/instanceState", ManagementApiHandlers.PostInfraInstanceStateAsync)
-            .AddEndpointFilter(DisableResponseCaching).AllowAnonymous();
+            .AddEndpointFilter(DisableResponseCaching).RequireAuthorization(ContainerManagementAuthenticationHandler.SchemeName);
     }
 
     private static ValueTask<object?> DisableResponseCaching(EndpointFilterInvocationContext context, EndpointFilterDelegate next)
