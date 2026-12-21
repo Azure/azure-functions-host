@@ -161,6 +161,8 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
         [InlineData("Mooncake", CloudName.Mooncake)]
         [InlineData("USNat", CloudName.USNat)]
         [InlineData("USSec", CloudName.USSec)]
+        [InlineData("Bleu", CloudName.Bleu)]
+        [InlineData("Delos", CloudName.Delos)]
         public void GetCloudName_Returns_RightCloud(string cloudNameSetting, CloudName cloudName)
         {
             var testEnvironment = new TestEnvironment();
@@ -178,6 +180,8 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
         [InlineData("Mooncake", CloudConstants.MooncakeStorageSuffix)]
         [InlineData("USNat", CloudConstants.USNatStorageSuffix)]
         [InlineData("USSec", CloudConstants.USSecStorageSuffix)]
+        [InlineData("Bleu", CloudConstants.BleuStorageSuffix)]
+        [InlineData("Delos", CloudConstants.DelosStorageSuffix)]
         public void GetStorageSuffix_Returns_Suffix_Based_On_CloudType(string cloudNameSetting, string suffix)
         {
             var testEnvironment = new TestEnvironment();
@@ -193,6 +197,8 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
         [InlineData("Blackforest", CloudConstants.BlackforestVaultSuffix)]
         [InlineData("Fairfax", CloudConstants.FairfaxVaultSuffix)]
         [InlineData("Mooncake", CloudConstants.MooncakeVaultSuffix)]
+        [InlineData("Bleu", CloudConstants.BleuVaultSuffix)]
+        [InlineData("Delos", CloudConstants.DelosVaultSuffix)]
         public void GetVaultSuffix_Returns_Suffix_Based_On_CloudType(string cloudNameSetting, string suffix)
         {
             var testEnvironment = new TestEnvironment();

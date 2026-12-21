@@ -663,6 +663,10 @@ namespace Microsoft.Azure.WebJobs.Script
                     return CloudConstants.USNatStorageSuffix;
                 case CloudName.USSec:
                     return CloudConstants.USSecStorageSuffix;
+                case CloudName.Bleu:
+                    return CloudConstants.BleuStorageSuffix;
+                case CloudName.Delos:
+                    return CloudConstants.DelosStorageSuffix;
                 default:
                     return CloudConstants.AzureStorageSuffix;
             }
@@ -681,6 +685,10 @@ namespace Microsoft.Azure.WebJobs.Script
                         return CloudConstants.FairfaxVaultSuffix;
                     case CloudName.Mooncake:
                         return CloudConstants.MooncakeVaultSuffix;
+                    case CloudName.Bleu:
+                        return CloudConstants.BleuVaultSuffix;
+                    case CloudName.Delos:
+                        return CloudConstants.DelosVaultSuffix;
                     default:
                         return CloudConstants.AzureVaultSuffix;
                 }
