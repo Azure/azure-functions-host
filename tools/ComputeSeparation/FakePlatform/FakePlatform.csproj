@@ -8,4 +8,9 @@
     <IsPackable>false</IsPackable>
   </PropertyGroup>
 
+  <ItemGroup>
+    <Compile Include="..\LocalMtlsAuthority.cs" Link="LocalMtlsAuthority.cs" />
+    <Compile Include="..\ManagementToken.cs" Link="ManagementToken.cs" />
+  </ItemGroup>
+
 </Project>

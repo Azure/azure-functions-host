@@ -17,7 +17,7 @@ namespace Microsoft.Azure.WebJobs.Script.Http
 {
     internal class DefaultHttpProxyService : IHttpProxyService, IDisposable
     {
-        private readonly SocketsHttpHandler _handler;
+        private readonly HttpMessageHandler _handler;
         private readonly IHttpForwarder _httpForwarder;
         private readonly HttpMessageInvoker _messageInvoker;
         private readonly ForwarderRequestConfig _forwarderRequestConfig;
@@ -25,21 +25,33 @@ namespace Microsoft.Azure.WebJobs.Script.Http
         private readonly HttpTransformer _httpTransformer = ScriptInvocationRequestTransformer.Instance;
 
         public DefaultHttpProxyService(IHttpForwarder httpForwarder, ILogger<DefaultHttpProxyService> logger)
+            : this(httpForwarder, logger, CreateDefaultHandler())
+        {
+        }
+
+        internal DefaultHttpProxyService(
+            IHttpForwarder httpForwarder,
+            ILogger<DefaultHttpProxyService> logger,
+            HttpMessageHandler primaryHandler)
         {
             _httpForwarder = httpForwarder ?? throw new ArgumentNullException(nameof(httpForwarder));
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
-
-            _handler = new SocketsHttpHandler
-            {
-                AllowAutoRedirect = false,
-                UseCookies = false
-            };
+            _handler = primaryHandler ?? throw new ArgumentNullException(nameof(primaryHandler));
 
             _messageInvoker = new HttpMessageInvoker(new RetryProxyHandler(_handler, logger));
 
             _forwarderRequestConfig = new ForwarderRequestConfig
             {
                 ActivityTimeout = TimeSpan.FromSeconds(240)
+            };
+        }
+
+        private static SocketsHttpHandler CreateDefaultHandler()
+        {
+            return new SocketsHttpHandler
+            {
+                AllowAutoRedirect = false,
+                UseCookies = false
             };
         }
 

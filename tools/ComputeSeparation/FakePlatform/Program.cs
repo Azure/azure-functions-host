@@ -2,18 +2,18 @@
 // Licensed under the MIT License. See License.txt in the project root for license information.
 
 // Local stand-in for the platform in the compute harness. It sends the assign and link requests to the WorkerProxy and
-// Host, and receives the Host's capacity snapshots through a prototype AppServer endpoint.
+// Host, provisions ephemeral in-memory mTLS credentials for both sides, and receives the Host's capacity snapshots
+// through a prototype AppServer endpoint.
 
-using System.Buffers.Text;
-using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
+using Azure.Functions.ComputeSeparation;
 using Microsoft.Extensions.Primitives;
 
 WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
 FakePlatformOptions options = builder.Configuration.GetSection("FakePlatform").Get<FakePlatformOptions>()
     ?? throw new InvalidOperationException("The FakePlatform configuration section is required.");
 builder.Services.AddHealthChecks();
+builder.Services.AddSingleton(_ => new LocalMtlsAuthority(StampName, SiteId, AppName));
 builder.Services.AddHttpClient(HostClient, client =>
 {
     client.BaseAddress = options.HostUri;
@@ -66,7 +66,11 @@ simulate.MapGet("/host/state", () =>
 });
 
 // Called by AppHost or a developer to assign the worker pod on the WorkerProxy (PUT /admin/worker/assignment).
-simulate.MapPost("/worker/{workerProxyName}/assign", async (string workerProxyName, IHttpClientFactory clients, CancellationToken cancellationToken) =>
+simulate.MapPost("/worker/{workerProxyName}/assign", async (
+    string workerProxyName,
+    LocalMtlsAuthority mtlsAuthority,
+    IHttpClientFactory clients,
+    CancellationToken cancellationToken) =>
 {
     WorkerProxyOptions? workerProxy = Array.Find(options.WorkerProxies,
         proxy => string.Equals(proxy.Name, workerProxyName, StringComparison.Ordinal));
@@ -83,30 +87,55 @@ simulate.MapPost("/worker/{workerProxyName}/assign", async (string workerProxyNa
         environment["IDENTITY_HEADER"] = workerProxy.IdentityHeader;
     }
 
-    WorkerAssignment assignment = new("Preconfigured", AppName, "http", false, environment, string.Empty, MaxHttpConcurrency: 16,
+    WorkerAssignment assignment = new("Preconfigured", AppName, "http", false, environment, string.Empty,
+        mtlsAuthority.GetOrCreateWorkerMtls(workerProxy.Name),
+        MaxHttpConcurrency: 16,
         HttpProxyEndpoint: $"{workerProxy.HttpProxyEndpoint.Host}:{workerProxy.HttpProxyEndpoint.Port}");
-    using HttpResponseMessage response = await clients.CreateClient(workerProxy.Name)
-        .PutAsJsonAsync("/admin/worker/assignment", assignment, cancellationToken);
+    using HttpRequestMessage request = CreateWorkerProxyRequest(workerProxy, HttpMethod.Put, "/admin/worker/assignment");
+    request.Content = JsonContent.Create(assignment);
+    using HttpResponseMessage response = await clients.CreateClient(workerProxy.Name).SendAsync(request, cancellationToken);
 
     return await ToResultAsync("worker assign", response, cancellationToken);
 });
 
-// Called by a developer in the `project-placeholder-manual` profile, before the link, to assign the placeholder Host to
-// the sample app (POST /admin/instance/assign). The Host accepts with 202, then leaves placeholder mode and specializes.
-simulate.MapPost("/host/assign", async (IHttpClientFactory clients, CancellationToken cancellationToken) =>
+// Called by a developer to read the worker pod state on the WorkerProxy (GET /admin/worker/state).
+simulate.MapGet("/worker/{workerProxyName}/state", async (string workerProxyName, IHttpClientFactory clients, CancellationToken cancellationToken) =>
+{
+    WorkerProxyOptions? workerProxy = Array.Find(options.WorkerProxies,
+        proxy => string.Equals(proxy.Name, workerProxyName, StringComparison.Ordinal));
+    if (workerProxy is null)
+    {
+        Log.UnknownWorkerProxy(logger, workerProxyName);
+        return Results.NotFound($"Unknown worker proxy '{workerProxyName}'.");
+    }
+
+    using HttpRequestMessage request = CreateWorkerProxyRequest(workerProxy, HttpMethod.Get, "/admin/worker/state");
+    using HttpResponseMessage response = await clients.CreateClient(workerProxy.Name).SendAsync(request, cancellationToken);
+
+    return await ToResultAsync("worker state", response, cancellationToken);
+});
+
+// Called by AppHost or a developer, before the link, to assign the placeholder Host to the sample app
+// (POST /admin/instance/assign) with its Runtime mTLS credentials.
+simulate.MapPost("/host/assign", async (
+    LocalMtlsAuthority mtlsAuthority,
+    IHttpClientFactory clients,
+    CancellationToken cancellationToken) =>
 {
     if (options.EncryptionKey is null)
     {
-        return Results.Conflict("Host assignment requires the project-placeholder-manual profile.");
+        return Results.Conflict("Host assignment requires FakePlatform:EncryptionKey.");
     }
 
     byte[] key = Convert.FromHexString(options.EncryptionKey);
-    string context = JsonSerializer.Serialize(new HostAssignmentContext(1, AppName, []), JsonSerializerOptions.Web);
+    string context = JsonSerializer.Serialize(
+        new HostAssignmentContext(SiteId, AppName, [], mtlsAuthority.RuntimeMtls),
+        JsonSerializerOptions.Web);
     using HttpRequestMessage request = new(HttpMethod.Post, "/admin/instance/assign")
     {
-        Content = JsonContent.Create(new HostAssignmentRequest(Encrypt(key, context))),
+        Content = JsonContent.Create(new HostAssignmentRequest(LocalMtlsAuthority.EncryptAssignmentContext(key, context))),
     };
-    request.Headers.Authorization = new("Bearer", CreateAdminToken(key, options.HostContainerName));
+    request.Headers.Authorization = new("Bearer", ManagementToken.Create(key, ManagementToken.AppServiceIssuer, options.HostContainerName));
 
     using HttpResponseMessage response = await clients.CreateClient(HostClient).SendAsync(request, cancellationToken);
     return await ToResultAsync("host assign", response, cancellationToken);
@@ -143,35 +172,19 @@ async Task<IResult> ToResultAsync(string operation, HttpResponseMessage response
     return Results.Content(body, response.Content.Headers.ContentType?.ToString(), statusCode: (int)response.StatusCode);
 }
 
-// Encrypts the assignment context in the format the Host decrypts: {iv}.{ciphertext}, both base64 (AES-CBC).
-static string Encrypt(byte[] key, string value)
+// WorkerProxy authenticates management requests with a site token signed by that pod's own container key.
+static HttpRequestMessage CreateWorkerProxyRequest(WorkerProxyOptions workerProxy, HttpMethod method, string path)
 {
-    using Aes aes = Aes.Create();
-    aes.Key = key;
-    byte[] cipherText = aes.EncryptCbc(Encoding.UTF8.GetBytes(value), aes.IV);
+    HttpRequestMessage request = new(method, path);
+    request.Headers.Add(ManagementToken.HeaderName, ManagementToken.Create(
+        Convert.FromHexString(workerProxy.ContainerEncryptionKey), ManagementToken.LegionIssuer, workerProxy.PodName));
 
-    return $"{Convert.ToBase64String(aes.IV)}.{Convert.ToBase64String(cipherText)}";
-}
-
-// Creates a short-lived token the Host accepts for admin requests: a JWT signed (HS256) with the shared key.
-static string CreateAdminToken(byte[] key, string hostContainerName)
-{
-    string header = Base64Url.EncodeToString("""{"alg":"HS256","typ":"JWT"}"""u8);
-    string payload = Base64Url.EncodeToString(JsonSerializer.SerializeToUtf8Bytes(new
-    {
-        iss = "https://appservice.core.azurewebsites.net",
-        aud = hostContainerName,
-        exp = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeSeconds(),
-    }));
-    string signature = Base64Url.EncodeToString(HMACSHA256.HashData(key, Encoding.ASCII.GetBytes($"{header}.{payload}")));
-
-    return $"{header}.{payload}.{signature}";
+    return request;
 }
 
 internal partial class Program
 {
-    // The app name used for assignments, and the Host's site name (WEBSITE_SITE_NAME) in the
-    // `project-placeholder-manual` profile.
+    // The app name used for assignments and the Host's site name (WEBSITE_SITE_NAME).
     private const string AppName = "aspire-sample-app";
     private const string HostClient = "host";
 
@@ -188,7 +201,7 @@ internal partial class Program
 
         public required WorkerProxyOptions[] WorkerProxies { get; init; }
 
-        // Hex key shared with the Host (CONTAINER_ENCRYPTION_KEY); only set in placeholder profiles.
+        // Hex key shared with the Host (CONTAINER_ENCRYPTION_KEY).
         public string? EncryptionKey { get; init; }
     }
 
@@ -204,16 +217,22 @@ internal partial class Program
 
         public required string WorkerId { get; init; }
 
+        // The proxy's pod name (WEBSITE_POD_NAME) and hex CONTAINER_ENCRYPTION_KEY, which authenticate management requests.
+        public required string PodName { get; init; }
+
+        public required string ContainerEncryptionKey { get; init; }
+
         public string? IdentityHeader { get; init; }
     }
 
-    private sealed record HostAssignmentContext(int SiteId, string SiteName, Dictionary<string, string> Environment);
+    private sealed record HostAssignmentContext(int SiteId, string SiteName, Dictionary<string, string> Environment,
+        MtlsCredentialPayload WorkerMtls);
 
     private sealed record HostAssignmentRequest(string EncryptedContext);
 
     private sealed record WorkerAssignment(string StartupMode, string FunctionAppName, string FunctionGroupName,
-        bool IsAlwaysReady, Dictionary<string, string> Environment, string FunctionAppDirectory, int MaxHttpConcurrency,
-        string? HttpProxyEndpoint);
+        bool IsAlwaysReady, Dictionary<string, string> Environment, string FunctionAppDirectory, MtlsCredentialPayload Mtls,
+        int MaxHttpConcurrency, string? HttpProxyEndpoint);
 
     private sealed record WorkerLink(string WorkerGrpcEndpoint, RuntimeIdentity RuntimeIdentity);
 

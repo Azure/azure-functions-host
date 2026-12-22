@@ -4,6 +4,7 @@
 using System;
 using System.Net.Http;
 using System.Runtime.ExceptionServices;
+using System.Security.Authentication;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Azure.WebJobs.Script.Description;
@@ -55,7 +56,9 @@ namespace Microsoft.Azure.WebJobs.Script.Http
                     _logger.LogDebug("Request was canceled. Stopping retries.");
                     throw new OperationCanceledException(cancellationToken);
                 }
-                catch (HttpRequestException) when (attemptCount < MaxRetries)
+                catch (HttpRequestException ex) when (attemptCount < MaxRetries
+                    && ex.HttpRequestError is not HttpRequestError.SecureConnectionError
+                    && ex.InnerException is not AuthenticationException)
                 {
                     if (resultSource is not null && (resultSource.Task.IsFaulted || resultSource.Task.IsCanceled))
                     {

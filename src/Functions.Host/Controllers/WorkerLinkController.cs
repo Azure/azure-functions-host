@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
 using System.Threading;
@@ -223,16 +224,37 @@ public sealed partial class WorkerLinkController : Controller
         return StatusCode(statusCode, new WorkerLinkErrorResponse(new WorkerLinkError(code, detail)));
     }
 
-    // Accept only HTTP(S) authorities without credentials, non-root paths, queries, or fragments.
+    // Accept a scheme-less host:port authority (normalized to https://) or an explicit https:// authority, only when it
+    // is already canonical: scheme, host, and an explicit port, optionally followed by one '/' after an explicit scheme.
+    // Comparing the input against its parsed form rejects anything Uri would trim, unescape, collapse, or default.
     private static bool TryParseEndpoint(string? value, [NotNullWhen(true)] out Uri? endpoint)
-        => Uri.TryCreate(value, UriKind.Absolute, out endpoint) &&
-            (string.Equals(endpoint.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
-             string.Equals(endpoint.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) &&
-            !string.IsNullOrWhiteSpace(endpoint.Host) &&
-            string.IsNullOrEmpty(endpoint.UserInfo) &&
-            string.Equals(endpoint.AbsolutePath, "/", StringComparison.Ordinal) &&
-            string.IsNullOrEmpty(endpoint.Query) &&
-            string.IsNullOrEmpty(endpoint.Fragment);
+    {
+        endpoint = null;
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return false;
+        }
+
+        bool hasScheme = value.Contains("://", StringComparison.Ordinal);
+        string candidate = hasScheme ? value : $"{Uri.UriSchemeHttps}://{value}";
+        string authority = hasScheme && candidate.EndsWith('/') ? candidate[..^1] : candidate;
+        if (!Uri.TryCreate(candidate, UriKind.Absolute, out Uri? parsed)
+            || !string.Equals(parsed.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+            || parsed.Port == 0
+            || !string.Equals(
+                authority,
+                parsed.GetComponents(UriComponents.SchemeAndServer | UriComponents.StrongPort, UriFormat.UriEscaped),
+                StringComparison.OrdinalIgnoreCase)
+            || (IPAddress.TryParse(parsed.Host.Trim('[', ']'), out IPAddress? ip)
+                && (ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any))))
+        {
+            return false;
+        }
+
+        endpoint = parsed;
+
+        return true;
+    }
 
     // Stable wire codes. Tests assert the literal strings so a rename here cannot pass silently.
     private static class ErrorCodes

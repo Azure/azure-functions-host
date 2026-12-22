@@ -8,12 +8,15 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Net.Http.Json;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Azure.Core;
 using Azure.Functions.Host.Identity;
+using Azure.Functions.Mtls.Tests;
 using Azure.Functions.Rpc.Client;
+using Azure.Functions.WorkerProxy.Tests;
 using Azure.Identity;
 using Google.Protobuf;
 using Grpc.Net.Client;
@@ -557,6 +560,7 @@ public sealed class TokenServiceProxyIntegrationTests
             services.AddSingleton(Mock.Of<IHttpProxyService>());
             services.AddSingleton(Mock.Of<IMetricsLogger>());
             _services = services.BuildServiceProvider();
+            SplitComputeMtlsEndToEndTests.LoadDefaultRuntimeMtls(_services);
             Registry = _services.GetRequiredService<IWorkerChannelRegistry>();
         }
 
@@ -575,6 +579,7 @@ public sealed class TokenServiceProxyIntegrationTests
             WebApplication proxy = ProxyApplication.Build(
             [
                 "--WEBSITE_POD_NAME", "token-proxy-test",
+                "--CONTAINER_ENCRYPTION_KEY", ManagementTokenTestData.Key,
                 "--WorkerProxy:ManagementPort", "0",
                 "--WorkerProxy:RuntimeGrpcPort", "0",
                 "--WorkerProxy:WorkerGrpcPort", "0",
@@ -592,13 +597,27 @@ public sealed class TokenServiceProxyIntegrationTests
                     BaseAddress = new UriBuilder(proxy.Services.GetRequiredService<ProxyEndpoints>().GetManagementAddress())
                     {
                         Host = IPAddress.Loopback.ToString()
-                    }.Uri
+                    }.Uri,
+                    DefaultRequestHeaders = { { ManagementTokenTestData.HeaderName, ManagementTokenTestData.Create("token-proxy-test") } }
                 };
-                using StringContent assignment = new($$"""
-                    {"startupMode":"Preconfigured","functionAppName":"token-proxy-app","functionGroupName":"http","isAlwaysReady":false,
-                     "environment":{"IDENTITY_HEADER":"{{LocalSecret}}"},"functionAppDirectory":"","maxHttpConcurrency":16}
-                    """, Encoding.UTF8, "application/json");
-                using HttpResponseMessage accepted = await management.PutAsync("/admin/worker/assignment", assignment);
+                TestMtlsPair pair = TestRegionalCa.DefaultPair;
+                using HttpResponseMessage accepted = await HttpClientJsonExtensions.PutAsJsonAsync(management, "/admin/worker/assignment", new
+                {
+                    startupMode = "Preconfigured",
+                    functionAppName = "token-proxy-app",
+                    functionGroupName = "http",
+                    isAlwaysReady = false,
+                    environment = new Dictionary<string, string> { ["IDENTITY_HEADER"] = LocalSecret },
+                    functionAppDirectory = string.Empty,
+                    maxHttpConcurrency = 16,
+                    mtls = new
+                    {
+                        leafCertificatePem = pair.WorkerLeaf.CertificatePem,
+                        leafPrivateKeyPem = pair.WorkerLeaf.PrivateKeyPem,
+                        caTrustBundlePem = new[] { pair.CaCertificatePem },
+                        expectedPeerSpiffeId = pair.RuntimeSpiffeId
+                    }
+                });
                 Assert.Equal(HttpStatusCode.Created, accepted.StatusCode);
             }
             catch

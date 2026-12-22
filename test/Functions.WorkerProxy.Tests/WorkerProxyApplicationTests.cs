@@ -94,7 +94,7 @@ public class WorkerProxyApplicationTests
     [Fact]
     public async Task ManagementListener_ProtectsAdminRoutes()
     {
-        await using WorkerProxyWebApplicationFactory factory = new();
+        await using WorkerProxyWebApplicationFactory factory = new(assignDefaultMtls: true);
         using HttpClient client = factory.CreateWorkerProxyClient();
         using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(30));
 

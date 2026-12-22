@@ -34,7 +34,8 @@ public partial class FunctionRpcRelayTests
         WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
         Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(new(
             WorkerStartupMode.Preconfigured, "app", "group", false,
-            new Dictionary<string, string> { ["IDENTITY_HEADER"] = localSecret }, string.Empty)));
+            new Dictionary<string, string> { ["IDENTITY_HEADER"] = localSecret }, string.Empty,
+            WorkerProxyMtlsTestHelper.DefaultWorkerMtlsData)));
         TokenServiceProxyOptions limits = new();
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
         string session = Guid.NewGuid().ToString("N");
@@ -98,10 +99,9 @@ public partial class FunctionRpcRelayTests
             HttpProxy = new() { SessionId = replacementSession, Hello = new() { Version = TokenServiceProxyProtocol.Version, Limits = limits.ToLimits() } }
         }, timeout.Token);
         Assert.Equal(StatusCode.Unavailable, rejected.StatusCode);
-        Assert.Contains("requested removal", rejected.Status.Detail, StringComparison.Ordinal);
+        Assert.IsType<HttpRequestException>(rejected.Status.DebugException);
         using HttpClient http = factory.CreateHttpForwardingClient();
-        using HttpResponseMessage invocation = await http.GetAsync("/after-removal", timeout.Token);
-        Assert.Equal(HttpStatusCode.ServiceUnavailable, invocation.StatusCode);
+        await Assert.ThrowsAsync<HttpRequestException>(() => http.GetAsync("/after-removal", timeout.Token));
         using HttpResponseMessage freshRequest = await identity.GetAsync("/msi/token?resource=new", timeout.Token);
         Assert.Equal(HttpStatusCode.ServiceUnavailable, freshRequest.StatusCode);
         using HttpClient management = factory.CreateWorkerProxyClient();

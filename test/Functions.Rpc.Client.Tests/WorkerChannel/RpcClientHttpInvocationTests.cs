@@ -21,12 +21,12 @@ namespace Azure.Functions.Rpc.Client.Tests;
 
 public sealed class RpcClientHttpInvocationTests
 {
-    private static readonly Uri HttpEndpoint = new("http://platform-proxy:28080");
+    private static readonly Uri HttpEndpoint = new("https://platform-proxy:28080");
     private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(10);
 
     [Theory]
-    [InlineData("http://platform-proxy:28080")]
-    [InlineData("http://worker-advertised:8080")]
+    [InlineData("https://platform-proxy:28080")]
+    [InlineData("https://worker-advertised:8080")]
     public async Task InvokeAsync_UsesNegotiatedHttpCapability(string advertisedHttpUri)
     {
         Uri endpoint = new(advertisedHttpUri);
@@ -52,8 +52,8 @@ public sealed class RpcClientHttpInvocationTests
     }
 
     [Theory]
-    [InlineData(CapabilitiesUpdateStrategy.Merge, "http://replacement-advertised:8080")]
-    [InlineData(CapabilitiesUpdateStrategy.Replace, "http://replacement-advertised:8080")]
+    [InlineData(CapabilitiesUpdateStrategy.Merge, "https://replacement-advertised:8080")]
+    [InlineData(CapabilitiesUpdateStrategy.Replace, "https://replacement-advertised:8080")]
     public async Task InvokeAsync_CapabilityReloadUpdatesHttpEndpoint(CapabilitiesUpdateStrategy strategy, string advertisedHttpUri)
     {
         Uri endpoint = new(advertisedHttpUri);

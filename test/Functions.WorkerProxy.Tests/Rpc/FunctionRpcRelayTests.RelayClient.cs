@@ -19,12 +19,14 @@ public partial class FunctionRpcRelayTests
     {
         private readonly GrpcChannel _channel;
         private readonly AsyncDuplexStreamingCall<StreamingMessage, StreamingMessage> _call;
+        private readonly IDisposable? _ownedResource;
         private int _disposed;
 
-        public RelayClient(GrpcChannel channel, AsyncDuplexStreamingCall<StreamingMessage, StreamingMessage> call)
+        public RelayClient(GrpcChannel channel, AsyncDuplexStreamingCall<StreamingMessage, StreamingMessage> call, IDisposable? ownedResource = null)
         {
             _channel = channel;
             _call = call;
+            _ownedResource = ownedResource;
         }
 
         public async Task WriteAsync(StreamingMessage message, CancellationToken cancellationToken)
@@ -113,6 +115,7 @@ public partial class FunctionRpcRelayTests
             {
                 _call.Dispose();
                 _channel.Dispose();
+                _ownedResource?.Dispose();
             }
 
             return ValueTask.CompletedTask;

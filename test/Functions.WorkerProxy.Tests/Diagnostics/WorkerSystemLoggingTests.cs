@@ -411,10 +411,10 @@ public partial class WorkerSystemLoggingTests
             Assert.True(manager.OnWorkerAttached(7));
             Assert.True(manager.OnWorkerStartStream(7, "worker-id"));
             using StringContent content = new(
-                """
-                {"startupMode":"Preconfigured","functionAppName":"test-app","functionGroupName":"test-group","isAlwaysReady":false,
-                 "environment":{},"functionAppDirectory":""}
-                """,
+                WorkerProxyMtlsTestHelper.WithDefaultMtls("""
+                    {"startupMode":"Preconfigured","functionAppName":"test-app","functionGroupName":"test-group","isAlwaysReady":false,
+                     "environment":{},"functionAppDirectory":""}
+                    """),
                 Encoding.UTF8, "application/json");
 
             using HttpResponseMessage response = await client.PutAsync("/admin/worker/assignment", content);
@@ -482,7 +482,8 @@ public partial class WorkerSystemLoggingTests
                     FunctionGroupName = "test-group",
                     IsAlwaysReady = false,
                     Environment = [],
-                    FunctionAppDirectory = string.Empty
+                    FunctionAppDirectory = string.Empty,
+                    Mtls = WorkerProxyMtlsTestHelper.DefaultWorkerMtlsRequest
                 },
                 WorkerProxyJsonContext.Default.WorkerAssignRequest);
         }

@@ -3,6 +3,7 @@
 
 using System;
 using System.Net.Http;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
 using Yarp.ReverseProxy.Forwarder;
@@ -36,12 +37,29 @@ internal sealed class WorkerHttpForwarder(
         ArgumentNullException.ThrowIfNull(destination);
 
         return await httpForwarder.SendAsync(
-            context, destination.AbsoluteUri, _invoker, RequestConfig, HttpTransformer.Default);
+            context, destination.AbsoluteUri, _invoker, RequestConfig, WorkerHttpRequestTransformer.Instance);
     }
 
     /// <inheritdoc />
     public void Dispose()
     {
         _invoker.Dispose();
+    }
+
+    private sealed class WorkerHttpRequestTransformer : HttpTransformer
+    {
+        private const string SiteTokenHeaderName = "x-ms-site-token";
+
+        public static WorkerHttpRequestTransformer Instance { get; } = new();
+
+        public override async ValueTask TransformRequestAsync(
+            HttpContext httpContext,
+            HttpRequestMessage proxyRequest,
+            string destinationPrefix,
+            CancellationToken cancellationToken)
+        {
+            await Default.TransformRequestAsync(httpContext, proxyRequest, destinationPrefix, cancellationToken);
+            proxyRequest.Headers.Remove(SiteTokenHeaderName);
+        }
     }
 }

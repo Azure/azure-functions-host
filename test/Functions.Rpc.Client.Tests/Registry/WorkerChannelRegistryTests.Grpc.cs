@@ -7,6 +7,7 @@ using System;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Azure.Functions.Mtls.Tests;
 using Microsoft.Azure.WebJobs.Script;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -31,7 +32,7 @@ public sealed partial class WorkerChannelRegistryTests
         using var timeout = new CancellationTokenSource(GrpcTestTimeout);
         await using FakeWorkerProxyGrpcServer server = await FakeWorkerProxyGrpcServer.StartAsync(timeout.Token);
         var worker = server.AddPendingWorker(GrpcWorkerId);
-        await using RpcClientFactory clientFactory = new(NullLogger<RpcClientFactory>.Instance);
+        await using RpcClientFactory clientFactory = CreateGrpcClientFactory();
         await using WorkerChannelRegistry registry = CreateGrpcRegistry(clientFactory);
 
         Task<WorkerLinkResult> original = registry.LinkAsync(GrpcWorkerId, server.Endpoint, null, timeout.Token);
@@ -72,7 +73,7 @@ public sealed partial class WorkerChannelRegistryTests
         FakeWorkerProxyGrpcServer secondServer = shareEndpoint ? firstServer : otherEndpoint;
         var firstWorker = firstServer.AddPendingWorker(GrpcWorkerId);
         var secondWorker = secondServer.AddPendingWorker(secondWorkerId);
-        await using RpcClientFactory clientFactory = new(NullLogger<RpcClientFactory>.Instance);
+        await using RpcClientFactory clientFactory = CreateGrpcClientFactory();
         await using WorkerChannelRegistry registry = CreateGrpcRegistry(clientFactory);
 
         Task<WorkerLinkResult> first = registry.LinkAsync(GrpcWorkerId, firstServer.Endpoint, null, timeout.Token);
@@ -111,7 +112,7 @@ public sealed partial class WorkerChannelRegistryTests
         using var timeout = new CancellationTokenSource(GrpcTestTimeout);
         await using FakeWorkerProxyGrpcServer server = await FakeWorkerProxyGrpcServer.StartAsync(timeout.Token);
         var worker = server.AddPendingWorker(GrpcWorkerId);
-        await using RpcClientFactory clientFactory = new(NullLogger<RpcClientFactory>.Instance);
+        await using RpcClientFactory clientFactory = CreateGrpcClientFactory();
         await using WorkerChannelRegistry registry = CreateGrpcRegistry(clientFactory);
 
         Task<WorkerLinkResult> original = registry.LinkAsync(GrpcWorkerId, server.Endpoint, null, timeout.Token);
@@ -138,20 +139,24 @@ public sealed partial class WorkerChannelRegistryTests
         Assert.Equal(2, server.StreamCount);
     }
 
-    [Fact]
-    public async Task LinkAsync_GrpcInvalidHttpUri_FailsInitializationAndAllowsRetry()
+    [Theory]
+    [InlineData("not-an-absolute-uri")]
+    [InlineData("http://worker-proxy:28080")]
+    public async Task LinkAsync_GrpcInvalidHttpUri_FailsInitializationAndAllowsRetry(string invalidHttpUri)
     {
         using var timeout = new CancellationTokenSource(GrpcTestTimeout);
         await using FakeWorkerProxyGrpcServer server = await FakeWorkerProxyGrpcServer.StartAsync(timeout.Token);
-        var worker = server.AddWorker(GrpcWorkerId, httpUri: "not-an-absolute-uri");
-        await using RpcClientFactory clientFactory = new(NullLogger<RpcClientFactory>.Instance);
+        var worker = server.AddWorker(GrpcWorkerId, httpUri: invalidHttpUri);
+        await using RpcClientFactory clientFactory = CreateGrpcClientFactory();
         await using WorkerChannelRegistry registry = CreateGrpcRegistry(clientFactory);
 
-        await Assert.ThrowsAsync<UriFormatException>(() => registry.LinkAsync(GrpcWorkerId, server.Endpoint, null, timeout.Token));
+        WorkerLinkException failure = await Assert.ThrowsAsync<WorkerLinkException>(
+            () => registry.LinkAsync(GrpcWorkerId, server.Endpoint, null, timeout.Token));
+        Assert.Equal(WorkerLinkFailureReason.Unavailable, failure.Reason);
 
         Assert.Empty(registry.GetInitializedChannels());
         await worker.Disconnected.WaitAsync(timeout.Token);
-        server.AddWorker(GrpcWorkerId, httpUri: "http://worker-proxy:28080");
+        server.AddWorker(GrpcWorkerId, httpUri: "https://worker-proxy:28080");
         WorkerLinkResult linked = await registry.LinkAsync(GrpcWorkerId, server.Endpoint, null, timeout.Token);
         Assert.True(linked.IsNewLink);
         Assert.Same(linked.Channel, Assert.Single(registry.GetInitializedChannels()));
@@ -165,7 +170,7 @@ public sealed partial class WorkerChannelRegistryTests
         await using FakeWorkerProxyGrpcServer server = await FakeWorkerProxyGrpcServer.StartAsync(timeout.Token);
         await using FakeWorkerProxyGrpcServer otherEndpoint = await FakeWorkerProxyGrpcServer.StartAsync(timeout.Token);
         var worker = server.AddPendingWorker(GrpcWorkerId);
-        await using RpcClientFactory clientFactory = new(NullLogger<RpcClientFactory>.Instance);
+        await using RpcClientFactory clientFactory = CreateGrpcClientFactory();
         await using WorkerChannelRegistry registry = CreateGrpcRegistry(clientFactory);
 
         Task<WorkerLinkResult> original = registry.LinkAsync(GrpcWorkerId, server.Endpoint, null, timeout.Token);
@@ -197,7 +202,7 @@ public sealed partial class WorkerChannelRegistryTests
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
         await using FakeWorkerProxyGrpcServer server = await FakeWorkerProxyGrpcServer.StartAsync(timeout.Token);
         var worker = server.AddPendingWorker(GrpcWorkerId);
-        await using RpcClientFactory clientFactory = new(NullLogger<RpcClientFactory>.Instance);
+        await using RpcClientFactory clientFactory = CreateGrpcClientFactory();
         await using WorkerChannelRegistry registry = CreateGrpcRegistry(clientFactory);
 
         Task<WorkerLinkResult> original = registry.LinkAsync(GrpcWorkerId, server.Endpoint, null, cancellation.Token);
@@ -222,7 +227,7 @@ public sealed partial class WorkerChannelRegistryTests
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
         await using FakeWorkerProxyGrpcServer server = await FakeWorkerProxyGrpcServer.StartAsync(timeout.Token);
         var worker = server.AddPendingWorker(GrpcWorkerId);
-        await using RpcClientFactory clientFactory = new(NullLogger<RpcClientFactory>.Instance);
+        await using RpcClientFactory clientFactory = CreateGrpcClientFactory();
         await using WorkerChannelRegistry registry = CreateGrpcRegistry(clientFactory);
 
         Task<WorkerLinkResult> original = registry.LinkAsync(GrpcWorkerId, server.Endpoint, null, timeout.Token);
@@ -247,7 +252,7 @@ public sealed partial class WorkerChannelRegistryTests
         using var timeout = new CancellationTokenSource(GrpcTestTimeout);
         await using FakeWorkerProxyGrpcServer server = await FakeWorkerProxyGrpcServer.StartAsync(timeout.Token);
         var worker = server.AddPendingWorker(GrpcWorkerId);
-        await using RpcClientFactory clientFactory = new(NullLogger<RpcClientFactory>.Instance);
+        await using RpcClientFactory clientFactory = CreateGrpcClientFactory();
         await using WorkerChannelRegistry registry = CreateGrpcRegistry(clientFactory, TimeSpan.FromSeconds(2));
 
         Task<WorkerLinkResult> original = registry.LinkAsync(GrpcWorkerId, server.Endpoint, null, timeout.Token);
@@ -272,6 +277,9 @@ public sealed partial class WorkerChannelRegistryTests
         Assert.Same(linked.Channel, replay.Channel);
         Assert.Equal(2, server.StreamCount);
     }
+
+    private static RpcClientFactory CreateGrpcClientFactory()
+        => new(NullLogger<RpcClientFactory>.Instance, MtlsValidationTests.CreateDefaultRuntimeProvider());
 
     private static WorkerChannelRegistry CreateGrpcRegistry(RpcClientFactory clientFactory, TimeSpan? linkTimeout = null)
     {

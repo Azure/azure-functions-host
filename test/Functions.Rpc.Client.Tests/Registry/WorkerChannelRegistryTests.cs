@@ -157,9 +157,10 @@ public sealed partial class WorkerChannelRegistryTests
 
     [Theory]
     [InlineData("relative/path")]
+    [InlineData("http://worker-proxy:50053")]
     [InlineData("ftp://worker-proxy:28080")]
-    [InlineData("http://worker-proxy:28080/path")]
-    [InlineData("http://worker-proxy:28080?query=value")]
+    [InlineData("https://worker-proxy:28080/path")]
+    [InlineData("https://worker-proxy:28080?query=value")]
     public async Task LinkAsync_InvalidGrpcEndpointDoesNotConnect(string endpoint)
     {
         RegistryHarness harness = new();
@@ -205,9 +206,8 @@ public sealed partial class WorkerChannelRegistryTests
         => Assert.Throws<ArgumentOutOfRangeException>(() => new RegistryHarness(TimeSpan.FromMilliseconds(milliseconds)));
 
     [Theory]
-    [InlineData("http://worker:50053", "http://worker:50053")]
-    [InlineData("http://worker-proxy:28080", "http://worker-proxy:28080/")]
-    [InlineData("http://worker-proxy", "HTTP://WORKER-PROXY:80/")]
+    [InlineData("https://worker:50053", "https://worker:50053")]
+    [InlineData("https://worker-proxy:28080", "https://worker-proxy:28080/")]
     [InlineData("https://worker-proxy", "HTTPS://WORKER-PROXY:443/")]
     public async Task LinkAsync_ConcurrentAndCompletedReplayShareInitialization(string endpoint, string retryEndpoint)
     {
@@ -291,9 +291,8 @@ public sealed partial class WorkerChannelRegistryTests
     }
 
     [Theory]
-    [InlineData("http://worker-proxy:28080", "http://other-proxy:28080")]
-    [InlineData("http://worker-proxy:28080", "https://worker-proxy:28080")]
-    [InlineData("http://worker-proxy:28080", "http://worker-proxy:28081")]
+    [InlineData("https://worker-proxy:28080", "https://other-proxy:28080")]
+    [InlineData("https://worker-proxy:28080", "https://worker-proxy:28081")]
     public async Task LinkAsync_ConflictingGrpcEndpointIsRejectedWhilePendingReadyAndTerminal(string endpoint, string retryEndpoint)
     {
         RegistryHarness harness = new();
@@ -396,8 +395,8 @@ public sealed partial class WorkerChannelRegistryTests
     }
 
     [Theory]
-    [InlineData("http://worker-proxy:28080", "http://worker-proxy:28080")]
-    [InlineData("http://worker-proxy:28080", "http://other-proxy:28080")]
+    [InlineData("https://worker-proxy:28080", "https://worker-proxy:28080")]
+    [InlineData("https://worker-proxy:28080", "https://other-proxy:28080")]
     public async Task LinkAsync_FailedHandshakeCleansBeforeRetry(string endpoint, string retryEndpoint)
     {
         RegistryHarness harness = new();
@@ -2210,7 +2209,7 @@ public sealed partial class WorkerChannelRegistryTests
         => (await registry.LinkAsync(workerId, CreateEndpoint(workerId)).ConfigureAwait(false)).Channel;
 
     private static Uri CreateEndpoint(string workerId)
-        => new($"http://{workerId}.test:5000");
+        => new($"https://{workerId}.test:5000");
 
     private static FunctionMetadata CreateFunction(string name)
         => new()
@@ -2244,7 +2243,7 @@ public sealed partial class WorkerChannelRegistryTests
         }
     }
 
-    private static RpcClientWorkerChannelFactory CreateRealChannelFactory(
+    internal static RpcClientWorkerChannelFactory CreateRealChannelFactory(
         IMetricsLogger metricsLogger = null,
         IEnvironment environment = null,
         ISharedMemoryManager sharedMemoryManager = null,

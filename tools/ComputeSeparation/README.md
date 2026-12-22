@@ -23,12 +23,12 @@ Open `Azure.Functions.Host.slnx`, set `ComputeSeparation.AppHost` as the startup
 | Profile | Runs locally |
 | --- | --- |
 | `project` | The Host, WorkerProxy, sample worker, and a fake platform as .NET projects for managed C# debugging, plus an Azurite container. |
-| `project-identity` | The real Host, WorkerProxy, and worker plus a separate mock HTTP Token Service. The worker acquires a token before opening its worker connection; Host linking proceeds independently of assignment. |
-| `project-placeholder-manual` | Same as `project`, but the Host starts in placeholder mode, nothing is assigned or linked automatically, and ports are pinned for `compute-separation.http`. See [Placeholder mode](#placeholder-mode). |
+| `project-identity` | The real Host, WorkerProxy, and worker plus a separate mock HTTP Token Service. The worker acquires a token before opening its worker connection; WorkerProxy assignment and Host specialization deliver mTLS credentials before linking so pre-`StartStream` token requests succeed over `:50053`. |
+| `project-placeholder-manual` | Same as `project`, except nothing is assigned or linked automatically, and ports are pinned for `compute-separation.http`. See [Placeholder mode](#placeholder-mode). |
 | `project-placeholder-manual-multiple-workers` | One placeholder Host, two WorkerProxies, two sample workers, and one fake platform. Assign and link each worker by name to test adding capacity after Host startup. |
 | `container` | A ReadyToRun Host, Native AOT WorkerProxy, ReadyToRun sample worker, and Azurite in Linux containers. |
 
-`project`, `project-identity`, and `container` link the worker automatically. `project` and `container` assign the worker pod first: AppHost sends both calls through the fake platform in `project`, and calls the WorkerProxy and Host directly in `container`. The identity profile starts linking while assignment waits for the worker, avoiding a circular wait on startup token acquisition. Every profile starts an Aspire dashboard. Container images are built from the current worktree; the first build can take several minutes. Nothing is published or deployed remotely.
+`project`, `project-identity`, and `container` assign the WorkerProxy pod (`mtls`), specialize the placeholder Host (`workerMtls`), and link the worker over TLS 1.3 mTLS (`https://`) automatically: AppHost sends all three calls through the fake platform in `project` and `project-identity`, and calls the WorkerProxy and Host directly in `container`. Both `FakePlatform` and `AppHost` mint an ephemeral in-memory local CA per run. Because WorkerProxy accepts assignment before the customer worker sends `StartStream`, `project-identity` assigns WorkerProxy (`mtls` + `IDENTITY_HEADER`) and specializes the Host before linking so startup token acquisition succeeds over mTLS `:50053`. Every profile starts an Aspire dashboard. Container images are built from the current worktree; the first build can take several minutes. Nothing is published or deployed remotely.
 
 The equivalent command-line launches are:
 
@@ -192,6 +192,12 @@ early stop do not satisfy acceptance. Only this run's resources are cleaned up; 
 WorkerProxy uses `WEBSITE_POD_NAME`, falling back to `CONTAINER_NAME`, for pod identity.
 AppHost supplies `WEBSITE_POD_NAME` locally from `ComputeSeparation:PodName`.
 
+AppHost also generates a random `CONTAINER_ENCRYPTION_KEY` for each WorkerProxy on every run. WorkerProxy management routes
+require an `x-ms-site-token` JWT signed with that key, issued by `https://legion.core.azurewebsites.net`, with the proxy's pod
+name as its audience. The fake platform, and AppHost's direct assignment in container mode, sign each WorkerProxy request
+that way, as the platform does. Requests sent directly to a WorkerProxy management route without that token return `401`;
+only `GET /admin/instance/ready` is anonymous.
+
 In project mode, the `fake-platform` resource is a local stand-in for the platform. It sends the assign and link requests to the WorkerProxy and Host, and receives Host state through a prototype AppServer endpoint.
 
 Open the `fake-platform` console logs in the dashboard to watch the assign and link calls in order. The fake is not wired in container mode.
@@ -212,11 +218,9 @@ rather than advertising the worker's local address. The effective worker destina
 from the mapped proxy endpoint to prevent a forwarding loop.
 
 Roll out assignment producers together with this WorkerProxy version: each platform must send the mapped authority
-for HTTP workers before initialization completes. Older producers that rely on the startup setting are not compatible with this
-HTTP initialization flow. Most local profiles assign before linking. In `project-identity`, linking opens the runtime
-transport early for token acquisition; WorkerProxy holds a successful HTTP initialization response until assignment
-is accepted, without blocking runtime token traffic or worker EOF detection. Messages behind initialization remain
-ordered; worker request-stream completion terminates the session and cancels that wait, even without call cancellation.
+for HTTP workers and `mtls` credentials before linking. Older producers that rely on the startup setting or omit `mtls` are not compatible with this
+flow. All local profiles assign WorkerProxy (`mtls`) and specialize the Host (`workerMtls`) before linking over TLS 1.3 mTLS (`https://`).
+In `project-identity`, WorkerProxy accepts assignment before the customer worker connects so early token acquisition runs over the mTLS `:50053` stream before `StartStream`.
 Placeholder assignment tokens use the configured Host container name as their audience, matching Host placeholder authentication.
 
 ## Host state publication (prototype)
@@ -276,12 +280,12 @@ The happy path, in order:
 
 | Step | Endpoint on | Caller | Request | Purpose |
 | --- | --- | --- | --- | --- |
-| 1 | WorkerProxy | Platform | `PUT /admin/worker/assignment` | Assigns the pod once its worker has connected. |
-| 2 | Host | Platform | `POST /admin/instance/assign` | Assigns the placeholder Host to the app, which then specializes. Not sent in `project`, whose Host starts already specialized. |
-| 3 | Host | Platform | `PUT /admin/workers/{workerId}` | Links the worker through the WorkerProxy runtime gRPC endpoint. The body must include `runtimeIdentity`; the harness sends local values with the Host container name as its pod name. |
-| 4 | Host | Client | `GET /api/hello` | Invokes the function through Host -> WorkerProxy -> worker. |
+| 1 | WorkerProxy | Platform | `PUT /admin/worker/assignment` | Assigns the pod and delivers its local-CA `mtls` credentials (accepted before or after worker `StartStream`). |
+| 2 | Host | Platform | `POST /admin/instance/assign` | Assigns the placeholder Host to the app and delivers its `workerMtls` credentials, which then specializes the Host. |
+| 3 | Host | Platform | `PUT /admin/workers/{workerId}` | Links the worker through the WorkerProxy `https://` runtime gRPC endpoint. The body must include `runtimeIdentity`; the harness sends local values with the Host container name as its pod name. |
+| 4 | Host | Client | `GET /api/hello` | Invokes the function through Host -> WorkerProxy -> worker over TLS 1.3 mTLS (`:50053` and `:28080`). |
 
-`GET /admin/worker/state` on the WorkerProxy reports the pod state at any time. The `project` profile sends steps 1 and 3 through the fake platform automatically; `project-placeholder-manual` leaves steps 1 to 3 to you.
+`GET /admin/worker/state` on the WorkerProxy reports the pod state at any time; send it through the fake platform's `GET /simulate/worker/{workerProxyName}/state` so it carries the site token. The `project` and `project-identity` profiles send steps 1 to 3 through the fake platform automatically; `project-placeholder-manual` leaves steps 1 to 3 to you.
 
 ### Test-only
 
@@ -290,6 +294,7 @@ Simulation routes live under `/simulate`, so they are never confused with the re
 | Endpoint on | Request | Effect |
 | --- | --- | --- |
 | Fake platform | `POST /simulate/worker/{workerProxyName}/assign` | Sends step 1 to the named WorkerProxy and returns its response. |
+| Fake platform | `GET /simulate/worker/{workerProxyName}/state` | Reads the named WorkerProxy's `GET /admin/worker/state` and returns its response. |
 | Fake platform | `POST /simulate/host/assign` | Sends step 2 to the Host and returns its response; see [Placeholder mode](#placeholder-mode). |
 | Fake platform | `POST /simulate/worker/{workerProxyName}/link` | Sends step 3 to the Host using the named proxy's worker ID and runtime gRPC endpoint. |
 | Fake platform | `GET /simulate/host/state` | Reads the latest prototype Host state publication, or returns `204` before one arrives. |
@@ -332,9 +337,9 @@ POST http://localhost:7060/simulate/worker/worker-proxy-2/link
 
 ## Placeholder mode
 
-`project-placeholder-manual` runs the Host the way it starts before it is assigned to an app: in placeholder mode (`WEBSITE_PLACEHOLDER_MODE=1`), with placeholder content, until it is assigned. It exercises how the Host behaves when specialization and the worker link overlap.
+All profiles start the Host the way it starts before it is assigned to an app: in placeholder mode (`WEBSITE_PLACEHOLDER_MODE=1`), with placeholder content, until it is assigned with `workerMtls`. `project-placeholder-manual` turns off automatic assignment/linking so you can step through how the Host behaves when specialization and the worker link overlap.
 
-AppHost generates a random key for each run and gives it to both the Host and the fake platform. The fake platform uses it to authenticate and encrypt its `POST /admin/instance/assign` request, as the Host expects. The Host answers `202`, leaves placeholder mode, and specializes on its next request. Specialization reloads configuration without waiting for a linked worker or restarting a ScriptHost. Linking the first worker starts the ScriptHost independently.
+AppHost generates a random encryption key for each run and gives it to both the Host and the fake platform (or `HostLinkService` in container mode). The fake platform mints an ephemeral in-memory local CA and uses the key to authenticate and encrypt its `POST /admin/instance/assign` request containing `workerMtls`, as the Host expects. The Host answers `202`, loads `workerMtls`, leaves placeholder mode, and specializes. Specialization reloads configuration without waiting for a linked worker or restarting a ScriptHost. Linking the first worker awaits `workerMtls` readiness and starts the ScriptHost independently.
 
 ## Container behavior
 
@@ -347,7 +352,7 @@ The dashboard has two independent resources, each backed by its own Compose proj
 
 Stopping `worker-pod-1` removes only that pod's containers, leaving the same Host and network running. Stopping `runtime` stops the Host but keeps the network until AppHost shutdown. A small adapter runs these Compose groups because Aspire's native containers do not support the Proxy/worker shared-network arrangement.
 
-`worker-pod.compose.yaml` is reusable for additional pods: each needs its own Compose project, Proxy alias, pod name (`WORKER_POD_NAME`, passed to WorkerProxy as `WEBSITE_POD_NAME`), worker/request identities, and management port, while joining the runtime's network. These values are visible in the resource environments. Aspire does not currently create additional container pods automatically; use the multiple-worker project profile above for the manual late-link flow.
+`worker-pod.compose.yaml` is reusable for additional pods: each needs its own Compose project, Proxy alias, pod name (`WORKER_POD_NAME`, passed to WorkerProxy as `WEBSITE_POD_NAME`), container key (`WORKER_PROXY_CONTAINER_KEY`, passed as `CONTAINER_ENCRYPTION_KEY`), worker/request identities, and management port, while joining the runtime's network. These values are visible in the resource environments. Aspire does not currently create additional container pods automatically; use the multiple-worker project profile above for the manual late-link flow.
 
 Stop AppHost to stop the local run; normal shutdown removes worker pods before the runtime and its network. If AppHost is forcibly terminated, remove its `functions-aspire-...` groups in Docker Desktop. Relinking restarted workers is not automated; start a new AppHost session for another end-to-end run.
 
@@ -359,7 +364,7 @@ The Host and WorkerProxy can forward managed-identity HTTP requests over the exi
 
 See [Token Service proxy configuration](../../src/Functions.WorkerProxy/README.md) for the required Host, WorkerProxy, and customer environment variables, configuration examples, limits, and failure behavior. The bridge is disabled by default; the `project-identity` profile below supplies its development-only settings automatically.
 
-Host linking can proceed independently of WorkerProxy assignment; the manual harness's assign-before-link sequence is not a platform requirement. Customer-only restarts do not imply a new per-pod credential or a WorkerProxy restart.
+WorkerProxy accepts assignment (`mtls` + `IDENTITY_HEADER`) before the customer worker connects, so `project-identity` assigns WorkerProxy and specializes the Host before linking to satisfy mTLS on `:50053` while still permitting pre-`StartStream` token acquisition. Customer-only restarts do not imply a new per-pod credential or a WorkerProxy restart.
 
 ### Debug the complete first-start flow
 

@@ -21,6 +21,7 @@
     <PackageReference Include="Grpc.Core.Api" VersionOverride="2.76.0" />
     <PackageReference Include="Grpc.Net.Client" VersionOverride="2.76.0" />
     <PackageReference Include="Grpc.Tools" VersionOverride="2.76.0" PrivateAssets="all" />
+    <PackageReference Include="Microsoft.IdentityModel.JsonWebTokens" />
     <PackageReference Include="OpenTelemetry.Extensions.Hosting" />
     <PackageReference Include="Yarp.ReverseProxy" VersionOverride="2.3.0" />
   </ItemGroup>
@@ -31,6 +32,7 @@
     <InternalsVisibleTo Include="Azure.Functions.Host.Tests" />
     <Compile Include="..\WebJobs.Script.Grpc\TokenServiceProxy\*.cs" Link="TokenServiceProxy\%(Filename)%(Extension)" />
     <Compile Include="..\WebJobs.Script.Grpc\Transport\TrackedMessageWriter.cs" Link="Transport\TrackedMessageWriter.cs" />
+    <Compile Include="..\Functions.Rpc.Client\Mtls\Shared\*.cs" Link="Mtls\%(Filename)%(Extension)" />
   </ItemGroup>
 
   <ItemGroup>
