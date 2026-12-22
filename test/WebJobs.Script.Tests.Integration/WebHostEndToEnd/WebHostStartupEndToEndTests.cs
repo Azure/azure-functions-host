@@ -104,6 +104,20 @@ public class WebHostStartupEndToEndTests
     }
 
     [Fact]
+    public async Task StartAsync_OutsideLinuxConsumption_DoesNotCreateEasyAuthOptions()
+    {
+        bool optionsCreated = false;
+        var builder = CreateHostBuilder(new TestLoggerProvider(), "FunctionExecutionContext")
+            .ConfigureScriptHostServices(services => services.PostConfigure<HostEasyAuthOptions>(_ => optionsCreated = true));
+
+        using var host = builder.Build();
+        await host.StartAsync();
+
+        Assert.Equal(ScriptHostState.Running, host.Services.GetRequiredService<IScriptHostManager>().State);
+        Assert.False(optionsCreated);
+    }
+
+    [Fact]
     public void CreateHostBuilder_ConfiguresActivityTrackingOptions()
     {
         using var host = Program.CreateHostBuilder(args: null).Build();

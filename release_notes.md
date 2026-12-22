@@ -9,3 +9,4 @@
 - Update Java Worker Version to [2.19.6](https://github.com/Azure/azure-functions-java-worker/releases/tag/2.19.6)
 - Install extension bundles atomically with a completion marker and repair incomplete downloaded bundles (#11326)
 - Update `Microsoft.AspNetCore.Mvc.NewtonsoftJson` and `Microsoft.AspNetCore.JsonPatch` from `10.0.0` to `10.0.16` (#12270)
+- Log Easy Auth enablement (`SiteAuthEnabled`) in host startup options logs (#10687)

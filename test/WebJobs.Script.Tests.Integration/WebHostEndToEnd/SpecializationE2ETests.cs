@@ -9,6 +9,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Runtime;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Azure.Storage.Blobs;
@@ -395,6 +396,60 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
                 Assert.DoesNotContain(capturedSetTriggersBodies, body =>
                     body.IndexOf(WarmUpConstants.FunctionName, StringComparison.OrdinalIgnoreCase) >= 0);
             }
+        }
+
+        [Fact]
+        public async Task Specialization_LogsUpdatedEasyAuthOptionsBeforeFirstRequest()
+        {
+            _environment.SetEnvironmentVariable(EnvironmentSettingNames.ContainerName, "testContainer");
+            _environment.SetEnvironmentVariable(EnvironmentSettingNames.EasyAuthEnabled, "false");
+            _scriptHostLoggerProvider = new TestLoggerProvider();
+
+            var builder = CreateStandbyHostBuilder(_loggerProvider, "FunctionExecutionContext");
+            await using var host = new StoppableHost(builder.Build());
+            await host.Inner.StartAsync();
+            await AssertEasyAuthOptionsLoggedAsync(_scriptHostLoggerProvider, expected: false);
+
+            _scriptHostLoggerProvider = new TestLoggerProvider();
+            _environment.SetEnvironmentVariable(EnvironmentSettingNames.EasyAuthEnabled, "1");
+            _environment.SetEnvironmentVariable(EnvironmentSettingNames.AzureWebsiteContainerReady, "1");
+            _environment.SetEnvironmentVariable(EnvironmentSettingNames.AzureWebsitePlaceholderMode, "0");
+            await host.Services.GetRequiredService<IStandbyManager>().SpecializeHostAsync();
+
+            await AssertEasyAuthOptionsLoggedAsync(_scriptHostLoggerProvider, expected: true);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task StartAsync_LogsEasyAuthOptionsBeforeFirstRequest(bool enabled)
+        {
+            _environment.SetEnvironmentVariable(EnvironmentSettingNames.ContainerName, "testContainer");
+            _environment.SetEnvironmentVariable(EnvironmentSettingNames.EasyAuthEnabled, enabled.ToString());
+            _environment.SetEnvironmentVariable(EnvironmentSettingNames.AzureWebsiteContainerReady, "1");
+            _environment.SetEnvironmentVariable(EnvironmentSettingNames.AzureWebsitePlaceholderMode, "0");
+            _scriptHostLoggerProvider = new TestLoggerProvider();
+
+            var builder = CreateStandbyHostBuilder(_loggerProvider, "FunctionExecutionContext");
+            await using var host = new StoppableHost(builder.Build());
+            await host.Inner.StartAsync();
+
+            await AssertEasyAuthOptionsLoggedAsync(_scriptHostLoggerProvider, enabled);
+        }
+
+        private static async Task AssertEasyAuthOptionsLoggedAsync(TestLoggerProvider logger, bool expected)
+        {
+            const string optionsCategory = "Microsoft.Azure.WebJobs.Hosting.OptionsLoggingService";
+            IEnumerable<LogMessage> GetEntries() => logger.GetAllLogMessages().Where(m =>
+                string.Equals(m.Category, optionsCategory, StringComparison.Ordinal) &&
+                string.Equals(TestHelpers.GetOptionTypeName(m.FormattedMessage), nameof(HostEasyAuthOptions), StringComparison.Ordinal));
+
+            await TestHelpers.Await(() => GetEntries().Any(), userMessageCallback: () => $"{nameof(HostEasyAuthOptions)} was not logged at startup.");
+
+            string message = Assert.Single(GetEntries()).FormattedMessage;
+            using var json = JsonDocument.Parse(message.AsMemory(nameof(HostEasyAuthOptions).Length));
+            Assert.Single(json.RootElement.EnumerateObject());
+            Assert.Equal(expected, json.RootElement.GetProperty(nameof(HostEasyAuthOptions.SiteAuthEnabled)).GetBoolean());
         }
 
         [Fact]

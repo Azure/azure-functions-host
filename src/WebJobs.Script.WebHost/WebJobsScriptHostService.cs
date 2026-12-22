@@ -25,6 +25,7 @@ using Microsoft.Azure.WebJobs.Script.Diagnostics;
 using Microsoft.Azure.WebJobs.Script.Eventing;
 using Microsoft.Azure.WebJobs.Script.Metrics;
 using Microsoft.Azure.WebJobs.Script.Scale;
+using Microsoft.Azure.WebJobs.Script.WebHost.Configuration;
 using Microsoft.Azure.WebJobs.Script.WebHost.Diagnostics;
 using Microsoft.Azure.WebJobs.Script.WebHost.Diagnostics.Extensions;
 using Microsoft.Azure.WebJobs.Script.Workers;
@@ -788,6 +789,12 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost
             {
                 // Reading the string from resources to make sure resource loading code path is warmed up during placeholder as well.
                 logger.InStandByMode(operationId);
+            }
+
+            if (_environment.IsAnyLinuxConsumption())
+            {
+                // Log the middleware's options at startup even if the host never receives an HTTP request.
+                _ = host.Services.GetRequiredService<IOptions<HostEasyAuthOptions>>().Value;
             }
 
             LogInitializationSettings(logger, _metricsLogger, _environment, _scriptWebHostEnvironment, _hostingConfigOptions.Value, _originalStandbyModeValue, _originalFunctionsWorkerRuntime, _originalFunctionsWorkerRuntimeVersion);
