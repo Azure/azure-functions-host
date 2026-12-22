@@ -10,6 +10,8 @@ namespace Microsoft.Azure.WebJobs.Script
         Fairfax,
         Mooncake,
         USNat,
-        USSec
+        USSec,
+        Bleu,
+        Delos
     }
 }
