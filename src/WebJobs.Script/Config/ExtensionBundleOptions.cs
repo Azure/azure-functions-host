@@ -39,5 +39,12 @@ namespace Microsoft.Azure.WebJobs.Script.Configuration
         /// To be configured by the host or consuming service
         /// </summary>
         public bool EnsureLatest { get; set; }
+
+        /// <summary>
+        /// Gets or Sets a value indicating whether the runtime should skip verifying a downloaded extension bundle that has no install completion marker.
+        /// When set, such a bundle is used as-is without a verification download. Newly downloaded bundles are still installed atomically and marked as complete.
+        /// To be configured by the host or consuming service
+        /// </summary>
+        public bool DisableRepair { get; set; }
     }
 }

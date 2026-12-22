@@ -126,6 +126,25 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Configuration
         }
 
         [Fact]
+        public void ExtensionBundleConfigure_DisableRepairSetInConfiguration_BindsOption()
+        {
+            var configuration = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string>
+                {
+                    ["AzureFunctionsJobHost:extensionBundle:id"] = "Microsoft.Azure.Functions.ExtensionBundle",
+                    ["AzureFunctionsJobHost:extensionBundle:version"] = "[4.*, 5.0.0)",
+                    ["AzureFunctionsJobHost:extensionBundle:disableRepair"] = "true"
+                })
+                .Build();
+            var setup = new ExtensionBundleConfigurationHelper(configuration, _environment);
+            var options = new ExtensionBundleOptions();
+
+            setup.Configure(options);
+
+            Assert.True(options.DisableRepair);
+        }
+
+        [Fact]
         public void ValidExtenstionConfig_NonAppServiceEnvironment_DoesNotConfigureDownloadPathAndProbingPath()
         {
             string hostJsonContent = @"{
