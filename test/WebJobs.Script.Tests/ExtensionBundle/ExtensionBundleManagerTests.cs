@@ -585,6 +585,195 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
         }
 
         [Theory]
+        [InlineData("app1", null, null, "app1:1.200.12", "1.194.47")] // disabled for this app
+        [InlineData("app1", null, null, "APP1:1.200.12", "1.194.47")] // app names are not case sensitive
+        [InlineData("app2", null, null, "app1:1.200.12", "1.200.12")] // another app's entry has no effect
+        [InlineData("app1", "staging", null, "app1:1.200.12", "1.200.12")] // a production entry does not apply to a slot
+        [InlineData("app1", "staging", null, "app1-staging:1.200.12", "1.194.47")] // slot entry
+        [InlineData("app1", "production", null, "app1:1.200.12", "1.194.47")] // the production slot uses the site name
+        [InlineData("app1", null, null, "app1:1.200.12|app1:1.194.47", "1.194.47")] // one version per app: the first entry is used
+        [InlineData("app1", null, null, "app1:garbage|app1:1.200.12", "1.194.47")] // the first valid entry is used
+        [InlineData("app2", null, null, "app1:1.200.12|app2:1.194.47|app1:1.194.31", "1.200.12")] // another app's repeated entries have no effect
+        [InlineData("app1", null, "1.200.12", "app1:1.194.47", "1.194.31")] // stamp and app lists are combined
+        [InlineData("app1", null, "1.200.12", "app1:1.200.12", "1.194.47")] // app entry already disabled for the stamp
+        [InlineData("app1", null, null, "app1:garbage|1.194.47|app1:1.194.47:x|:1.194.47| app1 : 1.200.12 ", "1.194.47")] // malformed entries are ignored; whitespace is trimmed
+        [InlineData(null, null, null, "app1:1.200.12", "1.200.12")] // no site name: app entries do not apply
+        public void DisabledVersionsByApp_WorkflowsBundle(string siteName, string slotName, string disabledVersions, string disabledVersionsByApp, string expectedVersion)
+        {
+            var hostingConfiguration = new FunctionsHostingConfigOptions();
+            if (disabledVersions is not null)
+            {
+                hostingConfiguration.Features.Add(ScriptConstants.DisabledWorkflowsBundleVersions, disabledVersions);
+            }
+
+            hostingConfiguration.Features.Add(ScriptConstants.DisabledWorkflowsBundleVersionsByApp, disabledVersionsByApp);
+
+            var environment = GetTestAppServiceEnvironment();
+            environment.SetEnvironmentVariable(AzureWebsiteName, siteName);
+            environment.SetEnvironmentVariable(AzureWebsiteSlotName, slotName);
+            var manager = GetExtensionBundleManager(GetTestExtensionBundleOptions(ScriptConstants.WorkFlowExtensionBundleId, "[1.*, 2.0.0)"), environment);
+
+            var resolvedVersion = manager.FindBestVersionMatch(VersionRange.Parse("[1.*, 2.0.0)"), GetWorkflowsVersionsList(), ScriptConstants.WorkFlowExtensionBundleId, hostingConfiguration);
+
+            Assert.Equal(expectedVersion, resolvedVersion);
+        }
+
+        [Fact]
+        public void DisabledVersions_WorkflowsBundle_LogsOncePerHost()
+        {
+            // Bundle selection runs many times while the host runs. Each message about disabled versions is logged once.
+            var hostingConfiguration = new FunctionsHostingConfigOptions();
+            hostingConfiguration.Features.Add(ScriptConstants.DisabledWorkflowsBundleVersions, "1.200.12|garbage");
+            hostingConfiguration.Features.Add(ScriptConstants.DisabledWorkflowsBundleVersionsByApp, "app1:1.194.47|app1:1.194.31|bad-entry|app2:1.100.0.16");
+
+            var environment = GetTestAppServiceEnvironment();
+            environment.SetEnvironmentVariable(AzureWebsiteName, "app1");
+            var capturingLogger = new CapturingLogger();
+            var manager = new ExtensionBundleManager(GetTestExtensionBundleOptions(ScriptConstants.WorkFlowExtensionBundleId, "[1.*, 2.0.0)"), environment, new CapturingLoggerFactory(capturingLogger), hostingConfiguration, new Mock<IHttpClientFactory>().Object);
+
+            for (int i = 0; i < 5; i++)
+            {
+                Assert.Equal("1.194.31", manager.FindBestVersionMatch(VersionRange.Parse("[1.*, 2.0.0)"), GetWorkflowsVersionsList(), ScriptConstants.WorkFlowExtensionBundleId, hostingConfiguration));
+            }
+
+            var summary = Assert.Single(capturingLogger.Entries, e => e.Message.StartsWith("Workflows extension bundle versions disabled by hosting configuration", StringComparison.Ordinal));
+            Assert.Equal(LogLevel.Information, summary.Level);
+            Assert.Contains("stamp [1.200.12], app 'app1' [1.194.47]", summary.Message);
+
+            var ignored = Assert.Single(capturingLogger.Entries, e => e.Message.StartsWith("Ignoring ", StringComparison.Ordinal));
+            Assert.Equal(LogLevel.Warning, ignored.Level);
+            Assert.Contains("Ignoring 3 ", ignored.Message);
+            Assert.Contains("garbage|app1:1.194.31|bad-entry", ignored.Message);
+
+            var skipped = Assert.Single(capturingLogger.Entries, e => e.Message.Contains("is disabled by hosting configuration", StringComparison.Ordinal));
+            Assert.Contains("1.200.12", skipped.Message);
+        }
+
+        [Fact]
+        public void NoDisabledVersions_WorkflowsBundle_LogsNothing()
+        {
+            var capturingLogger = new CapturingLogger();
+            var manager = new ExtensionBundleManager(GetTestExtensionBundleOptions(ScriptConstants.WorkFlowExtensionBundleId, "[1.*, 2.0.0)"), GetTestAppServiceEnvironment(), new CapturingLoggerFactory(capturingLogger), new FunctionsHostingConfigOptions(), new Mock<IHttpClientFactory>().Object);
+
+            manager.FindBestVersionMatch(VersionRange.Parse("[1.*, 2.0.0)"), GetWorkflowsVersionsList(), ScriptConstants.WorkFlowExtensionBundleId, new FunctionsHostingConfigOptions());
+
+            Assert.DoesNotContain(capturingLogger.Entries, e => e.Message.Contains("disabled by hosting configuration", StringComparison.Ordinal) || e.Message.StartsWith("Ignoring ", StringComparison.Ordinal));
+        }
+
+        [Fact]
+        public async Task DisabledVersionByApp_NoEnabledVersionLocally_DownloadsFromCdn()
+        {
+            using var root = new WorkflowsBundleFolders();
+            root.AddVersions(root.ProbingPath, "1.200.12");
+            var cdn = new WorkflowsCdnHandler(WorkflowsCdnMode.Available, "1.194.31", "1.194.47", "1.200.12");
+
+            var manager = GetWorkflowsBundleManager(root, null, cdn, siteName: "app1", disabledVersionsByApp: "app1:1.200.12");
+            string path = await manager.GetExtensionBundlePath(new HttpClient(cdn));
+
+            Assert.Equal(Path.Combine(root.DownloadPath, "1.194.47"), path);
+        }
+
+        [Theory]
+        [InlineData(WorkflowsCdnMode.IndexNotFound)]
+        [InlineData(WorkflowsCdnMode.Throws)]
+        public async Task DisabledVersionByApp_NoEnabledVersionAnywhere_UsesDisabledLocalBundle(WorkflowsCdnMode mode)
+        {
+            using var root = new WorkflowsBundleFolders();
+            root.AddVersions(root.ProbingPath, "1.200.12");
+            var cdn = new WorkflowsCdnHandler(mode, "1.200.12");
+
+            var manager = GetWorkflowsBundleManager(root, null, cdn, siteName: "app1", disabledVersionsByApp: "app1:1.200.12");
+            string path = await manager.GetExtensionBundlePath(new HttpClient(cdn));
+
+            Assert.Equal(Path.Combine(root.ProbingPath, "1.200.12"), path);
+        }
+
+        [Fact]
+        public async Task DisabledVersionByApp_OtherApp_CdnFailure_StillThrows()
+        {
+            // An entry for another app is not a disabled version for this app, so CDN error handling is unchanged.
+            using var root = new WorkflowsBundleFolders();
+            var cdn = new WorkflowsCdnHandler(WorkflowsCdnMode.Throws);
+
+            var manager = GetWorkflowsBundleManager(root, null, cdn, siteName: "app2", disabledVersionsByApp: "app1:1.200.12");
+            await Assert.ThrowsAsync<HttpRequestException>(() => manager.GetExtensionBundlePath(new HttpClient(cdn)));
+        }
+
+        [Fact]
+        public async Task DisabledVersion_NoLocalBundle_CdnHasOnlyDisabledVersion_DownloadsIt()
+        {
+            // Disabling versions never leaves the host without a bundle: with nothing local and only disabled versions on the
+            // CDN, the version that would load with nothing disabled is downloaded.
+            using var root = new WorkflowsBundleFolders();
+            var cdn = new WorkflowsCdnHandler(WorkflowsCdnMode.Available, "1.200.12");
+
+            var manager = GetWorkflowsBundleManager(root, "1.200.12", cdn);
+            string path = await manager.GetExtensionBundlePath(new HttpClient(cdn));
+
+            Assert.Equal(Path.Combine(root.DownloadPath, "1.200.12"), path);
+        }
+
+        [Fact]
+        public async Task DisabledVersion_NoLocalBundle_CdnHasOnlyDisabledVersion_DetailsReportIt()
+        {
+            using var root = new WorkflowsBundleFolders();
+            var cdn = new WorkflowsCdnHandler(WorkflowsCdnMode.Available, "1.200.12");
+
+            var manager = GetWorkflowsBundleManager(root, "1.200.12", cdn);
+            var details = await manager.GetExtensionBundleDetails();
+
+            Assert.Equal("1.200.12", details.Version);
+        }
+
+        [Fact]
+        public async Task DisabledVersion_NoLocalBundle_CdnFailure_StillThrows()
+        {
+            // With no local bundle to fall back to, the CDN error surfaces as it does when nothing is disabled.
+            using var root = new WorkflowsBundleFolders();
+            var cdn = new WorkflowsCdnHandler(WorkflowsCdnMode.Throws);
+
+            var manager = GetWorkflowsBundleManager(root, "1.200.12", cdn);
+            await Assert.ThrowsAsync<HttpRequestException>(() => manager.GetExtensionBundlePath(new HttpClient(cdn)));
+
+            // No disabled version was skipped, so selection does not run again and the CDN is called once.
+            Assert.Equal(1, cdn.RequestCount);
+        }
+
+        [Fact]
+        public async Task DisabledVersion_EnsureLatest_EnabledLocalBundle_CdnDownloadFails_DoesNotUseDisabledVersion()
+        {
+            // With EnsureLatest and an enabled local bundle, a failed CDN download gives the same result as when nothing is
+            // disabled, and the disabled version is not downloaded instead.
+            using var root = new WorkflowsBundleFolders();
+            root.AddVersions(root.ProbingPath, "1.194.47", "1.200.12");
+            var cdn = new WorkflowsCdnHandler(WorkflowsCdnMode.ZipNotFound, "1.194.47", "1.200.12");
+            var capturingLogger = new CapturingLogger();
+
+            var manager = GetWorkflowsBundleManager(root, "1.200.12", cdn, loggerFactory: new CapturingLoggerFactory(capturingLogger), ensureLatest: true);
+            string path = await manager.GetExtensionBundlePath(new HttpClient(cdn));
+
+            Assert.Null(path);
+            Assert.False(Directory.Exists(Path.Combine(root.DownloadPath, "1.200.12")));
+            Assert.DoesNotContain(capturingLogger.Entries, e => e.Message.StartsWith("No workflows extension bundle version", StringComparison.Ordinal));
+        }
+
+        [Fact]
+        public async Task DisabledVersion_DownloadedFromCdn_DoesNotLogDisabledLocalBundleAsFound()
+        {
+            using var root = new WorkflowsBundleFolders();
+            root.AddVersions(root.ProbingPath, "1.200.12");
+            var cdn = new WorkflowsCdnHandler(WorkflowsCdnMode.Available, "1.194.47", "1.200.12");
+            var capturingLogger = new CapturingLogger();
+
+            var manager = GetWorkflowsBundleManager(root, "1.200.12", cdn, loggerFactory: new CapturingLoggerFactory(capturingLogger));
+            string path = await manager.GetExtensionBundlePath(new HttpClient(cdn));
+
+            Assert.Equal(Path.Combine(root.DownloadPath, "1.194.47"), path);
+            Assert.DoesNotContain(capturingLogger.Entries, e => e.Message.StartsWith("Found a matching extension bundle at", StringComparison.Ordinal) && e.Message.Contains("1.200.12"));
+            Assert.DoesNotContain(capturingLogger.Entries, e => e.Message.StartsWith("No workflows extension bundle version", StringComparison.Ordinal));
+        }
+
+        [Theory]
         [InlineData(null)]
         [InlineData("not-a-version")]
         public async Task NoDisabledWorkflowsVersions_CdnFailure_StillThrows(string disabledVersions)
@@ -905,13 +1094,14 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
             return new List<string>() { "1.194.31", "1.200.12", "1.100.0.16", "1.194.47", "2.0.0" };
         }
 
-        private ExtensionBundleManager GetWorkflowsBundleManager(WorkflowsBundleFolders folders, string disabledVersions, HttpMessageHandler cdn)
+        private ExtensionBundleManager GetWorkflowsBundleManager(WorkflowsBundleFolders folders, string disabledVersions, HttpMessageHandler cdn, string siteName = null, string disabledVersionsByApp = null, ILoggerFactory loggerFactory = null, bool ensureLatest = false)
         {
             var options = new ExtensionBundleOptions
             {
                 Id = ScriptConstants.WorkFlowExtensionBundleId,
                 Version = VersionRange.Parse("[1.*, 2.0.0)", true),
-                DownloadPath = folders.DownloadPath
+                DownloadPath = folders.DownloadPath,
+                EnsureLatest = ensureLatest
             };
             options.ProbingPaths.Add(folders.ProbingPath);
 
@@ -921,10 +1111,18 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.ExtensionBundle
                 hostingConfiguration.Features.Add(ScriptConstants.DisabledWorkflowsBundleVersions, disabledVersions);
             }
 
+            if (disabledVersionsByApp is not null)
+            {
+                hostingConfiguration.Features.Add(ScriptConstants.DisabledWorkflowsBundleVersionsByApp, disabledVersionsByApp);
+            }
+
+            var environment = GetTestAppServiceEnvironment();
+            environment.SetEnvironmentVariable(AzureWebsiteName, siteName);
+
             var httpClientFactory = new Mock<IHttpClientFactory>();
             httpClientFactory.Setup(f => f.CreateClient(It.IsAny<string>())).Returns(() => new HttpClient(cdn, disposeHandler: false));
 
-            return new ExtensionBundleManager(options, GetTestAppServiceEnvironment(), MockNullLoggerFactory.CreateLoggerFactory(), hostingConfiguration, httpClientFactory.Object);
+            return new ExtensionBundleManager(options, environment, loggerFactory ?? MockNullLoggerFactory.CreateLoggerFactory(), hostingConfiguration, httpClientFactory.Object);
         }
 
         private Mock<ILogger> GetVerifiableMockLogger(string stringToVerify, LogLevel logLevel)

@@ -47,6 +47,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Configuration
                 yield return [nameof(FunctionsHostingConfigOptions.MaximumBundleV3Version), "FunctionRuntimeV4MaxBundleV3Version=teststring", "teststring"];
                 yield return [nameof(FunctionsHostingConfigOptions.MaximumBundleV4Version), "FunctionRuntimeV4MaxBundleV4Version=teststring", "teststring"];
                 yield return [nameof(FunctionsHostingConfigOptions.DisabledWorkflowsBundleVersions), "FunctionRuntimeV4DisabledWorkflowsBundleVersions=1.200.12|1.200.13", "1.200.12|1.200.13"];
+                yield return [nameof(FunctionsHostingConfigOptions.DisabledWorkflowsBundleVersionsByApp), "FunctionRuntimeV4DisabledWorkflowsBundleVersionsByApp=app1:1.200.12|app2-staging:1.200.12", "app1:1.200.12|app2-staging:1.200.12"];
                 yield return [nameof(FunctionsHostingConfigOptions.RevertWorkerShutdownBehavior), "REVERT_WORKER_SHUTDOWN_BEHAVIOR=1", true];
 
                 // Supports True/False/1/0

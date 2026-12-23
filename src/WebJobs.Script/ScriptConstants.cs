@@ -267,6 +267,7 @@ namespace Microsoft.Azure.WebJobs.Script
         public static readonly string MaximumBundleV3Version = "FunctionRuntimeV4MaxBundleV3Version";
         public static readonly string MaximumBundleV4Version = "FunctionRuntimeV4MaxBundleV4Version";
         public static readonly string DisabledWorkflowsBundleVersions = "FunctionRuntimeV4DisabledWorkflowsBundleVersions";
+        public static readonly string DisabledWorkflowsBundleVersionsByApp = "FunctionRuntimeV4DisabledWorkflowsBundleVersionsByApp";
 
         // HTTP Proxying constants
         public static readonly string HttpProxyingEnabled = "HttpProxyingEnabled";
