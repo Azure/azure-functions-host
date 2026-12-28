@@ -1,4 +1,4 @@
-﻿// Copyright (c) .NET Foundation. All rights reserved.
+// Copyright (c) .NET Foundation. All rights reserved.
 // Licensed under the MIT License. See License.txt in the project root for license information.
 
 using System;
@@ -144,7 +144,7 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Management
 
             // With the SQL publish disabled the platform's store is the only copy, so only a confirmed store counts: any
             // other 2xx (an appserver that answers without waiting for the store) fails like an unstored payload.
-            if (_environment.IsSyncTriggersSqlDisabled() && !await IsTriggersStoreConfirmedAsync(response))
+            if (_environment.IsSetTriggersDisabled() && !await IsTriggersStoreConfirmedAsync(response))
             {
                 throw new HttpRequestException("The platform didn't confirm that it stored the triggers payload.", null, HttpStatusCode.BadGateway);
             }

@@ -68,7 +68,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Managment
         private JObject _testHostOptions;
         private string _sku = ScriptConstants.DynamicSku;
         private string _targetGroup;
-        private string _sqlDisabled;
+        private string _setTriggersDisabled;
 
         public FunctionsSyncManagerTests()
         {
@@ -159,7 +159,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Managment
             _mockEnvironment.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.AzureWebJobsFeatureFlags)).Returns((string)null);
             _mockEnvironment.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.AzureWebsiteSku)).Returns(() => _sku);
             _mockEnvironment.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.FunctionsTargetGroup)).Returns(() => _targetGroup);
-            _mockEnvironment.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.FunctionsSyncTriggersSqlDisabled)).Returns(() => _sqlDisabled);
+            _mockEnvironment.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.FunctionsDisableSetTriggers)).Returns(() => _setTriggersDisabled);
             _mockEnvironment.Setup(p => p.Platform).Returns(System.Runtime.InteropServices.OSPlatform.Windows);
 
             _hostNameProvider = new HostNameProvider(_mockEnvironment.Object);
@@ -698,11 +698,11 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Managment
         }
 
         [Fact]
-        public async Task TrySyncTriggers_SqlDisabled_SkipsPublishAndBackgroundSync()
+        public async Task TrySyncTriggers_SetTriggersDisabled_SkipsPublishAndBackgroundSync()
         {
             _sku = ScriptConstants.FlexConsumptionSku;
             _targetGroup = FunctionGroups.Http;
-            _sqlDisabled = "1";
+            _setTriggersDisabled = "1";
 
             var meshServiceClientMock = new Mock<IMeshServiceClient>(MockBehavior.Strict);
             meshServiceClientMock.Setup(p => p.NotifyTriggersChanged()).Returns(Task.CompletedTask);
@@ -725,11 +725,11 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Managment
         }
 
         [Fact]
-        public async Task TrySyncTriggers_SqlDisabled_PlatformUnreachable_FailsTheSync()
+        public async Task TrySyncTriggers_SetTriggersDisabled_PlatformUnreachable_FailsTheSync()
         {
             _sku = ScriptConstants.FlexConsumptionSku;
             _targetGroup = FunctionGroups.Http;
-            _sqlDisabled = "1";
+            _setTriggersDisabled = "1";
 
             var meshServiceClientMock = new Mock<IMeshServiceClient>(MockBehavior.Strict);
             meshServiceClientMock.Setup(p => p.NotifyTriggersChanged())
@@ -747,11 +747,11 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Managment
         }
 
         [Fact]
-        public async Task TrySyncTriggers_SqlDisabled_NonHttpGroupWorker_PublishesToSql()
+        public async Task TrySyncTriggers_SetTriggersDisabled_NonHttpGroupWorker_PublishesToSql()
         {
             _sku = ScriptConstants.FlexConsumptionSku;
             _targetGroup = FunctionGroups.Durable;
-            _sqlDisabled = "1";
+            _setTriggersDisabled = "1";
 
             var meshServiceClientMock = new Mock<IMeshServiceClient>(MockBehavior.Strict);
             var syncManager = CreateFunctionsSyncManager(meshServiceClientMock.Object);

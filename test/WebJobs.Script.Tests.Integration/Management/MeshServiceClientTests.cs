@@ -1,4 +1,4 @@
-﻿// Copyright (c) .NET Foundation. All rights reserved.
+// Copyright (c) .NET Foundation. All rights reserved.
 // Licensed under the MIT License. See License.txt in the project root for license information.
 
 using System;
@@ -252,10 +252,10 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Integration.Management
         [InlineData(true, "OK", false)]
         [InlineData(true, "", false)]
         [InlineData(true, "{\"timestamp\":1,\"status\":\"skipped\"}", false)]
-        public async Task NotifyTriggersChanged_SqlDisabled_RequiresConfirmedStore(bool sqlDisabled, string body, bool expectedSuccess)
+        public async Task NotifyTriggersChanged_SetTriggersDisabled_RequiresConfirmedStore(bool setTriggersDisabled, string body, bool expectedSuccess)
         {
             _environment.SetEnvironmentVariable(EnvironmentSettingNames.AzureWebsiteSku, ScriptConstants.FlexConsumptionSku);
-            _environment.SetEnvironmentVariable(EnvironmentSettingNames.FunctionsSyncTriggersSqlDisabled, sqlDisabled ? "1" : null);
+            _environment.SetEnvironmentVariable(EnvironmentSettingNames.FunctionsDisableSetTriggers, setTriggersDisabled ? "1" : null);
             _handlerMock.Protected().Setup<Task<HttpResponseMessage>>(
                     "SendAsync",
                     ItExpr.IsAny<HttpRequestMessage>(),

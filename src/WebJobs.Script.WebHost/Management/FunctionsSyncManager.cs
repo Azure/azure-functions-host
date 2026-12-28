@@ -125,7 +125,7 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Management
             {
                 await _syncSemaphore.WaitAsync();
 
-                if (_environment.IsSyncTriggersSqlDisabled())
+                if (_environment.IsSetTriggersDisabled())
                 {
                     // The platform stores the payload on foreground syncs and pulls it from the host itself, so the
                     // hash blob and payload (with secrets) aren't read here. Background syncs only republish to SQL,
@@ -354,7 +354,7 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Management
             catch (Exception exc) when (!exc.IsFatal())
             {
                 _logger.LogWarning(exc, "Failed to notify platform of triggers change.");
-                return !_environment.IsSyncTriggersSqlDisabled();
+                return !_environment.IsSetTriggersDisabled();
             }
         }
 

@@ -54,25 +54,25 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Integration.Management
         [Theory]
         [InlineData(null, true)]
         [InlineData("1", false)]
-        public async Task NotifyPlatformTriggersStoreAsync_MeshUnreachable_FailsOnlyWhenSqlDisabled(string sqlDisabled, bool expectedStored)
+        public async Task NotifyPlatformTriggersStoreAsync_MeshUnreachable_FailsOnlyWhenSetTriggersDisabled(string setTriggersDisabled, bool expectedStored)
         {
             var mockMesh = new Mock<IMeshServiceClient>(MockBehavior.Strict);
             mockMesh.Setup(m => m.NotifyTriggersChanged())
                 .ThrowsAsync(new HttpRequestException("simulated mesh failure"));
 
-            var syncManager = CreateSyncManager(mockMesh.Object, new TestLogger<FunctionsSyncManager>(), targetGroup: FunctionGroups.Http, sqlDisabled: sqlDisabled);
+            var syncManager = CreateSyncManager(mockMesh.Object, new TestLogger<FunctionsSyncManager>(), targetGroup: FunctionGroups.Http, setTriggersDisabled: setTriggersDisabled);
 
             Assert.Equal(expectedStored, await syncManager.NotifyPlatformTriggersStoreAsync());
         }
 
         [Fact]
-        public async Task NotifyPlatformTriggersStoreAsync_SqlDisabled_AnyPlatformErrorFails()
+        public async Task NotifyPlatformTriggersStoreAsync_SetTriggersDisabled_AnyPlatformErrorFails()
         {
             var mockMesh = new Mock<IMeshServiceClient>(MockBehavior.Strict);
             mockMesh.Setup(m => m.NotifyTriggersChanged())
                 .ThrowsAsync(new HttpRequestException("simulated platform response", null, HttpStatusCode.InternalServerError));
 
-            var syncManager = CreateSyncManager(mockMesh.Object, new TestLogger<FunctionsSyncManager>(), targetGroup: FunctionGroups.Http, sqlDisabled: "1");
+            var syncManager = CreateSyncManager(mockMesh.Object, new TestLogger<FunctionsSyncManager>(), targetGroup: FunctionGroups.Http, setTriggersDisabled: "1");
 
             Assert.False(await syncManager.NotifyPlatformTriggersStoreAsync());
         }
@@ -99,12 +99,12 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Integration.Management
             mockMesh.Verify(m => m.NotifyTriggersChanged(), expectNotify ? Times.Once() : Times.Never());
         }
 
-        private static FunctionsSyncManager CreateSyncManager(IMeshServiceClient meshServiceClient, ILogger<FunctionsSyncManager> logger, string targetGroup, string sku = ScriptConstants.FlexConsumptionSku, string sqlDisabled = null)
+        private static FunctionsSyncManager CreateSyncManager(IMeshServiceClient meshServiceClient, ILogger<FunctionsSyncManager> logger, string targetGroup, string sku = ScriptConstants.FlexConsumptionSku, string setTriggersDisabled = null)
         {
             var environmentMock = new Mock<IEnvironment>();
             environmentMock.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.AzureWebsiteSku)).Returns(sku);
             environmentMock.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.FunctionsTargetGroup)).Returns(targetGroup);
-            environmentMock.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.FunctionsSyncTriggersSqlDisabled)).Returns(sqlDisabled);
+            environmentMock.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.FunctionsDisableSetTriggers)).Returns(setTriggersDisabled);
 
             var appHostOptions = new Mock<IOptionsMonitor<ScriptApplicationHostOptions>>();
             appHostOptions.SetupGet(p => p.CurrentValue).Returns(new ScriptApplicationHostOptions { ScriptPath = "/dev/null" });

@@ -405,17 +405,17 @@ namespace Microsoft.Azure.WebJobs.Script
         }
 
         /// <summary>
-        /// Gets a value indicating whether the platform stores the sync triggers payload instead of the host publishing
-        /// it to SQL. The platform sets <c>FUNCTIONS_SYNC_TRIGGERS_SQL_DISABLED=1</c> only on Flex Consumption workers
-        /// whose payload it stores as the only copy. It applies only to workers that notify the platform (see
-        /// <see cref="ShouldNotifyPlatformOnSync"/>), so the SQL publish is never skipped without a platform store.
+        /// Gets a value indicating whether the host skips the SetTriggers call because the platform stores the sync
+        /// triggers payload instead. The platform sets <c>FUNCTIONS_DISABLE_SETTRIGGERS=1</c> only on Flex Consumption
+        /// workers whose payload it stores as the only copy. It applies only to workers that notify the platform (see
+        /// <see cref="ShouldNotifyPlatformOnSync"/>), so SetTriggers is never skipped without a platform store.
         /// </summary>
         /// <param name="environment">The environment to verify.</param>
-        /// <returns><see langword="true"/> if the SQL publish is disabled; otherwise, <see langword="false"/>.</returns>
-        public static bool IsSyncTriggersSqlDisabled(this IEnvironment environment)
+        /// <returns><see langword="true"/> if the SetTriggers call is disabled; otherwise, <see langword="false"/>.</returns>
+        public static bool IsSetTriggersDisabled(this IEnvironment environment)
         {
             return environment.ShouldNotifyPlatformOnSync()
-                && string.Equals(environment.GetEnvironmentVariable(EnvironmentSettingNames.FunctionsSyncTriggersSqlDisabled), "1", StringComparison.Ordinal);
+                && string.Equals(environment.GetEnvironmentVariable(EnvironmentSettingNames.FunctionsDisableSetTriggers), "1", StringComparison.Ordinal);
         }
 
         /// <summary>

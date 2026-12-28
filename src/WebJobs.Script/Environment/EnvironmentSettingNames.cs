@@ -84,7 +84,7 @@ namespace Microsoft.Azure.WebJobs.Script
         public const string FunctionsTimeZone = "TZ";
         public const string FunctionsWebsiteTimeZone = "WEBSITE_TIME_ZONE";
         public const string FunctionsTargetGroup = "FUNCTIONS_TARGET_GROUP";
-        public const string FunctionsSyncTriggersSqlDisabled = "FUNCTIONS_SYNC_TRIGGERS_SQL_DISABLED";
+        public const string FunctionsDisableSetTriggers = "FUNCTIONS_DISABLE_SETTRIGGERS";
         public const string WebsiteArmResourceId = "WEBSITE_ARM_RESOURCE_ID";
         public const string FunctionsDisableInProc = "FUNCTIONS_DISABLE_INPROC";
         public const string ResourceGroup = "WEBSITE_RESOURCE_GROUP";
