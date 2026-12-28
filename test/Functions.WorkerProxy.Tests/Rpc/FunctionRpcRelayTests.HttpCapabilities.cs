@@ -81,8 +81,7 @@ public partial class FunctionRpcRelayTests
     [Theory]
     [InlineData(StatusResult.Types.Status.Failure)]
     [InlineData(StatusResult.Types.Status.Cancelled)]
-    [InlineData(null)]
-    public async Task Relay_UnsuccessfulInitialization_DoesNotCaptureOrRewriteCapabilities(StatusResult.Types.Status? status)
+    public async Task Relay_UnsuccessfulInitialization_DoesNotCaptureOrRewriteCapabilities(StatusResult.Types.Status status)
     {
         await using WorkerProxyWebApplicationFactory factory = CreateFactory();
         FunctionRpcRelay relay = factory.Services.GetRequiredService<FunctionRpcRelay>();
@@ -94,11 +93,54 @@ public partial class FunctionRpcRelayTests
         await worker.WriteAsync(start, timeout.Token);
         Assert.Equal(start, await runtime.ReadAsync(timeout.Token));
         StreamingMessage response = CreateInitResponse("failed-init", "http://localhost:1234");
-        response.WorkerInitResponse.Result = status is { } result ? new() { Status = result } : null;
+        response.WorkerInitResponse.Result = new() { Status = status };
 
         await worker.WriteAsync(response, timeout.Token);
 
         Assert.Equal(response, await runtime.ReadAsync(timeout.Token));
+        Assert.Null(relay.WorkerHttpDestination);
+    }
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData((StatusResult.Types.Status)100, true)]
+    public async Task Relay_MalformedWorkerInitializationIsRejectedAndUnhealthy(StatusResult.Types.Status? status, bool draining)
+    {
+        await using WorkerProxyWebApplicationFactory factory = CreateFactory();
+        using HttpClient management = factory.CreateWorkerProxyClient();
+        WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
+        FunctionRpcRelay relay = factory.Services.GetRequiredService<FunctionRpcRelay>();
+        using CancellationTokenSource timeout = new(TestTimeout);
+        await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
+        await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
+        StreamingMessage init = new() { RequestId = "init", WorkerInitRequest = new() };
+        StreamingMessage start = CreateStartStream();
+        await runtime.WriteAsync(init, timeout.Token);
+        await worker.WriteAsync(start, timeout.Token);
+        Assert.Equal(start, await runtime.ReadAsync(timeout.Token));
+        Assert.Equal(init, await worker.ReadAsync(timeout.Token));
+        Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(CreateWorkerAssignment()));
+
+        if (draining)
+        {
+            Task<WorkerStatePollResult> drainPoll = manager.WaitForChangeAsync(manager.State.Revision, timeout.Token);
+            await runtime.WriteAsync(new() { WorkerDraining = new() }, timeout.Token);
+            Assert.True((await drainPoll).State?.IsDraining);
+        }
+
+        StreamingMessage response = CreateInitResponse("init", "http://localhost:1234");
+        response.WorkerInitResponse.Result = status is { } result ? new() { Status = result } : null;
+        await worker.WriteAsync(response, timeout.Token);
+
+        Grpc.Core.RpcException rejection = await Assert.ThrowsAsync<Grpc.Core.RpcException>(() => runtime.ReadAsync(timeout.Token));
+        Assert.Equal(StatusCode.Unavailable, rejection.StatusCode);
+        await WaitForReleaseAsync(relay, timeout.Token);
+        Assert.Equal(FunctionRpcRelaySide.Worker, relay.LastTerminalState?.Side);
+        Assert.IsType<InvalidDataException>(relay.LastTerminalState?.Exception);
+        WorkerOriginState removed = await ReadManagementStateAsync(management, timeout.Token);
+        Assert.Equal(WorkerStatus.RemovalRequested, removed.Status);
+        Assert.True(removed.IsUnhealthy);
+        Assert.Equal(WorkerAssignmentState.Failed, manager.State.AssignmentState);
         Assert.Null(relay.WorkerHttpDestination);
     }
 
@@ -294,7 +336,8 @@ public partial class FunctionRpcRelayTests
         Assert.Equal(FunctionRpcRelayTerminationReason.PeerClosed, relay.LastTerminalState?.Reason);
         Assert.Equal(FunctionRpcRelaySide.Worker, relay.LastTerminalState?.Side);
         Assert.False(manager.State.IsWorkerReady);
-        Assert.Equal(WorkerAssignmentState.Unassigned, manager.State.AssignmentState);
+        Assert.Equal(WorkerAssignmentState.Failed, manager.State.AssignmentState);
+        Assert.True(WorkerOriginState.FromState(manager.State).IsUnhealthy);
         Assert.True(manager.State.RemovalRequested);
         Assert.Equal(attached.StartupTime, manager.State.StartupTime);
         Assert.Null(relay.WorkerHttpDestination);
@@ -511,7 +554,7 @@ public partial class FunctionRpcRelayTests
         await WaitForReleaseAsync(relay, timeout.Token);
         Assert.Null(relay.WorkerHttpDestination);
         WorkerPodState terminated = manager.State;
-        Assert.Equal(WorkerAssignmentState.Terminated, terminated.AssignmentState);
+        Assert.Equal(WorkerAssignmentState.Failed, terminated.AssignmentState);
         Assert.True(terminated.RemovalRequested);
         Assert.True(WorkerOriginState.FromState(terminated).IsUnhealthy);
         await using RelayClient replacementRuntime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);

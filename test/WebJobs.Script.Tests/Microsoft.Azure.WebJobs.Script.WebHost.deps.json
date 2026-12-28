@@ -14,7 +14,7 @@
           "Azure.Storage.Files.Shares": "12.24.0",
           "Microsoft.AspNet.WebApi.Client": "5.2.9",
           "Microsoft.AspNetCore.Authentication.JwtBearer": "10.0.0",
-          "Microsoft.AspNetCore.Mvc.NewtonsoftJson": "10.0.0",
+          "Microsoft.AspNetCore.Mvc.NewtonsoftJson": "10.0.16",
           "Microsoft.Azure.AppService.Middleware.Functions": "1.5.12",
           "Microsoft.Azure.AppService.Proxy.Client": "2.3.20240307.67",
           "Microsoft.Azure.Functions.Platform.Metrics.LinuxConsumption": "1.0.5",
@@ -350,27 +350,27 @@
           }
         }
       },
-      "Microsoft.AspNetCore.JsonPatch/10.0.0": {
+      "Microsoft.AspNetCore.JsonPatch/10.0.16": {
         "dependencies": {
           "Newtonsoft.Json": "13.0.3"
         },
         "runtime": {
           "lib/net10.0/Microsoft.AspNetCore.JsonPatch.dll": {
-            "assemblyVersion": "10.0.0.0",
-            "fileVersion": "10.0.25.52411"
+            "assemblyVersion": "10.0.16.0",
+            "fileVersion": "10.0.1626.57010"
           }
         }
       },
-      "Microsoft.AspNetCore.Mvc.NewtonsoftJson/10.0.0": {
+      "Microsoft.AspNetCore.Mvc.NewtonsoftJson/10.0.16": {
         "dependencies": {
-          "Microsoft.AspNetCore.JsonPatch": "10.0.0",
+          "Microsoft.AspNetCore.JsonPatch": "10.0.16",
           "Newtonsoft.Json": "13.0.3",
           "Newtonsoft.Json.Bson": "1.0.2"
         },
         "runtime": {
           "lib/net10.0/Microsoft.AspNetCore.Mvc.NewtonsoftJson.dll": {
-            "assemblyVersion": "10.0.0.0",
-            "fileVersion": "10.0.25.52411"
+            "assemblyVersion": "10.0.16.0",
+            "fileVersion": "10.0.1626.57010"
           }
         }
       },
@@ -1863,19 +1863,19 @@
       "path": "microsoft.aspnetcore.authentication.jwtbearer/10.0.0",
       "hashPath": "microsoft.aspnetcore.authentication.jwtbearer.10.0.0.nupkg.sha512"
     },
-    "Microsoft.AspNetCore.JsonPatch/10.0.0": {
+    "Microsoft.AspNetCore.JsonPatch/10.0.16": {
       "type": "package",
       "serviceable": true,
-      "sha512": "sha512-+hISlxEFfSmgVtJIzUenjkTcNVHvfU/LNSekIQQb001tb8Vrol5OqQMgiD+cz97zkguvFtmeVAejL6sIUnBEpA==",
-      "path": "microsoft.aspnetcore.jsonpatch/10.0.0",
-      "hashPath": "microsoft.aspnetcore.jsonpatch.10.0.0.nupkg.sha512"
+      "sha512": "sha512-bTStDqlDDJWH0nGmLGqv7/5SoRz8ajm8wZWLcsZ0nmHO/uJ7visQcFNLaQZJU83hI7g3PZxUBMJTPks16qT0vA==",
+      "path": "microsoft.aspnetcore.jsonpatch/10.0.16",
+      "hashPath": "microsoft.aspnetcore.jsonpatch.10.0.16.nupkg.sha512"
     },
-    "Microsoft.AspNetCore.Mvc.NewtonsoftJson/10.0.0": {
+    "Microsoft.AspNetCore.Mvc.NewtonsoftJson/10.0.16": {
       "type": "package",
       "serviceable": true,
-      "sha512": "sha512-EMDUybl6z95zX0YdLrTH8KnLyietzRQgseuzbEtiEpLy0nMXd2Xvvda09Q4DYGfeVRS1J1XQoTGCOEao6kJcgw==",
-      "path": "microsoft.aspnetcore.mvc.newtonsoftjson/10.0.0",
-      "hashPath": "microsoft.aspnetcore.mvc.newtonsoftjson.10.0.0.nupkg.sha512"
+      "sha512": "sha512-UMBx+2AiaMvm/48loU1FyIkcAMvLtgt/kVprp18AoqRTF0N5FuiUAKxsV+Fx1URffzmJKFeLorl34nYU8OBvQQ==",
+      "path": "microsoft.aspnetcore.mvc.newtonsoftjson/10.0.16",
+      "hashPath": "microsoft.aspnetcore.mvc.newtonsoftjson.10.0.16.nupkg.sha512"
     },
     "Microsoft.AspNetCore.Mvc.WebApiCompatShim/2.3.0": {
       "type": "package",

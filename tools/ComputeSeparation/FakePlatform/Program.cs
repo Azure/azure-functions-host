@@ -123,7 +123,8 @@ simulate.MapPost("/worker/{workerProxyName}/link", async (string workerProxyName
         return Results.NotFound($"Unknown worker proxy '{workerProxyName}'.");
     }
 
-    WorkerLink link = new(workerProxy.WorkerGrpcEndpoint.ToString());
+    WorkerLink link = new(workerProxy.WorkerGrpcEndpoint.ToString(),
+        new(RuntimeNamespace, options.HostContainerName, new(AppName, SiteId, StampName)));
     using HttpResponseMessage response = await clients.CreateClient(HostClient)
         .PutAsJsonAsync($"/admin/workers/{Uri.EscapeDataString(workerProxy.WorkerId)}", link, cancellationToken);
 
@@ -174,6 +175,11 @@ internal partial class Program
     private const string AppName = "aspire-sample-app";
     private const string HostClient = "host";
 
+    // Local Runtime identity values sent with each link; the Host container name is the Runtime pod name.
+    private const string RuntimeNamespace = "aspire";
+    private const int SiteId = 1;
+    private const string StampName = "aspire-local";
+
     private sealed class FakePlatformOptions
     {
         public required Uri HostUri { get; init; }
@@ -209,7 +215,11 @@ internal partial class Program
         bool IsAlwaysReady, Dictionary<string, string> Environment, string FunctionAppDirectory, int MaxHttpConcurrency,
         string? HttpProxyEndpoint);
 
-    private sealed record WorkerLink(string WorkerGrpcEndpoint);
+    private sealed record WorkerLink(string WorkerGrpcEndpoint, RuntimeIdentity RuntimeIdentity);
+
+    private sealed record RuntimeIdentity(string ResourceNamespace, string PodName, FunctionAppIdentity App);
+
+    private sealed record FunctionAppIdentity(string FunctionAppName, int FunctionAppSiteId, string AntaresStampName);
 
     private sealed record HostState(DateTimeOffset CreatedTime, long HttpCapacity, int LinkedWorkerCount);
 

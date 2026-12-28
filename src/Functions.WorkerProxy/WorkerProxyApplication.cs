@@ -110,6 +110,9 @@ internal static partial class WorkerProxyApplication
         builder.Logging.AddFilter<OpenTelemetryLoggerProvider>(
             WorkerProxyLogExporter.AssignmentCategory,
             LogLevel.Information);
+        builder.Logging.AddFilter<OpenTelemetryLoggerProvider>(
+            WorkerProxyLogExporter.PodStateManagerCategory,
+            LogLevel.Information);
         builder.Services.AddSingleton<TimeProvider>(TimeProvider.System);
         builder.Services.AddSingleton<IValidateOptions<TokenServiceProxyWorkerOptions>, TokenServiceProxyOptionsValidator<TokenServiceProxyWorkerOptions>>();
         builder.Services.AddSingleton<IValidateOptions<TokenServiceProxyWorkerOptions>, TokenServiceProxyWorkerOptionsValidator>();
@@ -120,6 +123,7 @@ internal static partial class WorkerProxyApplication
         builder.Services.AddSingleton<TokenServiceProxyService>();
         builder.Services.AddSingleton<TokenServiceProxyMiddleware>();
         builder.Services.AddSingleton<WorkerPodStateManager>();
+        builder.Services.AddHostedService<NeverLinkedTimeoutService>();
         builder.Services.ConfigureHttpJsonOptions(options =>
             options.SerializerOptions.TypeInfoResolverChain.Insert(0, WorkerProxyJsonContext.Default));
         builder.Services.AddSingleton<WorkerProxyEndpointConfiguration>();
@@ -152,7 +156,9 @@ internal static partial class WorkerProxyApplication
         options.IncludeFormattedMessage = true;
         options.IncludeScopes = true;
         options.AddProcessor(services => new SimpleLogRecordExportProcessor(
-            new WorkerProxyLogExporter(services.GetRequiredService<IWorkerSystemEventGenerator>())));
+            new WorkerProxyLogExporter(
+                services.GetRequiredService<IWorkerSystemEventGenerator>(),
+                services.GetRequiredService<WorkerPodStateManager>())));
     }
 
     private static void RegisterLifecycleEvents(WebApplication app)

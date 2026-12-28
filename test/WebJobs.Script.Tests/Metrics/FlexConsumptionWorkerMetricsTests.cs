@@ -12,6 +12,7 @@ using Microsoft.Azure.WebJobs.Script.WebHost;
 using Microsoft.Azure.WebJobs.Script.WebHost.Configuration;
 using Microsoft.Azure.WebJobs.Script.WebHost.Metrics;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Testing;
 using Microsoft.Extensions.Options;
 using Microsoft.WebJobs.Script.Tests;
 using Moq;
@@ -25,7 +26,7 @@ public sealed class FlexConsumptionWorkerMetricsTests : IDisposable
     private const string MetricsPath = @"C:\metrics";
     private readonly MockFileSystem _fileSystem = new();
     private readonly Mock<IHostMetricsProvider> _provider = new();
-    private readonly TestLogger<FlexConsumptionPerWorkerMetricsPublisher> _logger = new();
+    private readonly FakeLogger<FlexConsumptionPerWorkerMetricsPublisher> _logger = new();
     private readonly FlexConsumptionPerWorkerMetricsPublisher _publisher;
     private readonly FlexConsumptionMetricsPublisherOptions _options;
     private readonly HashSet<string> _stampedFiles = new(StringComparer.Ordinal);
@@ -33,10 +34,6 @@ public sealed class FlexConsumptionWorkerMetricsTests : IDisposable
 
     public FlexConsumptionWorkerMetricsTests()
     {
-        Mock<TimeProvider> time = new();
-        time.Setup(provider => provider.GetUtcNow()).Returns(() => new DateTimeOffset(_now));
-        Mock<IOptionsMonitor<StandbyOptions>> standby = new();
-        standby.SetupGet(options => options.CurrentValue).Returns(new StandbyOptions());
         _provider.SetupGet(provider => provider.InstanceId).Returns("runtime-pod");
         _provider.SetupGet(provider => provider.FunctionGroup).Returns("http");
         _options = new()
@@ -47,8 +44,7 @@ public sealed class FlexConsumptionWorkerMetricsTests : IDisposable
             InitialPublishDelayMS = (int)TimeSpan.FromDays(1).TotalMilliseconds,
             MetricsPublishIntervalMS = (int)TimeSpan.FromDays(1).TotalMilliseconds
         };
-        _publisher = new(new TestEnvironment(), standby.Object, Options.Create(_options), _logger,
-            _fileSystem, _provider.Object, time.Object);
+        _publisher = CreatePublisher(_logger);
     }
 
     [Fact]
@@ -62,14 +58,196 @@ public sealed class FlexConsumptionWorkerMetricsTests : IDisposable
 
         var metrics = Assert.Single(ReadMetrics());
         Assert.Equal("runtime-pod", metrics.InstanceId);
+        Assert.Equal("http", metrics.FunctionGroup);
         Assert.Equal(1, metrics.ExecutionCount);
         Assert.Equal(1000, metrics.ExecutionTimeMS);
+    }
+
+    [Theory]
+    [InlineData(false, "")]
+    [InlineData(true, "")]
+    [InlineData(false, "runtime-group")]
+    [InlineData(true, "runtime-group")]
+    public async Task OnPublishMetrics_UsesEachWorkersAssignmentInsteadOfRuntimeDimensions(bool runtimeAlwaysReady, string runtimeGroup)
+    {
+        _publisher.IsAlwaysReady = runtimeAlwaysReady;
+        _provider.SetupGet(provider => provider.FunctionGroup).Returns(runtimeGroup);
+        _publisher.WorkerLinked("http-ar", "http", true);
+        _publisher.WorkerLinked("http-od", "http", false);
+        _publisher.WorkerLinked("queue-ar", "function:QueueProcessor", true);
+        _publisher.WorkerLinked("queue-od", "function:QueueProcessor", false);
+        foreach (string workerId in new[] { "http-ar", "http-od", "queue-ar", "queue-od" })
+        {
+            Dispatch(workerId, workerId);
+        }
+
+        _now = _now.AddSeconds(1);
+        foreach (string workerId in new[] { "http-ar", "http-od", "queue-ar", "queue-od" })
+        {
+            _publisher.InvocationCompleted(workerId, success: true);
+        }
+
+        await PublishAsync();
+
+        var metrics = ReadMetrics().ToDictionary(record => record.InstanceId);
+        Assert.Equal(4, metrics.Count);
+        Assert.Equal("http", metrics["http-ar"].FunctionGroup);
+        Assert.Equal("http", metrics["http-od"].FunctionGroup);
+        Assert.Equal("function:QueueProcessor", metrics["queue-ar"].FunctionGroup);
+        Assert.Equal("function:QueueProcessor", metrics["queue-od"].FunctionGroup);
+        Assert.True(metrics["http-ar"].IsAlwaysReady);
+        Assert.True(metrics["queue-ar"].IsAlwaysReady);
+        Assert.False(metrics["http-od"].IsAlwaysReady);
+        Assert.False(metrics["queue-od"].IsAlwaysReady);
+        Assert.All(metrics.Values, record =>
+        {
+            Assert.Equal(1, record.ExecutionCount);
+            Assert.Equal(1, record.ExecutionSuccessCount);
+            Assert.Equal(1, record.StartedInvocationCount);
+            Assert.Equal(1000, record.ExecutionTimeMS);
+            Assert.Equal(1000, record.TotalTimeMS);
+        });
+        _provider.VerifyGet(provider => provider.FunctionGroup, Times.Never);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AlwaysReady_MixedWorkerModesPublishOnlyAssignedIdleBaseline(bool runtimeAlwaysReady)
+    {
+        _publisher.IsAlwaysReady = runtimeAlwaysReady;
+        _publisher.WorkerLinked("ar", "function:QueueProcessor", true);
+        _publisher.WorkerLinked("od", "http", false);
+        _now = _now.AddSeconds(1);
+        await PublishAsync();
+
+        var baseline = Assert.Single(ReadMetrics());
+        Assert.Equal("ar", baseline.InstanceId);
+        Assert.Equal("function:QueueProcessor", baseline.FunctionGroup);
+        Assert.True(baseline.IsAlwaysReady);
+        Assert.Equal(1000, baseline.TotalTimeMS);
+        Assert.Equal(0, baseline.ExecutionTimeMS);
+        Assert.Equal(0, baseline.ExecutionCount);
+
+        _publisher.WorkerUnlinked("ar");
+        _now = _now.AddMilliseconds(_options.KeepAliveIntervalMS);
+        await PublishAsync();
+        _now = _now.AddSeconds(1);
+        await PublishAsync();
+
+        var metrics = ReadMetrics();
+        Assert.Equal(2, metrics.Count(record => string.Equals(record.InstanceId, "ar", StringComparison.Ordinal)));
+        var keepAlive = Assert.Single(metrics.Where(record => string.Equals(record.InstanceId, "od", StringComparison.Ordinal)));
+        Assert.Equal("http", keepAlive.FunctionGroup);
+        Assert.False(keepAlive.IsAlwaysReady);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WorkerLinked_RepeatedLinkPreservesAssignmentAndInterval(bool initialAlwaysReady)
+    {
+        _publisher.WorkerLinked("worker", "function:QueueProcessor", initialAlwaysReady);
+        Dispatch("invocation", "worker");
+        _now = _now.AddSeconds(1);
+        _publisher.WorkerLinked("worker", "http", !initialAlwaysReady);
+        _now = _now.AddSeconds(1);
+        _publisher.InvocationCompleted("invocation", success: true);
+        await PublishAsync();
+
+        var metrics = Assert.Single(ReadMetrics());
+        Assert.Equal("function:QueueProcessor", metrics.FunctionGroup);
+        Assert.Equal(initialAlwaysReady, metrics.IsAlwaysReady);
+        Assert.Equal(2000, metrics.TotalTimeMS);
+        Assert.Equal(2000, metrics.ExecutionTimeMS);
+        Assert.Equal(1, metrics.ExecutionCount);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MissingBillingMode_TracksInvocationsAndOnlyBillsKnownWorkers(bool runtimeAlwaysReady)
+    {
+        _publisher.IsAlwaysReady = runtimeAlwaysReady;
+        _publisher.WorkerLinked("unknown", "function:QueueProcessor", null);
+        _publisher.WorkerLinked("unknown", "http", true);
+        _publisher.WorkerLinked("known", "http", true);
+        Dispatch("invocation", "unknown");
+        _now = _now.AddMilliseconds(_options.KeepAliveIntervalMS);
+        await PublishAsync();
+
+        var baseline = Assert.Single(ReadMetrics());
+        Assert.Equal("known", baseline.InstanceId);
+        Assert.Equal("http", baseline.FunctionGroup);
+        Assert.True(baseline.IsAlwaysReady);
+        Assert.Equal(_options.KeepAliveIntervalMS, baseline.TotalTimeMS);
+        Assert.Equal(0, baseline.ExecutionTimeMS);
+        Assert.Equal(0, baseline.ExecutionCount);
+
+        _publisher.InvocationCompleted("invocation", success: true);
+        Dispatch("next", "unknown");
+        _publisher.WorkerUnlinked("unknown");
+        _now = _now.AddSeconds(2);
+        await PublishAsync();
+
+        var records = ReadMetrics();
+        Assert.Equal(2, records.Count);
+        Assert.All(records, record =>
+        {
+            Assert.Equal("known", record.InstanceId);
+            Assert.Equal("http", record.FunctionGroup);
+            Assert.True(record.IsAlwaysReady);
+            Assert.Equal(0, record.ExecutionTimeMS);
+            Assert.Equal(0, record.ExecutionCount);
+        });
+        Assert.Single(records, record => record.TotalTimeMS == 2000);
+        var warning = Assert.Single(_logger.Collector.GetSnapshot().Where(message => message.Level == LogLevel.Warning));
+        Assert.Equal("WorkerBillingModeMissing", warning.Id.Name);
+        Assert.Equal("unknown", warning.GetStructuredStateValue("WorkerId"));
+        Assert.Equal("function:QueueProcessor", warning.GetStructuredStateValue("FunctionGroup"));
+        Assert.False(_publisher.TryDispatchInvocation("late", "unknown", () => true));
+        _provider.VerifyGet(provider => provider.FunctionGroup, Times.Never);
+    }
+
+    [Fact]
+    public async Task MissingBillingMode_WarningFailureDoesNotInterruptLinkOrBilling()
+    {
+        var logger = new Mock<ILogger<FlexConsumptionPerWorkerMetricsPublisher>>();
+        var failure = new InvalidOperationException("Warning sink unavailable");
+        logger.Setup(log => log.IsEnabled(LogLevel.Warning)).Returns(true);
+        logger.Setup(log => log.Log(LogLevel.Warning, It.Is<EventId>(id => string.Equals(id.Name, "WorkerBillingModeMissing", StringComparison.Ordinal)),
+            It.IsAny<It.IsAnyType>(), null, It.IsAny<Func<It.IsAnyType, Exception, string>>())).Throws(failure);
+        using var publisher = CreatePublisher(logger.Object);
+        publisher.WorkerLinked("unknown", "function:QueueProcessor", null);
+        Assert.True(publisher.TryDispatchInvocation("invocation", "unknown", () => true));
+        publisher.WorkerUnlinked("unknown");
+        publisher.WorkerLinked("known", "http", true);
+        _now = _now.AddSeconds(1);
+        await publisher.OnPublishMetrics(_now, ValueStopwatch.StartNew());
+
+        var metrics = Assert.Single(ReadMetrics());
+        Assert.Equal("known", metrics.InstanceId);
+        Assert.Equal("http", metrics.FunctionGroup);
+        Assert.True(metrics.IsAlwaysReady);
+        Assert.Equal(1000, metrics.TotalTimeMS);
+        logger.Verify(log => log.Log(LogLevel.Error, It.IsAny<EventId>(), It.IsAny<It.IsAnyType>(), failure,
+            It.IsAny<Func<It.IsAnyType, Exception, string>>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData(" ")]
+    public void WorkerLinked_MissingGroupRejectsAttribution(string functionGroup)
+    {
+        Assert.ThrowsAny<ArgumentException>(() => _publisher.WorkerLinked("worker", functionGroup, false));
+        Assert.False(_publisher.TryDispatchInvocation("invocation", "worker", () => true));
     }
 
     [Fact]
     public async Task Dispatch_WaitingForWorkerDoesNotMeterRuntimePreparation()
     {
-        _publisher.WorkerLinked("worker");
+        _publisher.WorkerLinked("worker", "http", false);
         _publisher.OnFunctionStarted("function", "invocation", _now);
         _now = _now.AddSeconds(10);
         await PublishAsync();
@@ -85,8 +263,8 @@ public sealed class FlexConsumptionWorkerMetricsTests : IDisposable
     [Fact]
     public async Task KeepAlive_PublishesEachLinkedIdleWorker()
     {
-        _publisher.WorkerLinked("first");
-        _publisher.WorkerLinked("second");
+        _publisher.WorkerLinked("first", "http", false);
+        _publisher.WorkerLinked("second", "http", false);
         _now = _now.AddMilliseconds(_options.KeepAliveIntervalMS);
         await PublishAsync();
 
@@ -104,7 +282,7 @@ public sealed class FlexConsumptionWorkerMetricsTests : IDisposable
     public async Task DispatchAccepted_TracksInvocationUntilCompletion()
     {
         await PublishAsync();
-        _publisher.WorkerLinked("worker");
+        _publisher.WorkerLinked("worker", "http", false);
         Mock<Func<bool>> dispatch = new();
         dispatch.Setup(post => post()).Returns(true);
 
@@ -124,7 +302,7 @@ public sealed class FlexConsumptionWorkerMetricsTests : IDisposable
     public async Task Completion_CountsOnceDespiteLateCancellationAndDuplicateCompletion()
     {
         using CancellationTokenSource cancellation = new();
-        _publisher.WorkerLinked("worker");
+        _publisher.WorkerLinked("worker", "http", false);
         Dispatch("invocation", "worker");
         _now = _now.AddSeconds(1);
         _publisher.InvocationCompleted("invocation", success: false);
@@ -143,7 +321,7 @@ public sealed class FlexConsumptionWorkerMetricsTests : IDisposable
     public async Task OnPublishMetrics_FiveInvocationsUseWorkerIdentity()
     {
         const string workerId = "0--dad293e8-bbb0-46f5-a7a7-75f331e3a55b";
-        _publisher.WorkerLinked(workerId);
+        _publisher.WorkerLinked(workerId, "http", false);
         for (int i = 0; i < 5; i++)
         {
             string invocationId = i.ToString();
@@ -167,8 +345,8 @@ public sealed class FlexConsumptionWorkerMetricsTests : IDisposable
     [Fact]
     public async Task OnPublishMetrics_TracksSuccessPerWorkerAndResetsBetweenPublications()
     {
-        _publisher.WorkerLinked("worker-a");
-        _publisher.WorkerLinked("worker-b");
+        _publisher.WorkerLinked("worker-a", "http", false);
+        _publisher.WorkerLinked("worker-b", "http", false);
         Dispatch("success", "worker-a");
         Dispatch("failure", "worker-b");
         _now = _now.AddSeconds(1);
@@ -198,7 +376,7 @@ public sealed class FlexConsumptionWorkerMetricsTests : IDisposable
     public async Task WorkerUnlinked_DoesNotCountLateSuccess()
     {
         using CancellationTokenSource cancellation = new();
-        _publisher.WorkerLinked("worker");
+        _publisher.WorkerLinked("worker", "http", false);
         Dispatch("invocation", "worker");
         _now = _now.AddSeconds(1);
         _publisher.WorkerUnlinked("worker");
@@ -214,8 +392,8 @@ public sealed class FlexConsumptionWorkerMetricsTests : IDisposable
     [Fact]
     public async Task OnPublishMetrics_ConcurrentWorkersProduceIndependentFiles()
     {
-        _publisher.WorkerLinked("worker-a");
-        _publisher.WorkerLinked("worker-b");
+        _publisher.WorkerLinked("worker-a", "http", false);
+        _publisher.WorkerLinked("worker-b", "http", false);
         Dispatch("a1", "worker-a");
         Dispatch("b1", "worker-b");
         _now = _now.AddSeconds(1);
@@ -236,7 +414,7 @@ public sealed class FlexConsumptionWorkerMetricsTests : IDisposable
     [Fact]
     public async Task OnPublishMetrics_OverlappingInvocationsMeterWorkerTimeOnce()
     {
-        _publisher.WorkerLinked("worker");
+        _publisher.WorkerLinked("worker", "http", false);
         Dispatch("first", "worker");
         _now = _now.AddMilliseconds(500);
         Dispatch("second", "worker");
@@ -255,7 +433,7 @@ public sealed class FlexConsumptionWorkerMetricsTests : IDisposable
     [Fact]
     public async Task OnPublishMetrics_ActiveWorkerPublishesEvenInsidePreviouslyRoundedTime()
     {
-        _publisher.WorkerLinked("worker");
+        _publisher.WorkerLinked("worker", "http", false);
         Dispatch("invocation", "worker");
         _now = _now.AddMilliseconds(200);
         await PublishAsync();
@@ -272,7 +450,7 @@ public sealed class FlexConsumptionWorkerMetricsTests : IDisposable
     [Fact]
     public async Task OnPublishMetrics_PreservesRoundingAcrossPublicationBoundaries()
     {
-        _publisher.WorkerLinked("worker");
+        _publisher.WorkerLinked("worker", "http", false);
         Dispatch("first", "worker");
         _now = _now.AddMilliseconds(200);
         await PublishAsync();
@@ -295,7 +473,7 @@ public sealed class FlexConsumptionWorkerMetricsTests : IDisposable
     [InlineData(true)]
     public async Task DispatchFailure_DoesNotLeaveAttributionOrBilling(bool throws)
     {
-        _publisher.WorkerLinked("worker");
+        _publisher.WorkerLinked("worker", "http", false);
         if (throws)
         {
             Assert.Throws<InvalidOperationException>(() =>
@@ -320,7 +498,7 @@ public sealed class FlexConsumptionWorkerMetricsTests : IDisposable
     public async Task Cancellation_ContinuesMeteringUntilActualCompletion()
     {
         using CancellationTokenSource cancellation = new();
-        _publisher.WorkerLinked("worker");
+        _publisher.WorkerLinked("worker", "http", false);
         Dispatch("invocation", "worker");
         _now = _now.AddSeconds(1);
         cancellation.Cancel();
@@ -347,7 +525,7 @@ public sealed class FlexConsumptionWorkerMetricsTests : IDisposable
     public async Task CancellationDuringDispatch_KeepsAcceptedInvocationActiveUntilCompletion()
     {
         using CancellationTokenSource cancellation = new();
-        _publisher.WorkerLinked("worker");
+        _publisher.WorkerLinked("worker", "http", false);
 
         Assert.True(_publisher.TryDispatchInvocation("invocation", "worker", () =>
         {
@@ -370,7 +548,7 @@ public sealed class FlexConsumptionWorkerMetricsTests : IDisposable
     [Fact]
     public async Task WorkerUnlinked_FinalizesOutstandingActivityAndStopsKeepAlives()
     {
-        _publisher.WorkerLinked("worker");
+        _publisher.WorkerLinked("worker", "http", false);
         Dispatch("invocation", "worker");
         _now = _now.AddSeconds(1);
         _publisher.WorkerUnlinked("worker");
@@ -390,10 +568,9 @@ public sealed class FlexConsumptionWorkerMetricsTests : IDisposable
     [Fact]
     public async Task AlwaysReady_PublishesIdleWorkersOnlyForTheirLinkedLifetime()
     {
-        _publisher.IsAlwaysReady = true;
-        _publisher.WorkerLinked("first");
+        _publisher.WorkerLinked("first", "http", true);
         _now = _now.AddSeconds(1);
-        _publisher.WorkerLinked("second");
+        _publisher.WorkerLinked("second", "http", true);
         _now = _now.AddSeconds(1);
         _publisher.WorkerUnlinked("first");
         _now = _now.AddSeconds(1);
@@ -424,9 +601,9 @@ public sealed class FlexConsumptionWorkerMetricsTests : IDisposable
         await PublishAsync();
 
         Assert.Empty(ReadMetrics());
-        Assert.Contains(_logger.GetLogMessages(), message =>
+        Assert.Contains(_logger.Collector.GetSnapshot(), message =>
             message.Level == LogLevel.Warning &&
-            message.FormattedMessage.Contains("No Runtime billing fallback", StringComparison.Ordinal));
+            message.Message.Contains("No Runtime billing fallback", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -438,7 +615,7 @@ public sealed class FlexConsumptionWorkerMetricsTests : IDisposable
             [Microsoft.Azure.WebJobs.Script.Metrics.HostMetrics.ActiveInvocationCount] = 25,
             [Microsoft.Azure.WebJobs.Script.Metrics.HostMetrics.AppFailureCount] = 3
         });
-        _publisher.WorkerLinked("worker");
+        _publisher.WorkerLinked("worker", "http", false);
         Dispatch("invocation", "worker");
         _now = _now.AddSeconds(1);
         await PublishAsync();
@@ -458,9 +635,8 @@ public sealed class FlexConsumptionWorkerMetricsTests : IDisposable
     [Fact]
     public async Task FileRetention_IsIndependentPerWorker()
     {
-        _publisher.WorkerLinked("worker-a");
-        _publisher.WorkerLinked("worker-b");
-        _publisher.IsAlwaysReady = true;
+        _publisher.WorkerLinked("worker-a", "http", true);
+        _publisher.WorkerLinked("worker-b", "http", true);
         _now = _now.AddSeconds(1);
         await PublishAsync();
         _publisher.WorkerUnlinked("worker-b");
@@ -479,11 +655,10 @@ public sealed class FlexConsumptionWorkerMetricsTests : IDisposable
     [InlineData(true)]
     public async Task FileRetention_ReclaimsRetiredWorkersAndPreservesFreshFinalRecords(bool hasLinkedWorker)
     {
-        _publisher.IsAlwaysReady = true;
         for (int i = 0; i < 100; i++)
         {
             string workerId = $"retired-{i}";
-            _publisher.WorkerLinked(workerId);
+            _publisher.WorkerLinked(workerId, "http", true);
             _now = _now.AddSeconds(1);
             _publisher.WorkerUnlinked(workerId);
             await PublishAsync();
@@ -491,7 +666,7 @@ public sealed class FlexConsumptionWorkerMetricsTests : IDisposable
 
         Assert.Equal(100, ReadMetrics().Count);
         _now += _options.WorkerMetricsFileRetentionPeriod;
-        _publisher.WorkerLinked("fresh-final");
+        _publisher.WorkerLinked("fresh-final", "http", true);
         _now = _now.AddSeconds(1);
         _publisher.WorkerUnlinked("fresh-final");
         await PublishAsync();
@@ -499,7 +674,7 @@ public sealed class FlexConsumptionWorkerMetricsTests : IDisposable
 
         if (hasLinkedWorker)
         {
-            _publisher.WorkerLinked("current");
+            _publisher.WorkerLinked("current", "http", true);
         }
 
         _now = _now.AddMinutes(1);
@@ -513,8 +688,7 @@ public sealed class FlexConsumptionWorkerMetricsTests : IDisposable
     public async Task FileRetention_UsesConfiguredPeriodAndPreservesExactBoundary()
     {
         _options.WorkerMetricsFileRetentionPeriod = TimeSpan.FromMinutes(2);
-        _publisher.IsAlwaysReady = true;
-        _publisher.WorkerLinked("retired");
+        _publisher.WorkerLinked("retired", "http", true);
         _now = _now.AddSeconds(1);
         _publisher.WorkerUnlinked("retired");
         await PublishAsync();
@@ -525,16 +699,15 @@ public sealed class FlexConsumptionWorkerMetricsTests : IDisposable
         _now = _now.AddTicks(1);
         await PublishAsync();
         Assert.Empty(ReadMetrics());
-        Assert.Contains(_logger.GetLogMessages(), message =>
+        Assert.Contains(_logger.Collector.GetSnapshot(), message =>
             message.Level == LogLevel.Debug &&
-            message.FormattedMessage.Contains("Deleted 1 expired Worker metrics file", StringComparison.Ordinal));
+            message.Message.Contains("Deleted 1 expired Worker metrics file", StringComparison.Ordinal));
     }
 
     [Fact]
     public async Task FileRetention_NonSeparatedFlexDoesNotExpireWorkerFiles()
     {
-        _publisher.IsAlwaysReady = true;
-        _publisher.WorkerLinked("retired");
+        _publisher.WorkerLinked("retired", "http", true);
         _publisher.WorkerUnlinked("retired");
         await PublishAsync();
         using var publisher = CreateTraditionalPublisher();
@@ -548,10 +721,9 @@ public sealed class FlexConsumptionWorkerMetricsTests : IDisposable
     [Fact]
     public async Task AlwaysReady_WorkerLinkedAfterPublicationTimestampDoesNotMoveBoundaryBackwards()
     {
-        _publisher.IsAlwaysReady = true;
         DateTime captured = _now;
         _now = _now.AddSeconds(1);
-        _publisher.WorkerLinked("worker");
+        _publisher.WorkerLinked("worker", "http", true);
 
         await _publisher.OnPublishMetrics(captured, ValueStopwatch.StartNew());
         Assert.Empty(ReadMetrics());
@@ -564,15 +736,23 @@ public sealed class FlexConsumptionWorkerMetricsTests : IDisposable
     [Fact]
     public async Task AlwaysReady_WorkerLinkedAndUnlinkedAfterPublicationTimestampUsesActualLifetime()
     {
-        _publisher.IsAlwaysReady = true;
         DateTime captured = _now;
         _now = _now.AddSeconds(1);
-        _publisher.WorkerLinked("worker");
+        _publisher.WorkerLinked("worker", "http", true);
         _now = _now.AddSeconds(2);
         _publisher.WorkerUnlinked("worker");
 
         await _publisher.OnPublishMetrics(captured, ValueStopwatch.StartNew());
         Assert.Equal(2000, Assert.Single(ReadMetrics()).TotalTimeMS);
+    }
+
+    private FlexConsumptionPerWorkerMetricsPublisher CreatePublisher(ILogger<FlexConsumptionPerWorkerMetricsPublisher> logger)
+    {
+        Mock<TimeProvider> time = new();
+        time.Setup(provider => provider.GetUtcNow()).Returns(() => new DateTimeOffset(_now));
+        Mock<IOptionsMonitor<StandbyOptions>> standby = new();
+        standby.SetupGet(options => options.CurrentValue).Returns(new StandbyOptions());
+        return new(new TestEnvironment(), standby.Object, Options.Create(_options), logger, _fileSystem, _provider.Object, time.Object);
     }
 
     private FlexConsumptionMetricsPublisher CreateTraditionalPublisher()

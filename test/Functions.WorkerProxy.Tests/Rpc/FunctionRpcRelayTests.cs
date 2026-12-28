@@ -349,6 +349,7 @@ public partial class FunctionRpcRelayTests
             await runtimeContext.RunUntilAsync(runtimeTask, timeout.Token);
 
             Assert.True(manager.State.RemovalRequested);
+            Assert.False(WorkerOriginState.FromState(manager.State).IsUnhealthy);
             Assert.Equal(FunctionRpcRelaySide.Runtime, workerState.Side);
             Assert.Same(expectedException, workerState.Exception);
             Assert.Same(workerState, await runtimeTask);
@@ -358,6 +359,230 @@ public partial class FunctionRpcRelayTests
             timeout.Cancel();
             using CancellationTokenSource cleanupTimeout = new(TestTimeout);
             await runtimeContext.RunUntilAsync(Task.WhenAll(runtimeTask, workerTask), cleanupTimeout.Token);
+        }
+    }
+
+    [Theory]
+    [InlineData(StatusResult.Types.Status.Failure, true, null, true, false)]
+    [InlineData(StatusResult.Types.Status.Failure, true, nameof(FunctionRpcRelaySide.Runtime), true, false)]
+    [InlineData(StatusResult.Types.Status.Failure, true, nameof(FunctionRpcRelaySide.Worker), true, false)]
+    [InlineData(StatusResult.Types.Status.Failure, true, null, false, false)]
+    [InlineData(StatusResult.Types.Status.Failure, true, nameof(FunctionRpcRelaySide.Runtime), false, false)]
+    [InlineData(StatusResult.Types.Status.Failure, false, null, true, false)]
+    [InlineData(StatusResult.Types.Status.Cancelled, true, null, true, false)]
+    [InlineData(StatusResult.Types.Status.Failure, true, null, true, true)]
+    [InlineData(StatusResult.Types.Status.Failure, true, nameof(FunctionRpcRelaySide.Worker), true, true)]
+    public async Task Relay_AttributesOnlyDeliveredCorrelatedInitializationFailures(
+        StatusResult.Types.Status status, bool correlated, string? closingSide, bool assigned, bool writeFails)
+    {
+        FunctionRpcRelaySide? sideClosingBeforeWrite = closingSide is null ? null : Enum.Parse<FunctionRpcRelaySide>(closingSide);
+        WorkerPodStateManager manager = CreatePodStateManager();
+        await using FunctionRpcRelay relay = CreateInProcessRelay(manager);
+        using CancellationTokenSource timeout = new(TestTimeout);
+        Channel<StreamingMessage> runtimeMessages = Channel.CreateUnbounded<StreamingMessage>();
+        Channel<StreamingMessage> workerMessages = Channel.CreateUnbounded<StreamingMessage>();
+        Channel<StreamingMessage> toWorker = Channel.CreateUnbounded<StreamingMessage>();
+        Channel<StreamingMessage> toRuntime = Channel.CreateUnbounded<StreamingMessage>();
+        TaskCompletionSource writeCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Mock<IServerStreamWriter<StreamingMessage>> runtimeWriter = new(MockBehavior.Strict);
+        runtimeWriter.Setup(writer => writer.WriteAsync(It.IsAny<StreamingMessage>(), It.IsAny<CancellationToken>()))
+            .Returns(async (StreamingMessage message, CancellationToken cancellationToken) =>
+            {
+                await toRuntime.Writer.WriteAsync(message, cancellationToken);
+                if (message.WorkerInitResponse is not null)
+                {
+                    await writeCompletion.Task;
+                }
+            });
+        Task<FunctionRpcRelayTerminalState> runtimeTask = relay.AttachAsync(FunctionRpcRelaySide.Runtime,
+            CreateMessageReader(runtimeMessages.Reader), runtimeWriter.Object, timeout.Token);
+        Task<FunctionRpcRelayTerminalState> workerTask = relay.AttachAsync(FunctionRpcRelaySide.Worker,
+            CreateMessageReader(workerMessages.Reader), CreateMessageWriter(toWorker.Writer), timeout.Token);
+        bool expectedUnhealthy = status == StatusResult.Types.Status.Failure && correlated && assigned && !writeFails;
+
+        try
+        {
+            StreamingMessage init = new() { RequestId = "init", WorkerInitRequest = new() };
+            StreamingMessage start = CreateStartStream();
+            await workerMessages.Writer.WriteAsync(start, timeout.Token);
+            Assert.Equal(start, await toRuntime.Reader.ReadAsync(timeout.Token));
+            await runtimeMessages.Writer.WriteAsync(init, timeout.Token);
+            Assert.Equal(init, await toWorker.Reader.ReadAsync(timeout.Token));
+            if (assigned)
+            {
+                Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(CreateWorkerAssignment()));
+            }
+
+            if (sideClosingBeforeWrite is FunctionRpcRelaySide.Worker)
+            {
+                Task<WorkerStatePollResult> drainPoll = manager.WaitForChangeAsync(manager.State.Revision, timeout.Token);
+                await runtimeMessages.Writer.WriteAsync(new() { WorkerDraining = new() }, timeout.Token);
+                Assert.True(Assert.IsType<WorkerPodState>((await drainPoll).State).IsDraining);
+            }
+
+            StreamingMessage response = new()
+            {
+                RequestId = correlated ? init.RequestId : "stale-init",
+                WorkerInitResponse = new() { Result = new() { Status = status } }
+            };
+            await workerMessages.Writer.WriteAsync(response, timeout.Token);
+            Assert.Equal(response, await toRuntime.Reader.ReadAsync(timeout.Token));
+            Assert.False(WorkerOriginState.FromState(manager.State).IsUnhealthy);
+
+            if (sideClosingBeforeWrite is { } side)
+            {
+                ChannelWriter<StreamingMessage> closingWriter = side is FunctionRpcRelaySide.Runtime ? runtimeMessages.Writer : workerMessages.Writer;
+                closingWriter.Complete();
+                FunctionRpcRelayTerminalState firstTermination = await workerTask.WaitAsync(timeout.Token);
+                Assert.Equal(side, firstTermination.Side);
+                Assert.Equal(FunctionRpcRelayTerminationReason.PeerClosed, firstTermination.Reason);
+                Assert.True(manager.State.RemovalRequested);
+                Assert.False(WorkerOriginState.FromState(manager.State).IsUnhealthy);
+            }
+
+            if (writeFails)
+            {
+                writeCompletion.SetException(new IOException("The Runtime write failed."));
+            }
+            else
+            {
+                writeCompletion.SetResult();
+                if (sideClosingBeforeWrite is null)
+                {
+                    StreamingMessage next = CreateMessage("after-init");
+                    await workerMessages.Writer.WriteAsync(next, timeout.Token);
+                    Assert.Equal(next, await toRuntime.Reader.ReadAsync(timeout.Token));
+                    Assert.Equal(expectedUnhealthy, WorkerOriginState.FromState(manager.State).IsUnhealthy);
+                }
+
+                runtimeMessages.Writer.TryComplete();
+            }
+
+            FunctionRpcRelayTerminalState runtimeState = await runtimeTask.WaitAsync(timeout.Token);
+            FunctionRpcRelayTerminationReason expectedReason = writeFails && sideClosingBeforeWrite is null
+                ? FunctionRpcRelayTerminationReason.Faulted : FunctionRpcRelayTerminationReason.PeerClosed;
+            Assert.Equal(sideClosingBeforeWrite ?? FunctionRpcRelaySide.Runtime, runtimeState.Side);
+            Assert.Equal(expectedReason, runtimeState.Reason);
+            Assert.Same(runtimeState, await workerTask.WaitAsync(timeout.Token));
+            Assert.True(manager.State.RemovalRequested);
+            Assert.Equal(expectedUnhealthy, WorkerOriginState.FromState(manager.State).IsUnhealthy);
+            if (sideClosingBeforeWrite is FunctionRpcRelaySide.Worker)
+            {
+                Assert.Equal(runtimeState.SessionId, manager.State.SessionId);
+                Assert.Equal(WorkerAssignmentResult.WorkerTerminated, manager.Assign(CreateWorkerAssignment()));
+            }
+        }
+        finally
+        {
+            writeCompletion.TrySetCanceled();
+        }
+    }
+
+    [Fact]
+    public async Task Relay_DrainedWorkerProtocolFaultRemainsUnhealthyWhenCallIsCanceled()
+    {
+        WorkerPodStateManager manager = CreatePodStateManager();
+        await using FunctionRpcRelay relay = CreateInProcessRelay(manager);
+        using CancellationTokenSource timeout = new(TestTimeout);
+        using CancellationTokenSource workerCancellation = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
+        Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(CreateWorkerAssignment()));
+
+        InvalidDataException protocolFault = new("Injected Worker protocol failure.");
+        Mock<IAsyncStreamReader<StreamingMessage>> reader = new(MockBehavior.Strict);
+        reader.SetupGet(stream => stream.Current).Returns(CreateStartStream());
+        reader.SetupSequence(stream => stream.MoveNext(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true)
+            .Returns(() =>
+            {
+                Assert.True(manager.OnWorkerDraining(Assert.IsType<long>(manager.State.SessionId)));
+                workerCancellation.Cancel();
+                return Task.FromException<bool>(protocolFault);
+            });
+
+        FunctionRpcRelayTerminalState terminalState = await relay.AttachAsync(
+            FunctionRpcRelaySide.Worker, reader.Object, new TestServerStreamWriter(), workerCancellation.Token).WaitAsync(timeout.Token);
+
+        Assert.Equal(FunctionRpcRelaySide.Worker, terminalState.Side);
+        Assert.Equal(FunctionRpcRelayTerminationReason.Canceled, terminalState.Reason);
+        Assert.Same(protocolFault, terminalState.Exception);
+        Assert.True(manager.State.RemovalRequested);
+        Assert.True(WorkerOriginState.FromState(manager.State).IsUnhealthy);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task Relay_RemovalRetainsAnIndependentWorkerProtocolFault(bool workerCancels, bool assigned)
+    {
+        WorkerPodStateManager manager = CreatePodStateManager();
+        await using FunctionRpcRelay relay = CreateInProcessRelay(manager);
+        using CancellationTokenSource timeout = new(TestTimeout);
+        using CancellationTokenSource workerCancellation = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
+        Channel<StreamingMessage> runtimeMessages = Channel.CreateUnbounded<StreamingMessage>();
+        Channel<StreamingMessage> toRuntime = Channel.CreateUnbounded<StreamingMessage>();
+        TaskCompletionSource malformedReadEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<bool> malformedRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        StreamingMessage start = CreateStartStream();
+        Mock<IAsyncStreamReader<StreamingMessage>> reader = new(MockBehavior.Strict);
+        reader.SetupSequence(stream => stream.Current)
+            .Returns(start)
+            .Returns(new StreamingMessage { WorkerInitResponse = new() });
+        reader.SetupSequence(stream => stream.MoveNext(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true)
+            .Returns(() =>
+            {
+                malformedReadEntered.SetResult();
+                return malformedRead.Task;
+            });
+        Task<FunctionRpcRelayTerminalState> runtimeTask = relay.AttachAsync(FunctionRpcRelaySide.Runtime,
+            CreateMessageReader(runtimeMessages.Reader), CreateMessageWriter(toRuntime.Writer), timeout.Token);
+        Task<FunctionRpcRelayTerminalState> workerTask = relay.AttachAsync(FunctionRpcRelaySide.Worker,
+            reader.Object, new TestServerStreamWriter(), workerCancellation.Token);
+
+        try
+        {
+            Assert.Equal(start, await toRuntime.Reader.ReadAsync(timeout.Token));
+            await malformedReadEntered.Task.WaitAsync(timeout.Token);
+            if (assigned)
+            {
+                Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(CreateWorkerAssignment()));
+            }
+
+            if (workerCancels)
+            {
+                Task<WorkerStatePollResult> drainPoll = manager.WaitForChangeAsync(manager.State.Revision, timeout.Token);
+                await runtimeMessages.Writer.WriteAsync(new() { WorkerDraining = new() }, timeout.Token);
+                Assert.True(Assert.IsType<WorkerPodState>((await drainPoll).State).IsDraining);
+                await workerCancellation.CancelAsync();
+            }
+            else
+            {
+                runtimeMessages.Writer.Complete();
+            }
+
+            FunctionRpcRelayTerminalState terminalState = await runtimeTask.WaitAsync(timeout.Token);
+            FunctionRpcRelayTerminationReason expectedReason = workerCancels
+                ? FunctionRpcRelayTerminationReason.Canceled : FunctionRpcRelayTerminationReason.PeerClosed;
+            Assert.Equal(workerCancels ? FunctionRpcRelaySide.Worker : FunctionRpcRelaySide.Runtime, terminalState.Side);
+            Assert.Equal(expectedReason, terminalState.Reason);
+            Assert.Same(terminalState, await workerTask.WaitAsync(timeout.Token));
+            Assert.True(manager.State.RemovalRequested);
+            Assert.False(WorkerOriginState.FromState(manager.State).IsUnhealthy);
+            long? removedSessionId = manager.State.SessionId;
+            Assert.Equal<long?>(workerCancels ? terminalState.SessionId : null, removedSessionId);
+
+            Task<WorkerStatePollResult> failurePoll = manager.WaitForChangeAsync(manager.State.Revision, timeout.Token);
+            malformedRead.SetResult(true);
+            WorkerPodState failed = Assert.IsType<WorkerPodState>((await failurePoll).State);
+            Assert.True(failed.RemovalRequested);
+            Assert.Equal(removedSessionId, failed.SessionId);
+            Assert.Equal(WorkerAssignmentState.Failed, failed.AssignmentState);
+            Assert.True(WorkerOriginState.FromState(failed).IsUnhealthy);
+        }
+        finally
+        {
+            malformedRead.TrySetCanceled();
         }
     }
 
@@ -401,7 +626,8 @@ public partial class FunctionRpcRelayTests
                 workerMessages.Writer.Complete();
             }
 
-            Assert.Equal(WorkerAssignmentState.Terminated, (await terminationPoll).State?.AssignmentState);
+            Assert.Equal(shutdown ? WorkerAssignmentState.Terminated : WorkerAssignmentState.Failed,
+                (await terminationPoll).State?.AssignmentState);
         }
         finally
         {
