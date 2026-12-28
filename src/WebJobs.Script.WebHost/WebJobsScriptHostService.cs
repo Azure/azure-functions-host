@@ -293,7 +293,7 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost
             var functionsWebsiteTimeZone = _environment.GetEnvironmentVariable(EnvironmentSettingNames.FunctionsWebsiteTimeZone);
 
             // If we have a linux consumption app and the time zone env variable is set, log a warning and diagnostic event
-            if (_environment.IsLinuxConsumptionOnAtlas() &&
+            if ((_environment.IsLinuxConsumptionOnAtlas() || _environment.IsLinuxConsumptionOnLegion()) &&
                 (!string.IsNullOrEmpty(functionsTimeZone) ||
                 !string.IsNullOrEmpty(functionsWebsiteTimeZone)))
             {

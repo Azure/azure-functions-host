@@ -173,7 +173,7 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Management
                     var platformStoreTask = !isBackgroundSync && _environment.ShouldNotifyPlatformOnSync()
                         ? NotifyPlatformTriggersStoreAsync()
                         : Task.FromResult(true);
-                    var (success, error) = await SetTriggersAsync(payload.Content);
+                    var (success, error) = await SetTriggersAsync(payload);
                     if (success && newHash != null)
                     {
                         await UpdateHashAsync(hashBlobClient, newHash);
@@ -425,7 +425,8 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Management
                 return new SyncTriggersPayload
                 {
                     Content = JsonConvert.SerializeObject(result),
-                    Count = count
+                    Count = count,
+                    IsMinimal = true
                 };
             }
 
@@ -490,8 +491,9 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Management
             }
 
             string json = JsonConvert.SerializeObject(result);
+            bool useMinimalPayload = json.Length > ScriptConstants.MaxTriggersStringLength && !_environment.IsKubernetesManagedHosting();
 
-            if (json.Length > ScriptConstants.MaxTriggersStringLength && !_environment.IsKubernetesManagedHosting())
+            if (useMinimalPayload)
             {
                 // The settriggers call to the FE enforces a max request size limit.
                 // If we're over limit, revert to the minimal triggers format.
@@ -504,7 +506,8 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Management
             return new SyncTriggersPayload
             {
                 Content = json,
-                Count = count
+                Count = count,
+                IsMinimal = useMinimalPayload
             };
         }
 
@@ -832,10 +835,10 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Management
 
         // This function will call POST https://{app}.azurewebsites.net/operation/settriggers with the content
         // of triggers. It'll verify app ownership using a site token valid for 5 minutes. It should be plenty.
-        private async Task<(bool Success, string ErrorMessage)> SetTriggersAsync(string content)
+        private async Task<(bool Success, string ErrorMessage)> SetTriggersAsync(SyncTriggersPayload payload)
         {
             // sanitize the content before logging
-            var sanitizedContent = JToken.Parse(content);
+            var sanitizedContent = JToken.Parse(payload.Content);
             if (sanitizedContent.Type == JTokenType.Object)
             {
                 ((JObject)sanitizedContent).Remove("secrets");
@@ -847,7 +850,7 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Management
                 var requestId = Guid.NewGuid().ToString();
                 request.Headers.Add(ScriptConstants.AntaresLogIdHeaderName, requestId);
                 request.Headers.Add("User-Agent", ScriptConstants.FunctionsUserAgent);
-                request.Content = new StringContent(content, Encoding.UTF8, "application/json");
+                request.Content = new StringContent(payload.Content, Encoding.UTF8, "application/json");
 
                 string jwtToken = JwtTokenHelper.CreateToken(DateTime.UtcNow.AddMinutes(5));
                 request.Headers.Add(ScriptConstants.SiteTokenHeaderName, jwtToken);
@@ -876,7 +879,19 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Management
                 else
                 {
                     string message = $"SyncTriggers call failed (StatusCode={response.StatusCode}).";
-                    _logger.LogDebug(message);
+                    long? payloadSize = request.Content.Headers.ContentLength;
+                    if (payload.IsMinimal && payloadSize is > ScriptConstants.MaxTriggersStringLength
+                        && response.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.RequestEntityTooLarge
+                        && !_environment.IsAnyKubernetesEnvironment())
+                    {
+                        _logger.LogError("SyncTriggers call failed (StatusCode={StatusCode}). The minimal payload size of {PayloadSize} bytes exceeds the limit of {PayloadLimit} bytes.",
+                            response.StatusCode, payloadSize, ScriptConstants.MaxTriggersStringLength);
+                    }
+                    else
+                    {
+                        _logger.LogDebug(message);
+                    }
+
                     return (false, message);
                 }
             }
@@ -912,6 +927,8 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Management
             public string Content { get; set; }
 
             public int Count { get; set; }
+
+            internal bool IsMinimal { get; init; }
         }
 
         private class DurableConfig
