@@ -7,6 +7,7 @@
 using Azure.Functions.ComputeSeparation;
 using Azure.Functions.Mtls;
 using Azure.Functions.Mtls.Tests;
+using Azure.Functions.WorkerProxy.Tests;
 using Microsoft.Extensions.Primitives;
 
 WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
@@ -23,8 +24,8 @@ foreach (WorkerProxyOptions workerProxy in options.WorkerProxies)
     builder.Services.AddHttpClient(workerProxy.Name, client =>
     {
         client.BaseAddress = workerProxy.ManagementUri;
-        client.DefaultRequestHeaders.Add(ManagementToken.HeaderName, ManagementToken.Create(
-            Convert.FromHexString(workerProxy.ContainerEncryptionKey), ManagementToken.LegionIssuer, workerProxy.PodName));
+        client.DefaultRequestHeaders.Add(ManagementTokenTestData.HeaderName,
+            ManagementTokenTestData.Create(workerProxy.PodName, workerProxy.ContainerEncryptionKey));
     });
 }
 

@@ -2,7 +2,6 @@
 // Licensed under the MIT License. See License.txt in the project root for license information.
 
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
@@ -14,6 +13,7 @@ using System.Threading.Tasks;
 using Azure.Functions.WorkerProxy.State;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Testing;
 using Microsoft.Extensions.Options;
 using Xunit;
 
@@ -89,9 +89,9 @@ public class ContainerManagementAuthenticationTests
     [InlineData("other algorithm", "Signature")]
     public async Task RejectedSiteToken_LogsOnlySafeFailureCategory(string scenario, string reason)
     {
-        LogCapture capture = new();
+        FakeLoggerProvider logs = new();
         await using WorkerProxyWebApplicationFactory factory = new(
-            configureServices: services => services.AddLogging(logging => logging.AddProvider(capture)));
+            configureServices: services => services.AddLogging(logging => logging.AddProvider(logs)));
         using HttpClient client = factory.CreateWorkerProxyClient(authenticate: false);
         using CancellationTokenSource timeout = new(TestTimeout);
         string[] tokens = CreateRejectedTokens(factory.CreateSiteToken())
@@ -100,11 +100,12 @@ public class ContainerManagementAuthenticationTests
         using HttpResponseMessage response = await SendAsync(client, "PUT", AssignPath, tokens, timeout.Token);
 
         Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
-        Assert.Contains(capture.Entries, entry => entry.Level is LogLevel.Warning
-            && string.Equals(entry.Message, $"Container management authentication failed: {reason}.", StringComparison.Ordinal));
+        IReadOnlyList<FakeLogRecord> records = logs.Collector.GetSnapshot();
+        Assert.Contains(records, record => record.Level is LogLevel.Warning
+            && string.Equals(record.Message, $"Container management authentication failed: {reason}.", StringComparison.Ordinal));
         foreach (string secret in tokens.Append(ManagementTokenTestData.Key).Append(OtherKey).Append("private-customer"))
         {
-            Assert.DoesNotContain(secret, capture.Text, StringComparison.Ordinal);
+            Assert.All(records, record => Assert.DoesNotContain(secret, $"{record.Message}{record.Exception}", StringComparison.Ordinal));
         }
     }
 
@@ -179,29 +180,5 @@ public class ContainerManagementAuthenticationTests
         }
 
         return await client.SendAsync(request, cancellationToken);
-    }
-
-    private sealed class LogCapture : ILoggerProvider
-    {
-        public ConcurrentQueue<(LogLevel Level, string Message)> Entries { get; } = new();
-
-        public string Text => string.Join(Environment.NewLine, Entries.Select(entry => entry.Message));
-
-        public ILogger CreateLogger(string categoryName) => new Logger(Entries);
-
-        public void Dispose()
-        {
-        }
-
-        private sealed class Logger(ConcurrentQueue<(LogLevel Level, string Message)> entries) : ILogger
-        {
-            public IDisposable? BeginScope<TState>(TState state)
-                where TState : notnull => null;
-
-            public bool IsEnabled(LogLevel logLevel) => true;
-
-            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
-                Func<TState, Exception?, string> formatter) => entries.Enqueue((logLevel, formatter(state, exception)));
-        }
     }
 }

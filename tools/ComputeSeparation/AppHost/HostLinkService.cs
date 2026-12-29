@@ -5,6 +5,7 @@ using System.Net;
 using System.Net.Http.Json;
 using Azure.Functions.Mtls;
 using Azure.Functions.Mtls.Tests;
+using Azure.Functions.WorkerProxy.Tests;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -150,8 +151,7 @@ internal sealed partial class HostLinkService(
             ?? throw new InvalidOperationException("The WorkerProxy HTTP endpoint was not allocated.");
         Uri proxyHttpUri = new(proxyHttpAddress);
         using HttpClient client = new() { BaseAddress = new Uri(proxyAddress), Timeout = Timeout.InfiniteTimeSpan };
-        client.DefaultRequestHeaders.Add(ManagementToken.HeaderName,
-            ManagementToken.Create(Convert.FromHexString(workerProxyKey), ManagementToken.LegionIssuer, workerPodName));
+        client.DefaultRequestHeaders.Add(ManagementTokenTestData.HeaderName, ManagementTokenTestData.Create(workerPodName, workerProxyKey));
         var assignment = new
         {
             startupMode = "Preconfigured",
