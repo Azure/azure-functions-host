@@ -11,7 +11,7 @@ namespace Microsoft.Azure.WebJobs.Script.Configuration
     public sealed class HostJsonFileConfigurationOptions
     {
         private const string ConfigProfileKey = "configurationProfile";
-        private const string ConfigProfileEnvKey = $"{ConfigurationSectionNames.JobHost}__{ConfigProfileKey}";
+        internal const string ConfigProfileEnvKey = $"{ConfigurationSectionNames.JobHost}__{ConfigProfileKey}";
 
         public HostJsonFileConfigurationOptions(ScriptApplicationHostOptions hostOptions)
         {

@@ -200,6 +200,11 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Managment
         [InlineData("{ extensions: {} }", "api")]
         [InlineData("{ extensions: { http: {} }", "api")]
         [InlineData("{ extensions: { http: { routePrefix: 'test' }, foo: {} } }", "test")]
+        [InlineData("{ configurationProfile: 'web-app-custom-handler' }", "")]
+        [InlineData("{ configurationProfile: 'mcp-custom-handler' }", "")]
+        [InlineData("{ configurationProfile: 'web-app-custom-handler', extensions: { http: { routePrefix: 'test' } } }", "test")]
+        [InlineData("{ configurationProfile: 'default' }", "api")]
+        [InlineData("{ configurationProfile: 'unknown' }", "api")]
         public async Task GetRoutePrefix_Succeeds(string content, string expected)
         {
             if (content != null)
@@ -209,6 +214,19 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Managment
 
             string prefix = await WebFunctionsManager.GetRoutePrefix(_testRootScriptPath);
             Assert.Equal(expected, prefix);
+        }
+
+        [Theory]
+        [InlineData("{ configurationProfile: 'web-app-custom-handler' }", "default", "api")]
+        [InlineData("{ configurationProfile: 'default' }", "web-app-custom-handler", "")]
+        public async Task GetRoutePrefix_ProfileFromEnvironment_TakesPrecedence(string content, string envProfile, string expected)
+        {
+            File.WriteAllText(_testHostConfigFilePath, content);
+
+            using (new TestScopedEnvironmentVariable("AzureFunctionsJobHost__configurationProfile", envProfile))
+            {
+                Assert.Equal(expected, await WebFunctionsManager.GetRoutePrefix(_testRootScriptPath));
+            }
         }
 
         [Theory]

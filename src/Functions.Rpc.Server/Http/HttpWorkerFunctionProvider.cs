@@ -24,6 +24,7 @@ namespace Microsoft.Azure.WebJobs.Script.Workers.Http
         private readonly ILogger _logger;
         private ImmutableDictionary<string, ImmutableArray<string>> _errors = ImmutableDictionary<string, ImmutableArray<string>>.Empty;
         private static readonly JArray AllHttpMethods = BuildAllHttpMethods();
+        private static readonly HashSet<string> SupportedHttpMethods = new(AllHttpMethods.Select(m => (string)m), StringComparer.OrdinalIgnoreCase);
 
         public HttpWorkerFunctionProvider(IOptions<HttpWorkerOptions> httpWorkerOptions, IOptionsMonitor<LanguageWorkerOptions> languageWorkerOptions, IHostFunctionMetadataProvider hostFunctionMetadataProvider, ILogger<HttpWorkerFunctionProvider> logger)
         {
@@ -85,12 +86,27 @@ namespace Microsoft.Azure.WebJobs.Script.Workers.Http
             var metadataBuilder = ImmutableArray.CreateBuilder<FunctionMetadata>();
             var errorsBuilder = ImmutableDictionary.CreateBuilder<string, ImmutableArray<string>>();
 
+            var functionNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             int index = 0;
 
             foreach (var route in routes)
             {
-                var functionName = $"http-handler{++index}";
+                var functionName = route.Name ?? $"http-handler{index + 1}";
                 var routeTemplate = route.Route;
+                var errorKey = $"customHandler.http.routes[{index++}]";
+
+                if (route.Name is not null && !Utility.IsValidFunctionName(route.Name))
+                {
+                    AddError($"'{route.Name}' is not a valid function name.");
+                    continue;
+                }
+
+                var invalidMethods = route.Methods?.Where(m => !SupportedHttpMethods.Contains(m)).ToArray() ?? [];
+                if (invalidMethods.Length > 0)
+                {
+                    AddError($"Unsupported HTTP methods: {string.Join(", ", invalidMethods)}");
+                    continue;
+                }
 
                 if (string.IsNullOrWhiteSpace(routeTemplate))
                 {
@@ -104,6 +120,12 @@ namespace Microsoft.Azure.WebJobs.Script.Workers.Http
                     continue;
                 }
 
+                if (!functionNames.Add(functionName))
+                {
+                    AddError($"Function name '{functionName}' is used by more than one route.");
+                    continue;
+                }
+
                 metadataBuilder.Add(CreateHttpFunctionMetadata(route, functionName));
 
                 _logger.LogInformation(
@@ -114,9 +136,9 @@ namespace Microsoft.Azure.WebJobs.Script.Workers.Http
 
                 void AddError(string reason)
                 {
-                    errorsBuilder.Add(functionName, [reason]);
+                    errorsBuilder[errorKey] = [reason];
                     _logger.LogError(
-                        "Unable to create function {FunctionName} for route {Route} due to invalid route: {Reason}",
+                        "Unable to create function {FunctionName} for route {Route}: {Reason}",
                         functionName,
                         routeTemplate ?? "<null>",
                         reason);
@@ -151,7 +173,7 @@ namespace Microsoft.Azure.WebJobs.Script.Workers.Http
                 ["authLevel"] = route.AuthorizationLevel.ToString(),
                 ["direction"] = "in",
                 ["name"] = "req",
-                ["methods"] = AllHttpMethods,
+                ["methods"] = route.Methods is null or { Length: 0 } ? AllHttpMethods : new JArray(route.Methods.Select(m => m.ToUpperInvariant())),
                 ["route"] = route.Route
             };
 
