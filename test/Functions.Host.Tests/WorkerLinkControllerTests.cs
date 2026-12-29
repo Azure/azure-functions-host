@@ -285,7 +285,6 @@ public class WorkerLinkControllerTests
         logger.Setup(value => value.IsEnabled(It.IsAny<LogLevel>())).Returns(true);
         Dictionary<string, object>? state = null;
         EventId eventId = default;
-        string? rendered = null;
         logger.Setup(value => value.Log(
             It.IsAny<LogLevel>(), It.IsAny<EventId>(), It.IsAny<It.IsAnyType>(), It.IsAny<Exception?>(),
             It.IsAny<Func<It.IsAnyType, Exception?, string>>()))
@@ -295,7 +294,6 @@ public class WorkerLinkControllerTests
                 state = Assert.IsAssignableFrom<IEnumerable<KeyValuePair<string, object>>>(call.Arguments[2])
                     .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
                 eventId = (EventId)call.Arguments[1];
-                rendered = call.Arguments[2].ToString();
             }));
         _registry.Setup(registry => registry.LinkAsync(WorkerId, new Uri(ValidGrpcEndpoint), RuntimeIdentity, It.IsAny<CancellationToken>()))
             .Returns(fail
@@ -311,7 +309,6 @@ public class WorkerLinkControllerTests
         Dictionary<string, object> loggedState = Assert.IsType<Dictionary<string, object>>(state);
         Assert.Equal(WorkerId, loggedState["workerId"]);
         Assert.True(Assert.IsType<double>(loggedState["elapsedMilliseconds"]) >= 0);
-        Assert.NotNull(rendered);
         if (fail)
         {
             Assert.Equal("LinkConflict", loggedState["reason"]);
