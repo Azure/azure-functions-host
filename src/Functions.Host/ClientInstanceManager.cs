@@ -11,7 +11,6 @@ using Microsoft.Azure.WebJobs.Script.Diagnostics;
 using Microsoft.Azure.WebJobs.Script.WebHost;
 using Microsoft.Azure.WebJobs.Script.WebHost.Management;
 using Microsoft.Azure.WebJobs.Script.WebHost.Models;
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 namespace Azure.Functions.Host;
@@ -45,21 +44,14 @@ internal sealed class ClientInstanceManager : LegionInstanceManager
             return Task.FromResult<string?>(null);
         }
 
-        WorkerMtlsContext? mtls = assignmentContext.WorkerMtls;
-        if (mtls is null)
+        if (assignmentContext.WorkerMtls is null)
         {
             return Task.FromResult<string?>("workerMtls is required in split-compute mode.");
         }
 
-        if (!MtlsCredentials.TryLoad(
-            mtls.LeafCertificatePem,
-            mtls.LeafPrivateKeyPem,
-            mtls.CaTrustBundlePem,
-            mtls.ExpectedPeerSpiffeId,
-            out MtlsCredentials? credentials,
-            out string? invalidField))
+        if (!MtlsCredentials.TryLoad(GetCredentialData(assignmentContext), out MtlsCredentials? credentials, out var invalidFields))
         {
-            return Task.FromResult<string?>($"workerMtls.{invalidField} is missing or invalid.");
+            return Task.FromResult<string?>($"workerMtls.{invalidFields[0].Field} is missing or invalid.");
         }
 
         credentials.Dispose();
@@ -70,27 +62,17 @@ internal sealed class ClientInstanceManager : LegionInstanceManager
     /// <inheritdoc />
     protected override Task<string?> ApplyContextAsync(HostAssignmentContext assignmentContext)
     {
-        ArgumentNullException.ThrowIfNull(assignmentContext);
-
-        WorkerMtlsContext? mtls = assignmentContext.WorkerMtls;
-        _mtlsCredentials.Load(
-            mtls?.LeafCertificatePem,
-            mtls?.LeafPrivateKeyPem,
-            mtls?.CaTrustBundlePem,
-            mtls?.ExpectedPeerSpiffeId);
+        // A start-context assignment reaches this point without ValidateContext, so workerMtls can still be missing.
+        _mtlsCredentials.Load(GetCredentialData(assignmentContext));
 
         return Task.FromResult<string?>(null);
     }
 
-    internal static void LoadMtlsCredentials(IServiceProvider services, WorkerMtlsContext mtls)
+    private static MtlsCredentialData GetCredentialData(HostAssignmentContext assignmentContext) => new()
     {
-        ArgumentNullException.ThrowIfNull(services);
-        ArgumentNullException.ThrowIfNull(mtls);
-
-        services.GetRequiredService<RuntimeMtlsCredentialProvider>().Load(
-            mtls.LeafCertificatePem,
-            mtls.LeafPrivateKeyPem,
-            mtls.CaTrustBundlePem,
-            mtls.ExpectedPeerSpiffeId);
-    }
+        LeafCertificatePem = assignmentContext.WorkerMtls?.LeafCertificatePem,
+        LeafPrivateKeyPem = assignmentContext.WorkerMtls?.LeafPrivateKeyPem,
+        CaTrustBundlePem = assignmentContext.WorkerMtls?.CaTrustBundlePem?.ToArray(),
+        ExpectedPeerSpiffeId = assignmentContext.WorkerMtls?.ExpectedPeerSpiffeId,
+    };
 }

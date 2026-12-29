@@ -143,21 +143,15 @@ internal sealed partial class WorkerPodStateManager : IDisposable
     }
 
     /// <summary>
-    /// Gets the assigned in-memory mTLS credentials for Runtime-facing listeners, or <see langword="false"/>
-    /// before assignment, after removal has been requested, or after disposal.
+    /// Gets the assigned mTLS credentials for Runtime-facing listeners. They are unavailable before assignment, after
+    /// removal has been requested, and after disposal.
     /// </summary>
     public bool TryGetMtlsCredentials([NotNullWhen(true)] out MtlsCredentials? credentials)
     {
         lock (_stateLock)
         {
-            if (_disposed || _mtlsCredentials is null || _state.RemovalRequested)
-            {
-                credentials = null;
-                return false;
-            }
-
-            credentials = _mtlsCredentials;
-            return true;
+            credentials = _disposed || _state.RemovalRequested ? null : _mtlsCredentials;
+            return credentials is not null;
         }
     }
 
@@ -577,129 +571,86 @@ internal sealed partial class WorkerPodStateManager : IDisposable
     /// Records or replays assignment atomically with worker readiness and terminal state.
     /// </summary>
     /// <remarks>
-    /// Ownership of <paramref name="loadedMtls"/> transfers to this manager on acceptance and is disposed
-    /// otherwise. When omitted (unit tests constructing <see cref="WorkerAssignment"/> directly), credentials
-    /// are loaded once from <see cref="WorkerAssignment.Mtls"/>.
+    /// This manager owns <paramref name="mtlsCredentials"/> only when it returns <see cref="WorkerAssignmentResult.Created"/>;
+    /// otherwise, the caller must dispose them.
     /// </remarks>
-    public WorkerAssignmentResult Assign(WorkerAssignment assignment, MtlsCredentials? loadedMtls = null)
+    public WorkerAssignmentResult Assign(WorkerAssignment assignment, MtlsCredentials mtlsCredentials)
     {
         ArgumentNullException.ThrowIfNull(assignment);
+        ArgumentNullException.ThrowIfNull(mtlsCredentials);
 
-        try
+        lock (_stateLock)
         {
-            lock (_stateLock)
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            // Replay/conflict takes precedence over current readiness, including after the assigned stream terminates.
+            if (_assignment is not null)
             {
-                ObjectDisposedException.ThrowIf(_disposed, this);
-                if (TryResolveExistingAssignmentLocked(assignment, out WorkerAssignmentResult existingResult))
+                if (!_assignment.IsEquivalentTo(assignment) || !_mtlsCredentials!.IsEquivalentTo(mtlsCredentials))
                 {
-                    return existingResult;
+                    return WorkerAssignmentResult.AssignmentConflict;
+                }
+
+                return _state.AssignmentState is WorkerAssignmentState.Failed or WorkerAssignmentState.Terminated
+                    ? WorkerAssignmentResult.WorkerTerminated
+                    : WorkerAssignmentResult.AlreadyAssigned;
+            }
+
+            if (_state.RemovalRequested)
+            {
+                return WorkerAssignmentResult.WorkerNotReady;
+            }
+
+            if (_neverLinkedTimeout > TimeSpan.Zero &&
+                _neverLinkedOutcome == NeverLinkedOutcome.Pending &&
+                GetNeverLinkedElapsedLocked() >= _neverLinkedTimeout)
+            {
+                _neverLinkedRemovalLogPending = TrySelectRemovalRequestedLocked();
+                if (_neverLinkedRemovalLogPending)
+                {
+                    _neverLinkedRemovalElapsed = GetNeverLinkedElapsedLocked();
                 }
             }
 
-            if (loadedMtls is null && !MtlsCredentials.TryLoad(
-                assignment.Mtls.LeafCertificatePem,
-                assignment.Mtls.LeafPrivateKeyPem,
-                assignment.Mtls.CaTrustBundlePem,
-                assignment.Mtls.ExpectedPeerSpiffeId,
-                out loadedMtls,
-                out string? invalidField))
+            if (_state.RemovalRequested)
             {
-                throw new ArgumentException($"Assignment mtls.{invalidField} is invalid.", nameof(assignment));
+                return WorkerAssignmentResult.WorkerNotReady;
             }
 
-            lock (_stateLock)
+            if (_state.RuntimeIdentity is { } runtime &&
+                !string.Equals(runtime.App.AppName, assignment.FunctionAppName, StringComparison.Ordinal))
             {
-                ObjectDisposedException.ThrowIf(_disposed, this);
-                if (TryResolveExistingAssignmentLocked(assignment, out WorkerAssignmentResult racedResult))
-                {
-                    return racedResult;
-                }
-
-                // Accept either startup order; assignment acceptance alone does not make the Worker ready.
-                WorkerPodState assigned = _state with
-                {
-                    Revision = checked(_state.Revision + 1),
-                    AssignmentState = _state.IsWorkerReady
-                        ? WorkerAssignmentState.Ready
-                        : WorkerAssignmentState.Assigned,
-                    StartupMode = assignment.StartupMode,
-                    FunctionAppName = assignment.FunctionAppName,
-                    FunctionGroupName = assignment.FunctionGroupName,
-                    MaxHttpConcurrency = assignment.MaxHttpConcurrency,
-                    IsAlwaysReady = assignment.IsAlwaysReady,
-                    ConfigLastModifiedTime = assignment.ConfigLastModifiedTime,
-                    ContentLastModifiedTime = assignment.ContentLastModifiedTime
-                };
-
-                // The gate and publication share the lifecycle lock so only one identity is reserved.
-                if (Interlocked.CompareExchange(ref _assignmentClaimed, 1, 0) != 0)
-                {
-                    throw new InvalidOperationException("Assignment identity was claimed without a recorded assignment.");
-                }
-
-                _assignment = assignment;
-                _mtlsCredentials = loadedMtls;
-                loadedMtls = null;
-                _assigned.TrySetResult(assignment);
-                UpdateStateAndNotifyWaitersLocked(assigned);
-                return WorkerAssignmentResult.Created;
-            }
-        }
-        finally
-        {
-            loadedMtls?.Dispose();
-        }
-    }
-
-    private bool TryResolveExistingAssignmentLocked(WorkerAssignment assignment, out WorkerAssignmentResult result)
-    {
-        // Replay/conflict takes precedence over current readiness, including after the assigned stream terminates.
-        if (_assignment is not null)
-        {
-            if (!_assignment.IsEquivalentTo(assignment))
-            {
-                result = WorkerAssignmentResult.AssignmentConflict;
-                return true;
+                return WorkerAssignmentResult.AssignmentConflict;
             }
 
-            result = _state.AssignmentState is WorkerAssignmentState.Failed or WorkerAssignmentState.Terminated
-                ? WorkerAssignmentResult.WorkerTerminated
-                : WorkerAssignmentResult.AlreadyAssigned;
-            return true;
-        }
-
-        if (_state.RemovalRequested)
-        {
-            result = WorkerAssignmentResult.WorkerNotReady;
-            return true;
-        }
-
-        if (_neverLinkedTimeout > TimeSpan.Zero &&
-            _neverLinkedOutcome == NeverLinkedOutcome.Pending &&
-            GetNeverLinkedElapsedLocked() >= _neverLinkedTimeout)
-        {
-            _neverLinkedRemovalLogPending = TrySelectRemovalRequestedLocked();
-            if (_neverLinkedRemovalLogPending)
+            // Accept either startup order; assignment acceptance alone does not make the Worker ready.
+            WorkerPodState assigned = _state with
             {
-                _neverLinkedRemovalElapsed = GetNeverLinkedElapsedLocked();
+                Revision = checked(_state.Revision + 1),
+                AssignmentState = _state.IsWorkerReady
+                    ? WorkerAssignmentState.Ready
+                    : WorkerAssignmentState.Assigned,
+                StartupMode = assignment.StartupMode,
+                FunctionAppName = assignment.FunctionAppName,
+                FunctionGroupName = assignment.FunctionGroupName,
+                MaxHttpConcurrency = assignment.MaxHttpConcurrency,
+                IsAlwaysReady = assignment.IsAlwaysReady,
+                ConfigLastModifiedTime = assignment.ConfigLastModifiedTime,
+                ContentLastModifiedTime = assignment.ContentLastModifiedTime
+            };
+
+            // The gate and publication share the lifecycle lock so only one identity is reserved.
+            if (Interlocked.CompareExchange(ref _assignmentClaimed, 1, 0) != 0)
+            {
+                throw new InvalidOperationException("Assignment identity was claimed without a recorded assignment.");
             }
-        }
 
-        if (_state.RemovalRequested)
-        {
-            result = WorkerAssignmentResult.WorkerNotReady;
-            return true;
+            _assignment = assignment;
+            _mtlsCredentials = mtlsCredentials;
+            _assigned.TrySetResult(assignment);
+            UpdateStateAndNotifyWaitersLocked(assigned);
+            return WorkerAssignmentResult.Created;
         }
-
-        if (_state.RuntimeIdentity is { } runtime &&
-            !string.Equals(runtime.App.AppName, assignment.FunctionAppName, StringComparison.Ordinal))
-        {
-            result = WorkerAssignmentResult.AssignmentConflict;
-            return true;
-        }
-
-        result = default;
-        return false;
     }
 
     /// <summary>
@@ -839,20 +790,11 @@ internal sealed partial class WorkerPodStateManager : IDisposable
     /// <inheritdoc />
     public void Dispose()
     {
-        MtlsCredentials? credentials;
         lock (_stateLock)
         {
-            if (_disposed)
-            {
-                return;
-            }
-
             _disposed = true;
-            credentials = _mtlsCredentials;
-            _mtlsCredentials = null;
+            _mtlsCredentials?.Dispose();
         }
-
-        credentials?.Dispose();
     }
 
     /// <summary>

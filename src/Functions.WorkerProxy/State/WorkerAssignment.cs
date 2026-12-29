@@ -4,7 +4,6 @@
 using System;
 using System.Collections.Frozen;
 using System.Collections.Generic;
-using Azure.Functions.Mtls;
 using Azure.Functions.WorkerProxy.Http;
 
 namespace Azure.Functions.WorkerProxy.State;
@@ -33,7 +32,6 @@ internal sealed class WorkerAssignment
         bool isAlwaysReady,
         IReadOnlyDictionary<string, string> environment,
         string functionAppDirectory,
-        MtlsCredentialData mtls,
         int? maxHttpConcurrency = null,
         string? httpProxyEndpoint = null,
         long? configLastModifiedTime = null,
@@ -48,7 +46,6 @@ internal sealed class WorkerAssignment
         ArgumentException.ThrowIfNullOrWhiteSpace(functionGroupName);
         ArgumentNullException.ThrowIfNull(environment);
         ArgumentNullException.ThrowIfNull(functionAppDirectory);
-        ArgumentNullException.ThrowIfNull(mtls);
         if (startupMode is WorkerStartupMode.SpecializationRequired)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(functionAppDirectory);
@@ -64,7 +61,7 @@ internal sealed class WorkerAssignment
         Uri? resolvedHttpProxyEndpoint = null;
         if (httpProxyEndpoint is not null
             && !WorkerHttpProxyEndpointResolver.TryResolve(
-                httpProxyEndpoint, WorkerProxyEndpointConfiguration.RuntimeFacingScheme, out resolvedHttpProxyEndpoint))
+                httpProxyEndpoint, WorkerProxyEndpointConfiguration.HttpListenerScheme, out resolvedHttpProxyEndpoint))
         {
             throw new ArgumentException("The HTTP proxy endpoint must be a scheme-less authority.", nameof(httpProxyEndpoint));
         }
@@ -83,7 +80,6 @@ internal sealed class WorkerAssignment
         // Read-only input can still wrap a mutable dictionary. Freeze it so later caller edits cannot change retry identity.
         Environment = environment.ToFrozenDictionary(StringComparer.Ordinal);
         FunctionAppDirectory = functionAppDirectory;
-        Mtls = mtls;
         HttpProxyEndpoint = httpProxyEndpoint;
         ResolvedHttpProxyEndpoint = resolvedHttpProxyEndpoint;
         ConfigLastModifiedTime = configLastModifiedTime;
@@ -109,11 +105,6 @@ internal sealed class WorkerAssignment
     public FrozenDictionary<string, string> Environment { get; }
 
     public string FunctionAppDirectory { get; }
-
-    /// <summary>
-    /// Gets the required mutual TLS credentials for Runtime-facing listeners. Never include in snapshots or logs.
-    /// </summary>
-    public MtlsCredentialData Mtls { get; }
 
     /// <summary>
     /// Gets the optional scheme-less HTTP proxy authority, retained verbatim for retry identity.
@@ -151,7 +142,6 @@ internal sealed class WorkerAssignment
             || ContentLastModifiedTime != other.ContentLastModifiedTime
             || IsAlwaysReady != other.IsAlwaysReady
             || !string.Equals(FunctionAppDirectory, other.FunctionAppDirectory, StringComparison.Ordinal)
-            || !Mtls.IsEquivalentTo(other.Mtls)
             || Environment.Count != other.Environment.Count)
         {
             return false;

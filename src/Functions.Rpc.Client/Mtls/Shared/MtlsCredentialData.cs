@@ -3,57 +3,21 @@
 
 #nullable enable
 
-using System;
-using System.Collections.Immutable;
-
 namespace Azure.Functions.Mtls;
 
 /// <summary>
-/// Captures immutable PEM mTLS credential inputs for assignment replay equality.
+/// PEM inputs for <see cref="MtlsCredentials"/>. This is also the <c>mtls</c> payload of <c>PUT /admin/worker/assignment</c>.
 /// </summary>
-internal sealed class MtlsCredentialData(
-    string leafCertificatePem,
-    string leafPrivateKeyPem,
-    ImmutableArray<string> caTrustBundlePem,
-    string expectedPeerSpiffeId)
+internal sealed record MtlsCredentialData
 {
-    public string LeafCertificatePem { get; } = leafCertificatePem;
+    public string? LeafCertificatePem { get; init; }
 
-    public string LeafPrivateKeyPem { get; } = leafPrivateKeyPem;
+    public string? LeafPrivateKeyPem { get; init; }
 
-    public ImmutableArray<string> CaTrustBundlePem { get; } = caTrustBundlePem;
+    public string?[]? CaTrustBundlePem { get; init; }
 
-    public string ExpectedPeerSpiffeId { get; } = expectedPeerSpiffeId;
+    public string? ExpectedPeerSpiffeId { get; init; }
 
-    /// <summary>
-    /// Compares all credential fields using ordinal equality for idempotent assignment replay checks.
-    /// </summary>
-    public bool IsEquivalentTo(MtlsCredentialData other)
-    {
-        ArgumentNullException.ThrowIfNull(other);
-
-        if (!string.Equals(LeafCertificatePem, other.LeafCertificatePem, StringComparison.Ordinal)
-            || !string.Equals(LeafPrivateKeyPem, other.LeafPrivateKeyPem, StringComparison.Ordinal)
-            || !string.Equals(ExpectedPeerSpiffeId, other.ExpectedPeerSpiffeId, StringComparison.Ordinal)
-            || CaTrustBundlePem.Length != other.CaTrustBundlePem.Length)
-        {
-            return false;
-        }
-
-        for (int i = 0; i < CaTrustBundlePem.Length; i++)
-        {
-            if (!string.Equals(CaTrustBundlePem[i], other.CaTrustBundlePem[i], StringComparison.Ordinal))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    /// <inheritdoc />
-    public override string ToString()
-    {
-        return nameof(MtlsCredentialData);
-    }
+    // A record prints every property by default, which would expose the private key.
+    public override string ToString() => nameof(MtlsCredentialData);
 }

@@ -37,11 +37,5 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Models
         /// </summary>
         [JsonProperty("expectedPeerSpiffeId")]
         public string ExpectedPeerSpiffeId { get; set; }
-
-        /// <inheritdoc />
-        public override string ToString()
-        {
-            return nameof(WorkerMtlsContext);
-        }
     }
 }

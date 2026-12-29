@@ -4,7 +4,6 @@
 #nullable enable
 
 using System;
-using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Azure.Functions.Mtls;
@@ -16,90 +15,47 @@ namespace Azure.Functions.Rpc.Client;
 /// </summary>
 internal sealed class RuntimeMtlsCredentialProvider : IDisposable
 {
-    private readonly Lock _syncLock = new();
-    private readonly TaskCompletionSource<MtlsCredentials> _credentialsReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private MtlsCredentials? _credentials;
-    private bool _disposed;
+    private readonly TaskCompletionSource<MtlsCredentials> _credentials = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    internal void Load(
-        string? leafCertificatePem,
-        string? leafPrivateKeyPem,
-        IReadOnlyList<string?>? caTrustBundlePem,
-        string? expectedPeerSpiffeId)
+    /// <summary>
+    /// Loads the credentials delivered by specialization, which happens at most once. Invalid credentials fail every
+    /// waiting and future link immediately.
+    /// </summary>
+    internal void Load(MtlsCredentialData data)
     {
-        if (!MtlsCredentials.TryLoad(
-            leafCertificatePem,
-            leafPrivateKeyPem,
-            caTrustBundlePem,
-            expectedPeerSpiffeId,
-            out MtlsCredentials? loaded,
-            out string? invalidField))
+        if (!MtlsCredentials.TryLoad(data, out MtlsCredentials? loaded, out var invalidFields))
         {
             WorkerLinkException failure = new(
                 WorkerLinkFailureReason.Unavailable,
-                $"Runtime workerMtls ({invalidField}) is invalid.");
-            lock (_syncLock)
-            {
-                if (_credentialsReady.TrySetException(failure))
-                {
-                    _ = _credentialsReady.Task.Exception;
-                }
-            }
-
+                $"Runtime workerMtls ({invalidFields[0].Field}) is invalid.");
+            TryFail(failure);
             throw failure;
         }
 
-        try
+        if (!_credentials.TrySetResult(loaded))
         {
-            lock (_syncLock)
-            {
-                ObjectDisposedException.ThrowIf(_disposed, this);
-                _credentials = loaded;
-                loaded = null;
-                _credentialsReady.TrySetResult(_credentials);
-            }
-        }
-        finally
-        {
-            loaded?.Dispose();
+            loaded.Dispose();
+            throw new InvalidOperationException("Runtime mTLS credentials are already loaded or can no longer be loaded.");
         }
     }
 
     internal Task<MtlsCredentials> WaitForCredentialsAsync(CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-
-        lock (_syncLock)
-        {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_credentials is { } ready)
-            {
-                return Task.FromResult(ready);
-            }
-        }
-
-        return _credentialsReady.Task.WaitAsync(cancellationToken);
-    }
+        => _credentials.Task.WaitAsync(cancellationToken);
 
     public void Dispose()
     {
-        MtlsCredentials? credentials;
-        lock (_syncLock)
+        if (!TryFail(new ObjectDisposedException(nameof(RuntimeMtlsCredentialProvider)))
+            && _credentials.Task.IsCompletedSuccessfully)
         {
-            if (_disposed)
-            {
-                return;
-            }
-
-            _disposed = true;
-            credentials = _credentials;
-            _credentials = null;
-            if (_credentialsReady.TrySetException(new ObjectDisposedException(nameof(RuntimeMtlsCredentialProvider))))
-            {
-                _ = _credentialsReady.Task.Exception;
-            }
+            _credentials.Task.Result.Dispose();
         }
+    }
 
-        credentials?.Dispose();
+    private bool TryFail(Exception exception)
+    {
+        bool failed = _credentials.TrySetException(exception);
+        _ = _credentials.Task.Exception; // Observe the failure; no link may be waiting for it.
+
+        return failed;
     }
 }

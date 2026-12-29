@@ -4,7 +4,9 @@
 #nullable enable
 
 using System;
+using System.Collections.Generic;
 using System.Formats.Asn1;
+using System.Linq;
 using System.Net.Security;
 using System.Security.Authentication;
 using System.Security.Cryptography;
@@ -18,7 +20,7 @@ namespace Azure.Functions.Mtls;
 internal static class MtlsCertificateValidator
 {
     private const string SubjectAlternativeNameOid = "2.5.29.17";
-    private static readonly Asn1Tag UriSanTag = new(TagClass.ContextSpecific, tagValue: 6, isConstructed: false);
+    private static readonly Asn1Tag UriSanTag = new(TagClass.ContextSpecific, tagValue: 6);
 
     /// <summary>
     /// Extended Key Usage OID required on WorkerProxy server leaf certificates (<c>id-kp-serverAuth</c>).
@@ -31,43 +33,17 @@ internal static class MtlsCertificateValidator
     public static readonly Oid ClientAuthOid = new("1.3.6.1.5.5.7.3.2", "Client Authentication");
 
     /// <summary>
-    /// Builds an in-memory custom-root <see cref="X509ChainPolicy"/> scoped exclusively to the pod's Regional CA trust bundle.
-    /// </summary>
-    public static X509ChainPolicy CreateChainPolicy(X509Certificate2Collection trustBundle, Oid requiredPeerEku)
-    {
-        ArgumentNullException.ThrowIfNull(trustBundle);
-        ArgumentNullException.ThrowIfNull(requiredPeerEku);
-
-        X509ChainPolicy policy = new()
-        {
-            TrustMode = X509ChainTrustMode.CustomRootTrust,
-            RevocationMode = X509RevocationMode.NoCheck,
-            DisableCertificateDownloads = true,
-            // Default is true: instructs X509Chain to validate against live UTC time rather than a fixed VerificationTime.
-            VerificationTimeIgnored = true,
-        };
-        policy.CustomTrustStore.AddRange(trustBundle);
-        policy.ApplicationPolicy.Add(requiredPeerEku);
-
-        return policy;
-    }
-
-    /// <summary>
     /// Creates fail-closed TLS 1.3 client authentication options for Runtime outbound connections to WorkerProxy.
     /// </summary>
     public static SslClientAuthenticationOptions CreateClientSslOptions(MtlsCredentials credentials)
     {
-        ArgumentNullException.ThrowIfNull(credentials);
-
-        X509Certificate2 leafCertificate = credentials.LeafCertificate;
-
         return new SslClientAuthenticationOptions
         {
             EnabledSslProtocols = SslProtocols.Tls13,
-            ClientCertificates = new X509CertificateCollection { leafCertificate },
+            ClientCertificates = new X509CertificateCollection { credentials.LeafCertificate },
             // Set both ClientCertificates and LocalCertificateSelectionCallback so SslStream never filters
             // out the leaf certificate based on server issuer-DN hints.
-            LocalCertificateSelectionCallback = (_, _, _, _, _) => leafCertificate,
+            LocalCertificateSelectionCallback = (_, _, _, _, _) => credentials.LeafCertificate,
             CertificateChainPolicy = CreateChainPolicy(credentials.TrustBundle, ServerAuthOid),
             RemoteCertificateValidationCallback = (_, certificate, _, sslPolicyErrors) =>
                 ValidatePeerCertificate(certificate, sslPolicyErrors, credentials.ExpectedPeerSpiffeId, ServerAuthOid),
@@ -79,14 +55,12 @@ internal static class MtlsCertificateValidator
     /// </summary>
     public static SslServerAuthenticationOptions CreateServerSslOptions(MtlsCredentials credentials)
     {
-        ArgumentNullException.ThrowIfNull(credentials);
-
         return new SslServerAuthenticationOptions
         {
-            ServerCertificateContext = credentials.GetServerCertificateContext(),
+            ServerCertificateContext = credentials.ServerCertificateContext,
             ClientCertificateRequired = true,
             EnabledSslProtocols = SslProtocols.Tls13,
-            CertificateChainPolicy = credentials.GetServerChainPolicy(),
+            CertificateChainPolicy = CreateChainPolicy(credentials.TrustBundle, ClientAuthOid),
             RemoteCertificateValidationCallback = (_, certificate, _, sslPolicyErrors) =>
                 ValidatePeerCertificate(certificate, sslPolicyErrors, credentials.ExpectedPeerSpiffeId, ClientAuthOid),
         };
@@ -102,90 +76,75 @@ internal static class MtlsCertificateValidator
         string expectedPeerSpiffeId,
         Oid requiredPeerEku)
     {
-        if (certificate is not X509Certificate2 cert2
-            || string.IsNullOrEmpty(expectedPeerSpiffeId)
-            || requiredPeerEku is null
+        if (certificate is not X509Certificate2 peer
             || (sslPolicyErrors & ~SslPolicyErrors.RemoteCertificateNameMismatch) != SslPolicyErrors.None)
         {
             return false;
         }
 
-        bool hasRequiredEku = false;
-        string? matchedUri = null;
+        bool isCertificateAuthority = peer.Extensions.OfType<X509BasicConstraintsExtension>()
+            .Any(extension => extension.CertificateAuthority);
 
-        foreach (X509Extension extension in cert2.Extensions)
+        // ApplicationPolicy accepts a certificate that has no EKU extension, so require the EKU explicitly.
+        bool hasRequiredEku = peer.Extensions.OfType<X509EnhancedKeyUsageExtension>()
+            .SelectMany(extension => extension.EnhancedKeyUsages.Cast<Oid>())
+            .Any(oid => string.Equals(oid.Value, requiredPeerEku.Value, StringComparison.Ordinal));
+
+        try
         {
-            if (extension is X509BasicConstraintsExtension basicConstraints && basicConstraints.CertificateAuthority)
-            {
-                return false;
-            }
-
-            if (extension is X509EnhancedKeyUsageExtension ekuExtension)
-            {
-                foreach (Oid oid in ekuExtension.EnhancedKeyUsages)
-                {
-                    if (string.Equals(oid.Value, requiredPeerEku.Value, StringComparison.Ordinal))
-                    {
-                        hasRequiredEku = true;
-                        break;
-                    }
-                }
-            }
-
-            if (string.Equals(extension.Oid?.Value, SubjectAlternativeNameOid, StringComparison.Ordinal))
-            {
-                if (!TryReadSingleUriSan(extension.RawData, ref matchedUri))
-                {
-                    return false;
-                }
-            }
+            return !isCertificateAuthority
+                && hasRequiredEku
+                && ReadUriSans(peer) is [string uri]
+                && string.Equals(uri, expectedPeerSpiffeId, StringComparison.Ordinal);
         }
-
-        if (!hasRequiredEku)
+        catch (AsnContentException)
         {
             return false;
         }
-
-        return string.Equals(matchedUri, expectedPeerSpiffeId, StringComparison.Ordinal);
     }
 
-    private static bool TryReadSingleUriSan(byte[] rawData, ref string? matchedUri)
+    // Trusts only the pod's Regional CA bundle. X509Chain evaluates validity against the current time for each handshake.
+    private static X509ChainPolicy CreateChainPolicy(X509Certificate2Collection trustBundle, Oid requiredPeerEku)
     {
-        try
+        X509ChainPolicy policy = new()
         {
-            AsnReader reader = new(rawData, AsnEncodingRules.DER);
+            TrustMode = X509ChainTrustMode.CustomRootTrust,
+            RevocationMode = X509RevocationMode.NoCheck,
+            DisableCertificateDownloads = true,
+        };
+        policy.CustomTrustStore.AddRange(trustBundle);
+        policy.ApplicationPolicy.Add(requiredPeerEku);
+
+        return policy;
+    }
+
+    // .NET exposes DNS and IP subject alternative names, but not URIs.
+    private static List<string> ReadUriSans(X509Certificate2 certificate)
+    {
+        List<string> uris = [];
+        foreach (X509Extension extension in certificate.Extensions)
+        {
+            if (!string.Equals(extension.Oid?.Value, SubjectAlternativeNameOid, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            AsnReader reader = new(extension.RawData, AsnEncodingRules.DER);
             AsnReader generalNames = reader.ReadSequence();
             reader.ThrowIfNotEmpty();
-
             while (generalNames.HasData)
             {
-                Asn1Tag tag = generalNames.PeekTag();
-                if (tag.TagClass == TagClass.ContextSpecific && tag.TagValue == 6)
+                if (generalNames.PeekTag().HasSameClassAndValue(UriSanTag))
                 {
-                    if (tag.IsConstructed)
-                    {
-                        return false;
-                    }
-
-                    string uri = generalNames.ReadCharacterString(UniversalTagNumber.IA5String, UriSanTag);
-                    if (matchedUri is not null)
-                    {
-                        return false;
-                    }
-
-                    matchedUri = uri;
+                    uris.Add(generalNames.ReadCharacterString(UniversalTagNumber.IA5String, UriSanTag));
                 }
                 else
                 {
                     generalNames.ReadEncodedValue();
                 }
             }
+        }
 
-            return true;
-        }
-        catch (AsnContentException)
-        {
-            return false;
-        }
+        return uris;
     }
 }

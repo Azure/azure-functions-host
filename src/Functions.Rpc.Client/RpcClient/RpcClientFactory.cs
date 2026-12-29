@@ -222,14 +222,12 @@ internal sealed class RpcClientFactory : IRpcClientFactory
     }
 
     /// <summary>
-    /// Creates the HTTP handler used by each cached gRPC channel with mTLS and transport-level connection and keepalive settings.
+    /// Creates the HTTP handler used by each cached gRPC channel with transport-level connection and keepalive settings.
     /// </summary>
     /// <param name="credentials">The Runtime mTLS credentials to bind to the handler.</param>
     /// <returns>A handler whose ownership transfers to its gRPC channel.</returns>
     internal static SocketsHttpHandler CreateHttpHandler(MtlsCredentials credentials)
     {
-        ArgumentNullException.ThrowIfNull(credentials);
-
         return new SocketsHttpHandler
         {
             ConnectTimeout = DefaultConnectTimeout,
@@ -241,7 +239,7 @@ internal sealed class RpcClientFactory : IRpcClientFactory
     }
 
     /// <summary>
-    /// Validates that an endpoint can identify an HTTPS gRPC service authority without call-specific URI components.
+    /// Validates that an endpoint can identify a gRPC service authority without call-specific URI components.
     /// </summary>
     /// <param name="endpoint">The endpoint to validate.</param>
     internal static void ValidateEndpoint(Uri endpoint)
