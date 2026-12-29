@@ -229,31 +229,20 @@ public sealed partial class WorkerLinkController : Controller
     // Comparing the input against its parsed form rejects anything Uri would trim, unescape, collapse, or default.
     private static bool TryParseEndpoint(string? value, [NotNullWhen(true)] out Uri? endpoint)
     {
-        endpoint = null;
-        if (string.IsNullOrWhiteSpace(value))
-        {
-            return false;
-        }
-
+        value ??= string.Empty;
         bool hasScheme = value.Contains("://", StringComparison.Ordinal);
-        string candidate = hasScheme ? value : $"{Uri.UriSchemeHttps}://{value}";
-        string authority = hasScheme && candidate.EndsWith('/') ? candidate[..^1] : candidate;
-        if (!Uri.TryCreate(candidate, UriKind.Absolute, out Uri? parsed)
-            || !string.Equals(parsed.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
-            || parsed.Port == 0
-            || !string.Equals(
+        string candidate = hasScheme ? value : $"https://{value}";
+        string authority = hasScheme && value.EndsWith('/') ? value[..^1] : candidate;
+
+        return Uri.TryCreate(candidate, UriKind.Absolute, out endpoint) &&
+            string.Equals(endpoint.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) &&
+            endpoint.Port != 0 &&
+            string.Equals(
                 authority,
-                parsed.GetComponents(UriComponents.SchemeAndServer | UriComponents.StrongPort, UriFormat.UriEscaped),
-                StringComparison.OrdinalIgnoreCase)
-            || (IPAddress.TryParse(parsed.Host.Trim('[', ']'), out IPAddress? ip)
-                && (ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any))))
-        {
-            return false;
-        }
-
-        endpoint = parsed;
-
-        return true;
+                endpoint.GetComponents(UriComponents.SchemeAndServer | UriComponents.StrongPort, UriFormat.UriEscaped),
+                StringComparison.OrdinalIgnoreCase) &&
+            !(IPAddress.TryParse(endpoint.Host.Trim('[', ']'), out IPAddress? address) &&
+              (address.Equals(IPAddress.Any) || address.Equals(IPAddress.IPv6Any)));
     }
 
     // Stable wire codes. Tests assert the literal strings so a rename here cannot pass silently.
