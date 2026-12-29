@@ -9,7 +9,9 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <Compile Include="..\LocalMtlsAuthority.cs" Link="LocalMtlsAuthority.cs" />
+    <Compile Include="..\HostAssignment.cs" Link="HostAssignment.cs" />
+    <Compile Include="..\..\..\src\Functions.Rpc.Client\Mtls\Shared\MtlsCredentialData.cs" Link="MtlsCredentialData.cs" />
+    <Compile Include="..\..\..\test\Functions.Rpc.Client.Tests\Mtls\TestRegionalCa.cs" Link="TestRegionalCa.cs" />
     <Compile Include="..\ManagementToken.cs" Link="ManagementToken.cs" />
   </ItemGroup>
 
