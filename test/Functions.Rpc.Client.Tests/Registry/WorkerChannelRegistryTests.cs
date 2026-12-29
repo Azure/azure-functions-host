@@ -2243,7 +2243,7 @@ public sealed partial class WorkerChannelRegistryTests
         }
     }
 
-    internal static RpcClientWorkerChannelFactory CreateRealChannelFactory(
+    private static RpcClientWorkerChannelFactory CreateRealChannelFactory(
         IMetricsLogger metricsLogger = null,
         IEnvironment environment = null,
         ISharedMemoryManager sharedMemoryManager = null,

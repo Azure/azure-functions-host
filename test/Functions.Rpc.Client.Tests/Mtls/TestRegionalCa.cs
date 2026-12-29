@@ -4,152 +4,95 @@
 #nullable enable
 
 using System;
-using System.Collections.Immutable;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 
 namespace Azure.Functions.Mtls.Tests;
 
 /// <summary>
-/// In-memory ECDSA P-256 Regional CA certificate generator for unit and integration mTLS tests.
+/// In-memory ECDSA P-256 Regional CA, shared by the mTLS tests and the local ComputeSeparation harness.
 /// </summary>
 internal sealed class TestRegionalCa : IDisposable
 {
     internal static readonly Oid ServerAuthOid = new("1.3.6.1.5.5.7.3.1", "Server Authentication");
     internal static readonly Oid ClientAuthOid = new("1.3.6.1.5.5.7.3.2", "Client Authentication");
 
-    private static readonly Lazy<TestMtlsPair> DefaultPairLazy = new(CreateDefaultPair);
+    private static readonly Lazy<TestMtlsPair> DefaultPairLazy = new(static () =>
+    {
+        using TestRegionalCa ca = new();
+        return ca.CreatePair();
+    });
 
-    private readonly ECDsa _caKey;
+    private readonly ECDsa _caKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
     private readonly X509Certificate2 _caCertificate;
 
-    public TestRegionalCa(string commonName = "Functions BYOC Test Regional CA")
+    public TestRegionalCa(string commonName = "Functions Test Regional CA")
     {
-        _caKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-        CertificateRequest request = new(
-            new X500DistinguishedName($"CN={commonName}"),
-            _caKey,
-            HashAlgorithmName.SHA256);
-        request.CertificateExtensions.Add(
-            new X509BasicConstraintsExtension(certificateAuthority: true, hasPathLengthConstraint: true, pathLengthConstraint: 0, critical: true));
-        request.CertificateExtensions.Add(
-            new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign, critical: true));
-        request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(request.PublicKey, critical: false));
-
         DateTimeOffset now = DateTimeOffset.UtcNow;
-        _caCertificate = request.CreateSelfSigned(now.AddDays(-10), now.AddDays(365));
-        CaCertificatePem = _caCertificate.ExportCertificatePem();
+        _caCertificate = CreateRequest(commonName, _caKey, isCa: true).CreateSelfSigned(now.AddDays(-10), now.AddDays(365));
+        CertificatePem = _caCertificate.ExportCertificatePem();
     }
 
+    /// <summary>
+    /// Gets credentials that let one Runtime and one WorkerProxy trust each other.
+    /// </summary>
     public static TestMtlsPair DefaultPair => DefaultPairLazy.Value;
 
-    public string CaCertificatePem { get; }
-
-    public X509Certificate2 CaCertificate => _caCertificate;
+    public string CertificatePem { get; }
 
     public static string BuildSpiffeId(
-        string stamp = "waws-test-001",
-        int siteId = 123456,
-        string appName = "test-app",
-        int gen = 0,
-        string role = "worker")
+        string role, string stamp = "waws-test-001", int siteId = 123456, string appName = "test-app", int gen = 0)
     {
         return $"spiffe://functions.azure.internal/stamp/{stamp}/site/{siteId}/app/{Uri.EscapeDataString(appName)}/gen/{gen}/role/{role}";
     }
 
-    public TestLeafKeyPair CreateRuntimeLeaf(
-        string? spiffeId = null,
-        DateTimeOffset? notBefore = null,
-        DateTimeOffset? notAfter = null)
+    public TestMtlsPair CreatePair(string stamp = "waws-test-001", int siteId = 123456, string appName = "test-app")
     {
-        return CreateLeaf(
-            spiffeIds: [spiffeId ?? BuildSpiffeId(role: "runtime")],
-            ekus: [ClientAuthOid],
-            notBefore: notBefore,
-            notAfter: notAfter);
+        string runtime = BuildSpiffeId("runtime", stamp, siteId, appName);
+        string worker = BuildSpiffeId("worker", stamp, siteId, appName);
+
+        return new TestMtlsPair(
+            CreateLeaf([runtime], [ClientAuthOid]) with { ExpectedPeerSpiffeId = worker },
+            CreateLeaf([worker], [ServerAuthOid]) with { ExpectedPeerSpiffeId = runtime });
     }
 
-    public TestLeafKeyPair CreateWorkerLeaf(
-        string? spiffeId = null,
-        DateTimeOffset? notBefore = null,
-        DateTimeOffset? notAfter = null)
-    {
-        return CreateLeaf(
-            spiffeIds: [spiffeId ?? BuildSpiffeId(role: "worker")],
-            ekus: [ServerAuthOid],
-            notBefore: notBefore,
-            notAfter: notAfter);
-    }
-
-    public TestLeafKeyPair CreateLeaf(
-        string[]? spiffeIds = null,
-        Oid[]? ekus = null,
+    /// <summary>
+    /// Creates a leaf certificate and key that trust this CA. The caller supplies the expected peer.
+    /// </summary>
+    public MtlsCredentialData CreateLeaf(
+        string[] uriSans,
+        Oid[] ekus,
         bool isCa = false,
-        bool includeBasicConstraints = true,
-        DateTimeOffset? notBefore = null,
-        DateTimeOffset? notAfter = null,
         bool selfSigned = false,
-        string subjectName = "CN=functions-pod-leaf")
+        DateTimeOffset? notBefore = null,
+        DateTimeOffset? notAfter = null)
     {
         using ECDsa leafKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-        CertificateRequest request = new(
-            new X500DistinguishedName(subjectName),
-            leafKey,
-            HashAlgorithmName.SHA256);
-
-        if (includeBasicConstraints)
+        CertificateRequest request = CreateRequest("functions-pod-leaf", leafKey, isCa);
+        if (ekus.Length > 0)
         {
-            request.CertificateExtensions.Add(
-                new X509BasicConstraintsExtension(
-                    certificateAuthority: isCa,
-                    hasPathLengthConstraint: false,
-                    pathLengthConstraint: 0,
-                    critical: true));
+            request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension([.. ekus], critical: false));
         }
 
-        X509KeyUsageFlags keyUsage = isCa
-            ? X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign
-            : X509KeyUsageFlags.DigitalSignature;
-        request.CertificateExtensions.Add(new X509KeyUsageExtension(keyUsage, critical: true));
-
-        if (ekus is { Length: > 0 })
-        {
-            OidCollection oidCollection = [];
-            foreach (Oid eku in ekus)
-            {
-                oidCollection.Add(eku);
-            }
-
-            request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(oidCollection, critical: false));
-        }
-
-        if (spiffeIds is { Length: > 0 })
+        if (uriSans.Length > 0)
         {
             SubjectAlternativeNameBuilder sanBuilder = new();
-            foreach (string uri in spiffeIds)
-            {
-                sanBuilder.AddUri(new Uri(uri, UriKind.Absolute));
-            }
-
-            request.CertificateExtensions.Add(sanBuilder.Build(critical: false));
+            Array.ForEach(uriSans, uri => sanBuilder.AddUri(new Uri(uri)));
+            request.CertificateExtensions.Add(sanBuilder.Build());
         }
 
-        request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(request.PublicKey, critical: false));
+        DateTimeOffset from = notBefore ?? DateTimeOffset.UtcNow.AddMinutes(-5);
+        DateTimeOffset to = notAfter ?? DateTimeOffset.UtcNow.AddDays(31);
+        using X509Certificate2 leaf = selfSigned
+            ? request.CreateSelfSigned(from, to)
+            : request.Create(_caCertificate, from, to, RandomNumberGenerator.GetBytes(16));
 
-        DateTimeOffset now = DateTimeOffset.UtcNow;
-        DateTimeOffset effectiveNotBefore = notBefore ?? now.AddMinutes(-5);
-        DateTimeOffset effectiveNotAfter = notAfter ?? now.AddDays(31);
-
-        using X509Certificate2 leafCert = selfSigned
-            ? request.CreateSelfSigned(effectiveNotBefore, effectiveNotAfter)
-            : CreateSignedLeaf(request, effectiveNotBefore, effectiveNotAfter);
-
-        return new TestLeafKeyPair(leafCert.ExportCertificatePem(), leafKey.ExportPkcs8PrivateKeyPem());
-    }
-
-    public static ImmutableArray<string> TrustBundle(params string[] caPems)
-    {
-        return ImmutableArray.Create(caPems);
+        return new MtlsCredentialData
+        {
+            LeafCertificatePem = leaf.ExportCertificatePem(),
+            LeafPrivateKeyPem = leafKey.ExportPkcs8PrivateKeyPem(),
+            CaTrustBundlePem = [CertificatePem],
+        };
     }
 
     public void Dispose()
@@ -158,36 +101,18 @@ internal sealed class TestRegionalCa : IDisposable
         _caKey.Dispose();
     }
 
-    private X509Certificate2 CreateSignedLeaf(CertificateRequest request, DateTimeOffset notBefore, DateTimeOffset notAfter)
+    private static CertificateRequest CreateRequest(string commonName, ECDsa key, bool isCa)
     {
-        Span<byte> serial = stackalloc byte[16];
-        RandomNumberGenerator.Fill(serial);
-        serial[0] &= 0x7F;
-        if (serial[0] == 0)
-        {
-            serial[0] = 1;
-        }
+        X509KeyUsageFlags keyUsage = isCa
+            ? X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.KeyCertSign
+            : X509KeyUsageFlags.DigitalSignature;
+        CertificateRequest request = new($"CN={commonName}", key, HashAlgorithmName.SHA256);
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(isCa, hasPathLengthConstraint: false, 0, critical: true));
+        request.CertificateExtensions.Add(new X509KeyUsageExtension(keyUsage, critical: true));
+        request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(request.PublicKey, critical: false));
 
-        return request.Create(_caCertificate, notBefore, notAfter, serial);
-    }
-
-    private static TestMtlsPair CreateDefaultPair()
-    {
-        using TestRegionalCa ca = new();
-        string runtimeSpiffe = BuildSpiffeId(role: "runtime");
-        string workerSpiffe = BuildSpiffeId(role: "worker");
-        TestLeafKeyPair runtimeLeaf = ca.CreateRuntimeLeaf(runtimeSpiffe);
-        TestLeafKeyPair workerLeaf = ca.CreateWorkerLeaf(workerSpiffe);
-
-        return new TestMtlsPair(ca.CaCertificatePem, runtimeLeaf, workerLeaf, runtimeSpiffe, workerSpiffe);
+        return request;
     }
 }
 
-internal sealed record TestLeafKeyPair(string CertificatePem, string PrivateKeyPem);
-
-internal sealed record TestMtlsPair(
-    string CaCertificatePem,
-    TestLeafKeyPair RuntimeLeaf,
-    TestLeafKeyPair WorkerLeaf,
-    string RuntimeSpiffeId,
-    string WorkerSpiffeId);
+internal sealed record TestMtlsPair(MtlsCredentialData Runtime, MtlsCredentialData Worker);

@@ -278,6 +278,56 @@ public sealed partial class WorkerChannelRegistryTests
         Assert.Equal(2, server.StreamCount);
     }
 
+    [Fact]
+    public async Task LinkAsync_GrpcWaitsForRuntimeMtlsCredentialsWithinLinkTimeout()
+    {
+        using CancellationTokenSource timeout = new(GrpcTestTimeout);
+        await using FakeWorkerProxyGrpcServer server = await FakeWorkerProxyGrpcServer.StartAsync(timeout.Token);
+        server.AddWorker(GrpcWorkerId);
+        using RuntimeMtlsCredentialProvider credentials = new();
+        await using RpcClientFactory clientFactory = new(NullLogger<RpcClientFactory>.Instance, credentials);
+        await using WorkerChannelRegistry shortTimeoutRegistry = CreateGrpcRegistry(clientFactory, TimeSpan.FromMilliseconds(150));
+        await using WorkerChannelRegistry registry = CreateGrpcRegistry(clientFactory);
+
+        await Assert.ThrowsAsync<TimeoutException>(() => shortTimeoutRegistry.LinkAsync("worker-timeout", server.Endpoint, null, timeout.Token));
+        Task<WorkerLinkResult> pendingLink = registry.LinkAsync(GrpcWorkerId, server.Endpoint, null, timeout.Token);
+        await Task.Delay(50, timeout.Token);
+        Assert.False(pendingLink.IsCompleted);
+        Assert.Equal(0, server.StreamCount);
+
+        credentials.Load(TestRegionalCa.DefaultPair.Runtime);
+
+        Assert.True((await pendingLink.WaitAsync(timeout.Token)).IsNewLink);
+        Assert.Equal(1, server.StreamCount);
+    }
+
+    [Fact]
+    public async Task LinkAsync_GrpcInvalidRuntimeMtlsCredentials_FailWaitingAndFutureLinksImmediately()
+    {
+        using CancellationTokenSource timeout = new(GrpcTestTimeout);
+        await using FakeWorkerProxyGrpcServer server = await FakeWorkerProxyGrpcServer.StartAsync(timeout.Token);
+        using RuntimeMtlsCredentialProvider credentials = new();
+        await using RpcClientFactory clientFactory = new(NullLogger<RpcClientFactory>.Instance, credentials);
+        await using WorkerChannelRegistry registry = CreateGrpcRegistry(clientFactory);
+        Task<WorkerLinkResult> pendingLink = registry.LinkAsync(GrpcWorkerId, server.Endpoint, null, timeout.Token);
+        await Task.Delay(50, timeout.Token);
+        Assert.False(pendingLink.IsCompleted);
+
+        WorkerLinkException loadFailure = Assert.Throws<WorkerLinkException>(() =>
+            credentials.Load(TestRegionalCa.DefaultPair.Runtime with { LeafCertificatePem = "not-a-cert" }));
+        Assert.Equal(WorkerLinkFailureReason.Unavailable, loadFailure.Reason);
+
+        // Both links must fail fast instead of waiting for the link timeout.
+        Task<WorkerLinkResult> futureLink = registry.LinkAsync("worker-pod-future", server.Endpoint, null, timeout.Token);
+        foreach (Task<WorkerLinkResult> link in new[] { pendingLink, futureLink })
+        {
+            WorkerLinkException failure = await Assert.ThrowsAsync<WorkerLinkException>(() => link.WaitAsync(TimeSpan.FromSeconds(2)));
+            Assert.Equal(WorkerLinkFailureReason.Unavailable, failure.Reason);
+        }
+
+        Assert.Equal(0, server.StreamCount);
+    }
+
     private static RpcClientFactory CreateGrpcClientFactory()
         => new(NullLogger<RpcClientFactory>.Instance, MtlsValidationTests.CreateDefaultRuntimeProvider());
 

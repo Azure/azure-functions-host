@@ -12,7 +12,6 @@ using System.Linq;
 using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
-using Azure.Functions.Mtls;
 using Azure.Functions.Mtls.Tests;
 using Google.Protobuf;
 using Grpc.Core;
@@ -22,7 +21,6 @@ using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
-using Microsoft.AspNetCore.Server.Kestrel.Https;
 using Microsoft.Azure.WebJobs.Extensions.Http;
 using Microsoft.Azure.WebJobs.Script;
 using Microsoft.Azure.WebJobs.Script.Binding;
@@ -648,13 +646,12 @@ public class RpcClientScriptHostStartupIntegrationTests
                     services.AddSingleton(Configuration);
                     services.AddSingleton(environment.Object);
                     services.AddWebJobsScriptHost(Configuration, composition.Object);
+                    services.AddSingleton(_ => MtlsValidationTests.CreateDefaultRuntimeProvider());
                     services.AddSingleton<IConfigureBuilder<ILoggingBuilder>>(new TestLogging(loggerProvider.Object));
                     configureServices?.Invoke(services);
                 });
                 webBuilder.Configure(_ => { });
             }).Build();
-
-            MtlsValidationTests.LoadDefaultRuntimeCredentials(Host.Services);
         }
 
         public string ScriptPath { get; }
@@ -686,7 +683,7 @@ public class RpcClientScriptHostStartupIntegrationTests
         public void Configure(ILoggingBuilder builder) => builder.AddProvider(loggerProvider);
     }
 
-    private sealed class TestWorker(WebApplication application, Uri endpoint, TestWorkerService service, MtlsCredentials serverCredentials) : IAsyncDisposable
+    private sealed class TestWorker(WebApplication application, Uri endpoint, TestWorkerService service) : IAsyncDisposable
     {
         public Uri Endpoint { get; } = endpoint;
 
@@ -696,17 +693,13 @@ public class RpcClientScriptHostStartupIntegrationTests
             string workerId, string language = "dotnet-isolated", RpcHostConfiguration? hostConfiguration = null,
             int maxHttpConcurrency = 10, string functionGroupName = "http")
         {
-            MtlsCredentials credentials = MtlsValidationTests.LoadDefaultWorkerCredentials();
             WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
             builder.Logging.ClearProviders();
             builder.WebHost.ConfigureKestrel(options =>
                 options.Listen(IPAddress.Loopback, 0, listener =>
                 {
                     listener.Protocols = HttpProtocols.Http2;
-                    listener.UseHttps(new TlsHandshakeCallbackOptions
-                    {
-                        OnConnection = _ => ValueTask.FromResult(MtlsCertificateValidator.CreateServerSslOptions(credentials)),
-                    });
+                    listener.UseDefaultWorkerMtls();
                 }));
             TestWorkerService service = new(workerId, language, hostConfiguration, maxHttpConcurrency, functionGroupName);
             builder.Services.AddSingleton(service);
@@ -717,20 +710,13 @@ public class RpcClientScriptHostStartupIntegrationTests
             IServer server = application.Services.GetRequiredService<IServer>();
             string address = server.Features.Get<IServerAddressesFeature>()!.Addresses.Single();
 
-            return new(application, new Uri(address), service, credentials);
+            return new(application, new Uri(address), service);
         }
 
         public async ValueTask DisposeAsync()
         {
-            try
-            {
-                await application.StopAsync();
-                await application.DisposeAsync();
-            }
-            finally
-            {
-                serverCredentials.Dispose();
-            }
+            await application.StopAsync();
+            await application.DisposeAsync();
         }
     }
 

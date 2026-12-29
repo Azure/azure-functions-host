@@ -9,7 +9,6 @@ using System.Linq;
 using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
-using Azure.Functions.Mtls;
 using Azure.Functions.Mtls.Tests;
 using Grpc.Core;
 using Microsoft.AspNetCore.Builder;
@@ -17,7 +16,6 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
-using Microsoft.AspNetCore.Server.Kestrel.Https;
 using Microsoft.Azure.WebJobs.Script.Grpc.Messages;
 using Microsoft.Azure.WebJobs.Script.Workers.Rpc;
 using Microsoft.Extensions.DependencyInjection;
@@ -32,17 +30,11 @@ internal sealed class FakeWorkerProxyGrpcServer : IAsyncDisposable
 {
     private readonly WebApplication _application;
     private readonly TestFunctionRpcService _service;
-    private readonly MtlsCredentials _serverCredentials;
 
-    private FakeWorkerProxyGrpcServer(
-        WebApplication application,
-        Uri endpoint,
-        TestFunctionRpcService service,
-        MtlsCredentials serverCredentials)
+    private FakeWorkerProxyGrpcServer(WebApplication application, Uri endpoint, TestFunctionRpcService service)
     {
         _application = application;
         _service = service;
-        _serverCredentials = serverCredentials;
         Endpoint = endpoint;
     }
 
@@ -50,20 +42,15 @@ internal sealed class FakeWorkerProxyGrpcServer : IAsyncDisposable
 
     internal int StreamCount => _service.StreamCount;
 
-    internal static async Task<FakeWorkerProxyGrpcServer> StartAsync(CancellationToken cancellationToken, MtlsCredentialData? serverMtls = null)
+    internal static async Task<FakeWorkerProxyGrpcServer> StartAsync(CancellationToken cancellationToken)
     {
-        MtlsCredentials credentials = MtlsValidationTests.LoadDefaultWorkerCredentials(serverMtls);
-
         WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
         builder.WebHost.ConfigureKestrel(options =>
             options.Listen(IPAddress.Loopback, 0, listen =>
             {
                 listen.Protocols = HttpProtocols.Http2;
-                listen.UseHttps(new TlsHandshakeCallbackOptions
-                {
-                    OnConnection = _ => ValueTask.FromResult(MtlsCertificateValidator.CreateServerSslOptions(credentials)),
-                });
+                listen.UseDefaultWorkerMtls();
             }));
         TestFunctionRpcService service = new();
         builder.Services.AddSingleton(service);
@@ -78,11 +65,10 @@ internal sealed class FakeWorkerProxyGrpcServer : IAsyncDisposable
             IServerAddressesFeature addresses = server.Features.Get<IServerAddressesFeature>()
                 ?? throw new InvalidOperationException("Kestrel did not publish a loopback endpoint.");
 
-            return new FakeWorkerProxyGrpcServer(application, new Uri(addresses.Addresses.Single()), service, credentials);
+            return new FakeWorkerProxyGrpcServer(application, new Uri(addresses.Addresses.Single()), service);
         }
         catch
         {
-            credentials.Dispose();
             await application.DisposeAsync();
             throw;
         }
@@ -115,14 +101,7 @@ internal sealed class FakeWorkerProxyGrpcServer : IAsyncDisposable
         }
         finally
         {
-            try
-            {
-                await _application.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
-            }
-            finally
-            {
-                _serverCredentials.Dispose();
-            }
+            await _application.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
         }
     }
 

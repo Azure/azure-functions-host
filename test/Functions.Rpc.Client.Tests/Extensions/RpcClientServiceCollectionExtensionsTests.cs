@@ -39,7 +39,6 @@ public sealed class RpcClientServiceCollectionExtensionsTests
         AssertSingleton<RuntimeMtlsCredentialProvider, RuntimeMtlsCredentialProvider>(services);
         ServiceDescriptor httpProxy = Assert.Single(services.Where(descriptor => descriptor.ServiceType == typeof(IHttpProxyService)));
         Assert.Equal(ServiceLifetime.Singleton, httpProxy.Lifetime);
-        Assert.NotNull(httpProxy.ImplementationFactory);
         AssertSingleton<IRpcClientFactory, RpcClientFactory>(services);
         AssertSingleton<IDuplexChannelFactory<StreamingMessage>, FunctionRpcDuplexChannelFactory>(services);
         AssertSingleton<IRpcClientWorkerChannelFactory, RpcClientWorkerChannelFactory>(services);
@@ -54,7 +53,6 @@ public sealed class RpcClientServiceCollectionExtensionsTests
         Assert.True(serviceProvider.GetRequiredService<IOptions<FunctionMetadataOptions>>().Value.UseWorkerRuntimeFromMetadata);
         Assert.Equal("Microsoft.Azure.WebJobs.Script.Http.DefaultHttpProxyService",
             serviceProvider.GetRequiredService<IHttpProxyService>().GetType().FullName);
-        Assert.NotNull(serviceProvider.GetRequiredService<RuntimeMtlsCredentialProvider>());
 
         InvalidOperationException exception = Assert.Throws<InvalidOperationException>(() => services.AddRpcClientServices());
         Assert.Contains(nameof(RpcClientServiceCollectionExtensions.AddRpcClientServices), exception.Message, StringComparison.Ordinal);

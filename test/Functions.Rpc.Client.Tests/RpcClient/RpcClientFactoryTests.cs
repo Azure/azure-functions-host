@@ -189,27 +189,21 @@ public class RpcClientFactoryTests
     [Fact]
     public void HttpHandlerUsesTransportLivenessAndMtlsDefaults()
     {
-        TestMtlsPair pair = TestRegionalCa.DefaultPair;
-        Assert.True(MtlsCredentials.TryLoad(
-            pair.RuntimeLeaf.CertificatePem, pair.RuntimeLeaf.PrivateKeyPem, [pair.CaCertificatePem], pair.WorkerSpiffeId,
-            out MtlsCredentials credentials, out _));
-        using (credentials)
-        {
-            using SocketsHttpHandler handler = RpcClientFactory.CreateHttpHandler(credentials);
+        using MtlsCredentials credentials = TestRegionalCa.DefaultPair.Runtime.Load();
+        using SocketsHttpHandler handler = RpcClientFactory.CreateHttpHandler(credentials);
 
-            Assert.Equal(TimeSpan.FromSeconds(5), handler.ConnectTimeout);
-            Assert.Equal(TimeSpan.FromSeconds(5), handler.KeepAlivePingDelay);
-            Assert.Equal(TimeSpan.FromSeconds(5), handler.KeepAlivePingTimeout);
-            Assert.Equal(HttpKeepAlivePingPolicy.Always, handler.KeepAlivePingPolicy);
-            Assert.Equal(SslProtocols.Tls13, handler.SslOptions.EnabledSslProtocols);
-            Assert.NotNull(handler.SslOptions.CertificateChainPolicy);
-            Assert.NotNull(handler.SslOptions.LocalCertificateSelectionCallback);
-            Assert.Single(handler.SslOptions.ClientCertificates);
-        }
+        Assert.Equal(TimeSpan.FromSeconds(5), handler.ConnectTimeout);
+        Assert.Equal(TimeSpan.FromSeconds(5), handler.KeepAlivePingDelay);
+        Assert.Equal(TimeSpan.FromSeconds(5), handler.KeepAlivePingTimeout);
+        Assert.Equal(HttpKeepAlivePingPolicy.Always, handler.KeepAlivePingPolicy);
+        Assert.Equal(SslProtocols.Tls13, handler.SslOptions.EnabledSslProtocols);
+        Assert.NotNull(handler.SslOptions.CertificateChainPolicy);
+        Assert.NotNull(handler.SslOptions.LocalCertificateSelectionCallback);
+        Assert.Single(handler.SslOptions.ClientCertificates);
     }
 
     [Fact]
-    public void ValidateEndpointAcceptsHttpsAuthority()
+    public void ValidateEndpointAcceptsHttpAuthority()
     {
         RpcClientFactory.ValidateEndpoint(new Uri("https://localhost:5001"));
     }
@@ -250,14 +244,11 @@ public class RpcClientFactoryTests
         Assert.Throws<ArgumentException>(() => RpcClientFactory.ValidateEndpoint(endpoint));
     }
 
-    private static RuntimeMtlsCredentialProvider CreateReadyProvider()
-        => MtlsValidationTests.CreateDefaultRuntimeProvider();
-
     private static RpcClientFactory CreateFactory()
-        => new(NullLogger<RpcClientFactory>.Instance, CreateReadyProvider());
+        => new(NullLogger<RpcClientFactory>.Instance, MtlsValidationTests.CreateDefaultRuntimeProvider());
 
     private static RpcClientFactory CreateFactory(Func<GrpcChannel, CancellationToken, Task> connectAsync)
-        => new(NullLogger<RpcClientFactory>.Instance, CreateReadyProvider(), connectAsync);
+        => new(NullLogger<RpcClientFactory>.Instance, MtlsValidationTests.CreateDefaultRuntimeProvider(), connectAsync);
 
     private static int GetUnusedPort()
     {

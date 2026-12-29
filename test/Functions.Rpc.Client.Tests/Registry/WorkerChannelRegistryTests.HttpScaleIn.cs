@@ -9,13 +9,11 @@ using System.Net.Http;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
-using Azure.Functions.Mtls;
 using Azure.Functions.Mtls.Tests;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
-using Microsoft.AspNetCore.Server.Kestrel.Https;
 using Microsoft.Azure.WebJobs.Script;
 using Microsoft.Azure.WebJobs.Script.Description;
 using Microsoft.Azure.WebJobs.Script.Grpc.Messages;
@@ -106,14 +104,9 @@ public sealed partial class WorkerChannelRegistryTests
     {
         TaskCompletionSource responseStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource finishResponse = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        using MtlsCredentials ownedServerCredentials = MtlsValidationTests.LoadDefaultWorkerCredentials();
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.Logging.ClearProviders();
-        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0, listen =>
-            listen.UseHttps(new TlsHandshakeCallbackOptions
-            {
-                OnConnection = _ => ValueTask.FromResult(MtlsCertificateValidator.CreateServerSslOptions(ownedServerCredentials)),
-            })));
+        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0, listen => listen.UseDefaultWorkerMtls()));
         await using WebApplication worker = builder.Build();
         worker.Run(async context =>
         {
@@ -127,8 +120,8 @@ public sealed partial class WorkerChannelRegistryTests
         using ServiceProvider proxyServices = new ServiceCollection()
             .AddLogging()
             .AddRpcClientServices()
+            .AddSingleton(_ => MtlsValidationTests.CreateDefaultRuntimeProvider())
             .BuildServiceProvider();
-        MtlsValidationTests.LoadDefaultRuntimeCredentials(proxyServices);
         RegistryHarness harness = new();
         await using WorkerChannelRegistry registry = harness.Registry;
         ChannelControl selected = new("http-always", functionGroupName: "http", isAlwaysReady: true, maxHttpConcurrency: 10)

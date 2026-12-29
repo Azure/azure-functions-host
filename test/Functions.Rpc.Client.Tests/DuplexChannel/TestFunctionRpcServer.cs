@@ -1,20 +1,16 @@
 // Copyright (c) .NET Foundation. All rights reserved.
 // Licensed under the MIT License. See License.txt in the project root for license information.
 
-#nullable enable
-
 using System;
 using System.Linq;
 using System.Net;
 using System.Threading.Tasks;
-using Azure.Functions.Mtls;
 using Azure.Functions.Mtls.Tests;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
-using Microsoft.AspNetCore.Server.Kestrel.Https;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -24,24 +20,20 @@ namespace Azure.Functions.Rpc.Client.Tests;
 internal sealed class TestFunctionRpcServer : IAsyncDisposable
 {
     private readonly WebApplication _application;
-    private readonly MtlsCredentials _serverCredentials;
 
-    private TestFunctionRpcServer(WebApplication application, Uri endpoint, TestFunctionRpcService service, MtlsCredentials serverCredentials)
+    private TestFunctionRpcServer(WebApplication application, Uri endpoint, TestFunctionRpcService service)
     {
         _application = application;
         Endpoint = endpoint;
         Service = service;
-        _serverCredentials = serverCredentials;
     }
 
     internal Uri Endpoint { get; }
 
     internal TestFunctionRpcService Service { get; }
 
-    internal static async Task<TestFunctionRpcServer> StartAsync(bool mapService = true, MtlsCredentialData? serverMtls = null)
+    internal static async Task<TestFunctionRpcServer> StartAsync(bool mapService = true)
     {
-        MtlsCredentials credentials = MtlsValidationTests.LoadDefaultWorkerCredentials(serverMtls);
-
         WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
         builder.WebHost.ConfigureKestrel(options =>
@@ -49,10 +41,7 @@ internal sealed class TestFunctionRpcServer : IAsyncDisposable
             options.Listen(IPAddress.Loopback, 0, listenOptions =>
             {
                 listenOptions.Protocols = HttpProtocols.Http2;
-                listenOptions.UseHttps(new TlsHandshakeCallbackOptions
-                {
-                    OnConnection = _ => ValueTask.FromResult(MtlsCertificateValidator.CreateServerSslOptions(credentials)),
-                });
+                listenOptions.UseDefaultWorkerMtls();
             });
         });
         builder.Services.AddSingleton<TestFunctionRpcService>();
@@ -68,35 +57,19 @@ internal sealed class TestFunctionRpcServer : IAsyncDisposable
             application.MapGrpcService<TestFunctionRpcService>();
         }
 
-        try
-        {
-            await application.StartAsync();
+        await application.StartAsync();
 
-            IServer server = application.Services.GetRequiredService<IServer>();
-            IServerAddressesFeature addresses = server.Features.Get<IServerAddressesFeature>()!;
-            Uri endpoint = new(addresses.Addresses.Single());
-            TestFunctionRpcService service = application.Services.GetRequiredService<TestFunctionRpcService>();
+        IServer server = application.Services.GetRequiredService<IServer>();
+        IServerAddressesFeature addresses = server.Features.Get<IServerAddressesFeature>();
+        Uri endpoint = new(addresses.Addresses.Single());
+        TestFunctionRpcService service = application.Services.GetRequiredService<TestFunctionRpcService>();
 
-            return new TestFunctionRpcServer(application, endpoint, service, credentials);
-        }
-        catch
-        {
-            credentials.Dispose();
-            await application.DisposeAsync();
-            throw;
-        }
+        return new TestFunctionRpcServer(application, endpoint, service);
     }
 
     public async ValueTask DisposeAsync()
     {
-        try
-        {
-            await _application.StopAsync();
-            await _application.DisposeAsync();
-        }
-        finally
-        {
-            _serverCredentials.Dispose();
-        }
+        await _application.StopAsync();
+        await _application.DisposeAsync();
     }
 }
