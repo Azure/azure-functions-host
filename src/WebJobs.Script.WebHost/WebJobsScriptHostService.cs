@@ -860,6 +860,8 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost
                 {
                     throw new InvalidOperationException($"Host thresholds exceeded: [{formattedCounters}]. For more information, see https://aka.ms/functions-thresholds.");
                 }
+
+                _logger.HostThresholdsExceeded(formattedCounters);
                 return false;
             }
 
