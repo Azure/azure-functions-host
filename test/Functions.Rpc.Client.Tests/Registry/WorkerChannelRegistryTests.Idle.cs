@@ -149,7 +149,7 @@ public sealed partial class WorkerChannelRegistryTests
                 ["FunctionGroupName"] = "http",
                 ["IsAlwaysReady"] = "False",
                 ["MaxHttpConcurrency"] = "16",
-                ["HttpUri"] = "http://worker:8080/",
+                ["HttpUri"] = "https://worker:8080/",
             },
             HttpProxyService = proxy.Object,
         };

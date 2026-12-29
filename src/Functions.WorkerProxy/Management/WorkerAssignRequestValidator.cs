@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
+using Azure.Functions.Mtls;
 using Azure.Functions.WorkerProxy.Http;
 using Azure.Functions.WorkerProxy.State;
 
@@ -20,6 +21,7 @@ internal static class WorkerAssignRequestValidator
     public static bool TryCreateAssignment(
         WorkerAssignRequest request,
         [NotNullWhen(true)] out WorkerAssignment? assignment,
+        [NotNullWhen(true)] out MtlsCredentials? mtlsCredentials,
         out IReadOnlyList<RequestValidationError> validationErrors)
     {
         assignment = null;
@@ -62,14 +64,18 @@ internal static class WorkerAssignRequestValidator
         }
 
         Dictionary<string, string> environment = ValidateAndCopyEnvironment(request.Environment, errors);
+        mtlsCredentials = ValidateAndLoadMtls(request.Mtls, errors);
 
         if (errors.Count > 0
             || startupMode is not { } selectedStartupMode
             || request.FunctionAppName is not { } functionAppName
             || request.FunctionGroupName is not { } functionGroupName
             || request.FunctionAppDirectory is not { } functionAppDirectory
-            || request.IsAlwaysReady is not { } isAlwaysReady)
+            || request.IsAlwaysReady is not { } isAlwaysReady
+            || mtlsCredentials is null)
         {
+            mtlsCredentials?.Dispose();
+            mtlsCredentials = null;
             return false;
         }
 
@@ -86,6 +92,25 @@ internal static class WorkerAssignRequestValidator
             request.ContentLastModifiedTime);
 
         return true;
+    }
+
+    private static MtlsCredentials? ValidateAndLoadMtls(MtlsCredentialData? mtls, List<RequestValidationError> errors)
+    {
+        if (mtls is null)
+        {
+            errors.Add(new(WorkerApiErrorCodes.Required, "mtls"));
+            return null;
+        }
+
+        if (!MtlsCredentials.TryLoad(mtls, out MtlsCredentials? credentials, out var invalidFields))
+        {
+            foreach ((string field, bool missing) in invalidFields)
+            {
+                errors.Add(new(missing ? WorkerApiErrorCodes.Required : WorkerApiErrorCodes.InvalidValue, $"mtls.{field}"));
+            }
+        }
+
+        return credentials;
     }
 
     private static WorkerStartupMode? ValidateStartupMode(string? value, List<RequestValidationError> errors)

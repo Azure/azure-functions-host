@@ -20,6 +20,7 @@ internal sealed class ContainerTopology : IAsyncDisposable
         {
             ["COMPUTE_NETWORK_NAME"] = NetworkName,
             ["COMPUTE_HOST_PORT"] = "0",
+            ["COMPUTE_ENCRYPTION_KEY"] = "cleanup",
             ["AZURITE_BLOB_PORT"] = "0",
             ["AZURITE_QUEUE_PORT"] = "0"
         });
@@ -28,6 +29,7 @@ internal sealed class ContainerTopology : IAsyncDisposable
             ["COMPUTE_NETWORK_NAME"] = NetworkName,
             ["WORKER_PROXY_ALIAS"] = ProxyAlias,
             ["WORKER_POD_NAME"] = "cleanup",
+            ["WORKER_PROXY_CONTAINER_KEY"] = "cleanup",
             ["WORKER_PROXY_MANAGEMENT_PORT"] = "0",
             ["WORKER_ID"] = "cleanup",
             ["WORKER_REQUEST_ID"] = "cleanup"

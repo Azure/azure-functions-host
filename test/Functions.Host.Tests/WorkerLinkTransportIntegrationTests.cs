@@ -11,7 +11,9 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Azure.Functions.Mtls.Tests;
 using Azure.Functions.Rpc.Client;
+using Azure.Functions.WorkerProxy.Tests;
 using Grpc.Net.Client;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.Azure.WebJobs.Script;
@@ -20,7 +22,6 @@ using Microsoft.Azure.WebJobs.Script.Config;
 using Microsoft.Azure.WebJobs.Script.Diagnostics;
 using Microsoft.Azure.WebJobs.Script.Eventing;
 using Microsoft.Azure.WebJobs.Script.Grpc.Messages;
-using Microsoft.Azure.WebJobs.Script.Http;
 using Microsoft.Azure.WebJobs.Script.WebHost;
 using Microsoft.Azure.WebJobs.Script.Workers;
 using Microsoft.Azure.WebJobs.Script.Workers.SharedMemoryDataTransfer;
@@ -47,6 +48,7 @@ public sealed class WorkerLinkTransportIntegrationTests
         await using WebApplication proxy = ProxyApplication.Build(
         [
             "--WEBSITE_POD_NAME", "worker-proxy-test",
+            "--CONTAINER_ENCRYPTION_KEY", ManagementTokenTestData.Key,
             "--WorkerProxy:ManagementPort", "0",
             "--WorkerProxy:RuntimeGrpcPort", "0",
             "--WorkerProxy:WorkerGrpcPort", "0",
@@ -56,6 +58,7 @@ public sealed class WorkerLinkTransportIntegrationTests
         await proxy.StartAsync(token);
         ProxyEndpoints endpoints = proxy.Services.GetRequiredService<ProxyEndpoints>();
         using HttpClient management = new() { BaseAddress = Loopback(endpoints.GetManagementAddress()) };
+        management.DefaultRequestHeaders.Add(ManagementTokenTestData.HeaderName, ManagementTokenTestData.Create("worker-proxy-test"));
         using HttpResponseMessage assignment = await HttpClientJsonExtensions.PutAsJsonAsync(management, "/admin/worker/assignment", new
         {
             startupMode = "Preconfigured",
@@ -63,11 +66,13 @@ public sealed class WorkerLinkTransportIntegrationTests
             functionGroupName = "test-group",
             isAlwaysReady = false,
             environment = new Dictionary<string, string>(),
-            functionAppDirectory = string.Empty
+            functionAppDirectory = string.Empty,
+            mtls = TestRegionalCa.DefaultPair.Worker
         }, token);
         Assert.Equal(HttpStatusCode.Created, assignment.StatusCode);
 
         await using ServiceProvider services = CreateRuntimeServices();
+        SplitComputeMtlsEndToEndTests.SpecializeRuntime(services, TestRegionalCa.DefaultPair.Runtime);
         IWorkerChannelRegistry registry = services.GetRequiredService<IWorkerChannelRegistry>();
         await using WorkerLinkTestHost host = await WorkerLinkTestHost.StartAsync(token, registry, useKestrel: true);
         using GrpcChannel workerChannel = GrpcChannel.ForAddress(Loopback(endpoints.GetRelayAddress(ProxySide.Worker)));
@@ -101,7 +106,7 @@ public sealed class WorkerLinkTransportIntegrationTests
         {
             workerNamespace = "worker-ns",
             workerPodName = "worker-proxy-test",
-            workerGrpcEndpoint = grpcEndpoint.AbsoluteUri,
+            workerGrpcEndpoint = grpcEndpoint.Authority,
             runtimeIdentity = identity,
             runtimeAccessKey = "test-only-key"
         });
@@ -134,14 +139,19 @@ public sealed class WorkerLinkTransportIntegrationTests
         Assert.Equal(42, app.GetProperty("functionAppSiteId").GetInt32());
         Assert.Equal("test-stamp", app.GetProperty("antaresStampName").GetString());
 
-        using HttpResponseMessage retry = await host.PutAsync(json, token, "worker-proxy-test");
-        Assert.Equal(HttpStatusCode.OK, retry.StatusCode);
-        Assert.Single(registry.GetInitializedChannels());
+        // host:port and https://host:port, with or without a trailing slash, identify the same link.
+        foreach (string equivalent in new[] { grpcEndpoint.Authority, $"https://{grpcEndpoint.Authority}", grpcEndpoint.AbsoluteUri })
+        {
+            string retryJson = json.Replace(grpcEndpoint.Authority, equivalent, StringComparison.Ordinal);
+            using HttpResponseMessage retry = await host.PutAsync(retryJson, token, "worker-proxy-test");
+            Assert.Equal(HttpStatusCode.OK, retry.StatusCode);
+            Assert.Single(registry.GetInitializedChannels());
+        }
     }
 
     private static Uri Loopback(Uri address) => new UriBuilder(address) { Host = IPAddress.Loopback.ToString() }.Uri;
 
-    private static ServiceProvider CreateRuntimeServices()
+    internal static ServiceProvider CreateRuntimeServices()
     {
         ServiceCollection services = new();
         services.AddLogging();
@@ -156,7 +166,6 @@ public sealed class WorkerLinkTransportIntegrationTests
         services.AddSingleton(Mock.Of<ISharedMemoryManager>());
         services.AddSingleton(Options.Create(new WorkerConcurrencyOptions()));
         services.AddSingleton(Options.Create(new FunctionsHostingConfigOptions()));
-        services.AddSingleton(Mock.Of<IHttpProxyService>());
         services.AddSingleton(Mock.Of<IMetricsLogger>());
         Mock<IOptionsMonitor<ScriptApplicationHostOptions>> applicationOptions = new();
         applicationOptions.SetupGet(options => options.CurrentValue)

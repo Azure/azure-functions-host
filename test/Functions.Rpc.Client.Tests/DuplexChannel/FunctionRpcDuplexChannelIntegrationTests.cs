@@ -132,7 +132,7 @@ public class FunctionRpcDuplexChannelIntegrationTests
     public async Task ConnectionFailureDoesNotReturnPartialStream()
     {
         int unusedPort = GetUnusedPort();
-        Uri endpoint = new($"http://{IPAddress.Loopback}:{unusedPort}");
+        Uri endpoint = new($"https://{IPAddress.Loopback}:{unusedPort}");
         await using RpcClientFactory clientFactory = CreateClientFactory();
         FunctionRpcDuplexChannelFactory channelFactory = CreateChannelFactory(clientFactory);
         using CancellationTokenSource timeoutSource = new(TimeSpan.FromSeconds(1));
@@ -178,7 +178,7 @@ public class FunctionRpcDuplexChannelIntegrationTests
     }
 
     private static RpcClientFactory CreateClientFactory()
-        => new(NullLogger<RpcClientFactory>.Instance);
+        => new(NullLogger<RpcClientFactory>.Instance, MtlsValidationTests.CreateDefaultRuntimeProvider());
 
     private static FunctionRpcDuplexChannelFactory CreateChannelFactory(IRpcClientFactory clientFactory)
         => new(clientFactory, NullLogger<FunctionRpcDuplexChannelFactory>.Instance);

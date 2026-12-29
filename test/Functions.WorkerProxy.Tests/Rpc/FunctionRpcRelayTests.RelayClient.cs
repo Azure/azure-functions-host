@@ -4,10 +4,15 @@
 using System;
 using System.Collections.Generic;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
+using Azure.Functions.WorkerProxy.Rpc;
+using Azure.Functions.WorkerProxy.State;
 using Grpc.Core;
 using Grpc.Net.Client;
 using Microsoft.Azure.WebJobs.Script.Grpc.Messages;
+using Microsoft.Extensions.DependencyInjection;
+using Moq;
 using Xunit;
 using GrpcRpcException = Grpc.Core.RpcException;
 
@@ -15,13 +20,52 @@ namespace Azure.Functions.WorkerProxy.Tests;
 
 public partial class FunctionRpcRelayTests
 {
+    private static readonly PodIdentity InProcessRuntimeIdentity = new("runtime-ns", "runtime-pod", new("test-app", 42, "test-stamp"));
+
+    /// <summary>
+    /// Attaches the Runtime side directly to the relay, for tests where it is present before assignment. A Runtime cannot
+    /// connect to the mTLS listener that early.
+    /// </summary>
+    private static RelayClient AttachRuntimeInProcess(
+        WorkerProxyWebApplicationFactory factory, CancellationToken cancellationToken, PodIdentity? identity = null)
+    {
+        FunctionRpcRelay relay = factory.Services.GetRequiredService<FunctionRpcRelay>();
+        Channel<StreamingMessage> toRelay = Channel.CreateUnbounded<StreamingMessage>();
+        Channel<StreamingMessage> fromRelay = Channel.CreateUnbounded<StreamingMessage>();
+        Mock<IClientStreamWriter<StreamingMessage>> requests = new();
+        requests.Setup(writer => writer.WriteAsync(It.IsAny<StreamingMessage>(), It.IsAny<CancellationToken>()))
+            .Returns((StreamingMessage message, CancellationToken token) => toRelay.Writer.WriteAsync(message, token).AsTask());
+        requests.Setup(writer => writer.CompleteAsync()).Returns(Task.CompletedTask).Callback(() => toRelay.Writer.Complete());
+        _ = AttachAsync();
+
+        return new RelayClient(channel: null, new(requests.Object, CreateMessageReader(fromRelay.Reader), Task.FromResult(new Metadata()),
+            () => Status.DefaultSuccess, () => [], () => toRelay.Writer.TryComplete()));
+
+        async Task AttachAsync()
+        {
+            // Like FunctionRpcRelayService, end terminated and rejected streams with Unavailable.
+            string detail = "The relay ended the stream.";
+            try
+            {
+                await relay.AttachAsync(FunctionRpcRelaySide.Runtime, CreateMessageReader(toRelay.Reader),
+                    CreateMessageWriter(fromRelay.Writer), cancellationToken, identity);
+            }
+            catch (FunctionRpcRelayAttachmentException exception)
+            {
+                detail = exception.Message;
+            }
+
+            fromRelay.Writer.Complete(new GrpcRpcException(new Status(StatusCode.Unavailable, detail)));
+        }
+    }
+
     private sealed class RelayClient : IAsyncDisposable
     {
-        private readonly GrpcChannel _channel;
+        private readonly GrpcChannel? _channel;
         private readonly AsyncDuplexStreamingCall<StreamingMessage, StreamingMessage> _call;
         private int _disposed;
 
-        public RelayClient(GrpcChannel channel, AsyncDuplexStreamingCall<StreamingMessage, StreamingMessage> call)
+        public RelayClient(GrpcChannel? channel, AsyncDuplexStreamingCall<StreamingMessage, StreamingMessage> call)
         {
             _channel = channel;
             _call = call;
@@ -112,7 +156,7 @@ public partial class FunctionRpcRelayTests
             if (Interlocked.Exchange(ref _disposed, 1) == 0)
             {
                 _call.Dispose();
-                _channel.Dispose();
+                _channel?.Dispose();
             }
 
             return ValueTask.CompletedTask;

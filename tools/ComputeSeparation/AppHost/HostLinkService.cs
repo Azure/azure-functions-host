@@ -3,6 +3,9 @@
 
 using System.Net;
 using System.Net.Http.Json;
+using Azure.Functions.Mtls;
+using Azure.Functions.Mtls.Tests;
+using Azure.Functions.WorkerProxy.Tests;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -12,9 +15,8 @@ namespace Azure.Functions.ComputeSeparation.AppHost;
 /// Performs the platform's calls after the Host, Proxy, and selected worker have started.
 /// </summary>
 /// <remarks>
-/// Assigns the pod on the WorkerProxy before linking the worker to the Host. With a fake platform, both calls go through it.
-/// Otherwise, the calls go directly to the WorkerProxy and Host.
-/// The identity scenario starts the link independently of assignment to permit pre-StartStream token requests.
+/// Assigns the pod on the WorkerProxy and specializes the Host, which delivers their mTLS credentials, before linking the
+/// worker to the Host. With a fake platform, the calls go through it. Otherwise, they go directly to the WorkerProxy and Host.
 /// </remarks>
 internal sealed partial class HostLinkService(
     EndpointReference hostEndpoint,
@@ -23,11 +25,13 @@ internal sealed partial class HostLinkService(
     ReferenceExpression proxyHttpEndpoint,
     EndpointReference? platformEndpoint,
     string workerId,
+    string workerPodName,
+    string workerProxyKey,
     string runtimePodName,
+    string hostEncryptionKey,
     string[] dependencies,
     ResourceNotificationService notifications,
-    ILogger<HostLinkService> logger,
-    bool linkBeforeAssignment = false) : BackgroundService
+    ILogger<HostLinkService> logger) : BackgroundService
 {
     private const string FunctionGroupName = "http";
     private static readonly TimeSpan AssignRetryDelay = TimeSpan.FromSeconds(1);
@@ -75,12 +79,19 @@ internal sealed partial class HostLinkService(
 
     private async Task LinkDirectlyAsync(string hostAddress, CancellationToken cancellationToken)
     {
+        using TestRegionalCa regionalCa = new("Functions ComputeSeparation Local CA");
+        TestMtlsPair mtls = regionalCa.CreatePair("aspire-local", 1, "aspire-sample-app");
+
         // Assignment must precede WorkerInit so the proxy can advertise its group and HTTP concurrency.
-        await AssignDirectlyAsync(cancellationToken);
+        await AssignDirectlyAsync(mtls.Worker, cancellationToken);
 
         string grpcEndpoint = await proxyEndpoint.GetValueAsync(cancellationToken)
             ?? throw new InvalidOperationException("The WorkerProxy runtime gRPC endpoint was not allocated.");
         using HttpClient client = new() { BaseAddress = new Uri(hostAddress), Timeout = Timeout.InfiniteTimeSpan };
+        using HttpRequestMessage hostAssignment =
+            HostAssignment.CreateRequest(hostEncryptionKey, runtimePodName, 1, "aspire-sample-app", mtls.Runtime);
+        using HttpResponseMessage hostAssigned = await client.SendAsync(hostAssignment, cancellationToken);
+        await EnsureSuccessAsync("The Host rejected specialization for", hostAssigned, cancellationToken);
         using HttpResponseMessage response = await client.PutAsJsonAsync($"/admin/workers/{Uri.EscapeDataString(workerId)}", new
         {
             workerGrpcEndpoint = grpcEndpoint,
@@ -101,31 +112,10 @@ internal sealed partial class HostLinkService(
             ?? throw new InvalidOperationException("The fake platform HTTP endpoint was not allocated.");
         using HttpClient client = new() { BaseAddress = new Uri(platformAddress), Timeout = Timeout.InfiniteTimeSpan };
 
-        if (linkBeforeAssignment)
-        {
-            using CancellationTokenSource operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            async Task RunAsync(Func<CancellationToken, Task> action)
-            {
-                try
-                {
-                    await action(operation.Token);
-                }
-                catch
-                {
-                    await operation.CancelAsync();
-                    throw;
-                }
-            }
-
-            await Task.WhenAll(
-                RunAsync(token => LinkThroughPlatformAsync(client, token)),
-                RunAsync(token => AssignThroughPlatformAsync(client, token)));
-        }
-        else
-        {
-            await AssignThroughPlatformAsync(client, cancellationToken);
-            await LinkThroughPlatformAsync(client, cancellationToken);
-        }
+        await AssignThroughPlatformAsync(client, cancellationToken);
+        using HttpResponseMessage hostAssigned = await client.PostAsync("/simulate/host/assign", null, cancellationToken);
+        await EnsureSuccessAsync("The Host rejected specialization for", hostAssigned, cancellationToken);
+        await LinkThroughPlatformAsync(client, cancellationToken);
     }
 
     private async Task AssignThroughPlatformAsync(HttpClient client, CancellationToken cancellationToken)
@@ -153,7 +143,7 @@ internal sealed partial class HostLinkService(
         await EnsureSuccessAsync("The Host rejected", link, cancellationToken);
     }
 
-    private async Task AssignDirectlyAsync(CancellationToken cancellationToken)
+    private async Task AssignDirectlyAsync(MtlsCredentialData mtls, CancellationToken cancellationToken)
     {
         string proxyAddress = await proxyManagementEndpoint.GetValueAsync(cancellationToken)
             ?? throw new InvalidOperationException("The WorkerProxy management endpoint was not allocated.");
@@ -161,6 +151,7 @@ internal sealed partial class HostLinkService(
             ?? throw new InvalidOperationException("The WorkerProxy HTTP endpoint was not allocated.");
         Uri proxyHttpUri = new(proxyHttpAddress);
         using HttpClient client = new() { BaseAddress = new Uri(proxyAddress), Timeout = Timeout.InfiniteTimeSpan };
+        client.DefaultRequestHeaders.Add(ManagementTokenTestData.HeaderName, ManagementTokenTestData.Create(workerPodName, workerProxyKey));
         var assignment = new
         {
             startupMode = "Preconfigured",
@@ -169,6 +160,7 @@ internal sealed partial class HostLinkService(
             isAlwaysReady = false,
             environment = new Dictionary<string, string>(),
             functionAppDirectory = string.Empty,
+            mtls,
             maxHttpConcurrency = 16,
             httpProxyEndpoint = $"{proxyHttpUri.Host}:{proxyHttpUri.Port}",
         };

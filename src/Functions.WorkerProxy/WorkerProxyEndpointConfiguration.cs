@@ -3,9 +3,16 @@
 
 using System;
 using System.Net;
+using System.Net.Security;
+using System.Security.Authentication;
+using System.Threading.Tasks;
+using Azure.Functions.Mtls;
 using Azure.Functions.WorkerProxy.Identity;
 using Azure.Functions.WorkerProxy.Rpc;
+using Azure.Functions.WorkerProxy.State;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.AspNetCore.Server.Kestrel.Https;
 using Microsoft.Extensions.Options;
 
 namespace Azure.Functions.WorkerProxy;
@@ -13,11 +20,15 @@ namespace Azure.Functions.WorkerProxy;
 /// <summary>
 /// Configures the WorkerProxy Kestrel listeners and resolves requests to their listener roles.
 /// </summary>
-/// <remarks>The HTTP forwarding listener is HTTP-only; mapped proxy authorities use that listener's scheme.</remarks>
+/// <remarks>
+/// The Runtime-facing gRPC and HTTP forwarding listeners require TLS 1.3 mTLS with the assigned credentials; mapped proxy
+/// authorities use the HTTP forwarding listener's scheme. Management and loopback listeners are plaintext.
+/// </remarks>
 internal sealed class WorkerProxyEndpointConfiguration(IOptions<WorkerProxyOptions> workerProxyOptions,
-    IOptions<TokenServiceProxyWorkerOptions> tokenServiceProxyOptions) : IConfigureOptions<KestrelServerOptions>
+    IOptions<TokenServiceProxyWorkerOptions> tokenServiceProxyOptions,
+    WorkerPodStateManager stateManager) : IConfigureOptions<KestrelServerOptions>
 {
-    internal const string HttpListenerScheme = "http";
+    internal const string HttpListenerScheme = "https";
 
     private ListenOptions? _management;
     private ListenOptions? _runtime;
@@ -43,6 +54,7 @@ internal sealed class WorkerProxyEndpointConfiguration(IOptions<WorkerProxyOptio
         options.ListenAnyIP(configuredOptions.RuntimeGrpcPort, listener =>
         {
             listener.Protocols = HttpProtocols.Http2;
+            listener.UseHttps(new TlsHandshakeCallbackOptions { OnConnection = GetMtlsOptions });
             _runtime = listener;
         });
         options.Listen(IPAddress.Loopback, configuredOptions.WorkerGrpcPort, listener =>
@@ -53,6 +65,7 @@ internal sealed class WorkerProxyEndpointConfiguration(IOptions<WorkerProxyOptio
         options.ListenAnyIP(configuredOptions.HttpPort, listener =>
         {
             listener.Protocols = HttpProtocols.Http1;
+            listener.UseHttps(new TlsHandshakeCallbackOptions { OnConnection = GetMtlsOptions });
             _http = listener;
         });
         TokenServiceProxyWorkerOptions tokenServiceProxy = tokenServiceProxyOptions.Value;
@@ -129,20 +142,28 @@ internal sealed class WorkerProxyEndpointConfiguration(IOptions<WorkerProxyOptio
 
     internal Uri GetHttpAddress()
     {
-        return GetAddress(_http, "HTTP forwarding");
+        return GetAddress(_http, "HTTP forwarding", HttpListenerScheme);
     }
 
     internal Uri GetRelayAddress(FunctionRpcRelaySide side)
     {
         return side switch
         {
-            FunctionRpcRelaySide.Runtime => GetAddress(_runtime, "runtime"),
+            FunctionRpcRelaySide.Runtime => GetAddress(_runtime, "runtime", Uri.UriSchemeHttps),
             FunctionRpcRelaySide.Worker => GetAddress(_worker, "worker"),
             _ => throw new ArgumentOutOfRangeException(nameof(side), side, "Unknown relay side.")
         };
     }
 
-    private static Uri GetAddress(ListenOptions? listener, string listenerName)
+    // Handshakes fail before assignment and after removal is requested.
+    private ValueTask<SslServerAuthenticationOptions> GetMtlsOptions(TlsHandshakeCallbackContext context)
+    {
+        return stateManager.TryGetMtlsCredentials(out MtlsCredentials? credentials)
+            ? ValueTask.FromResult(MtlsCertificateValidator.CreateServerSslOptions(credentials))
+            : throw new AuthenticationException("WorkerProxy is not assigned mTLS credentials.");
+    }
+
+    private static Uri GetAddress(ListenOptions? listener, string listenerName, string scheme = "http")
     {
         IPEndPoint? endpoint = listener?.IPEndPoint;
         if (endpoint is null || endpoint.Port == 0)
@@ -150,7 +171,7 @@ internal sealed class WorkerProxyEndpointConfiguration(IOptions<WorkerProxyOptio
             throw new InvalidOperationException($"The WorkerProxy {listenerName} listener has not started.");
         }
 
-        return new UriBuilder(HttpListenerScheme, endpoint.Address.ToString(), endpoint.Port).Uri;
+        return new UriBuilder(scheme, endpoint.Address.ToString(), endpoint.Port).Uri;
     }
 
     private static int GetPort(ListenOptions? listener)

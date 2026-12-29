@@ -89,7 +89,8 @@ public partial class FunctionRpcRelayTests
             HttpProxyEndpoint = forwarding.BaseAddress!.Authority,
             IsAlwaysReady = false,
             Environment = [],
-            FunctionAppDirectory = "/home/site/wwwroot"
+            FunctionAppDirectory = "/home/site/wwwroot",
+            Mtls = WorkerProxyMtlsTestHelper.DefaultWorkerMtls
         };
         if (maxHttpConcurrency is { } concurrency)
         {
@@ -116,10 +117,7 @@ public partial class FunctionRpcRelayTests
                 Assert.Equal(
                     forwarding.BaseAddress.AbsoluteUri,
                     manager.GetWorkerCapabilitySnapshot(initialState.SessionId!.Value).HttpProxyEndpoint);
-            }
-
-            using (HttpResponseMessage response = await forwarding.GetAsync("/before-removal", timeout.Token))
-            {
+                using HttpResponseMessage response = await forwarding.GetAsync("/before-removal", timeout.Token);
                 Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
             }
 
@@ -140,12 +138,20 @@ public partial class FunctionRpcRelayTests
                 MaxHttpConcurrency = 0
             }, manager.State);
             Assert.False(manager.State.IsWorkerReady);
-            using (HttpResponseMessage response = await forwarding.GetAsync("/after-removal", timeout.Token))
+            if (startupMode is not null)
             {
+                // Reused keep-alive TLS connection is rejected by HTTP middleware with 503.
+                using HttpResponseMessage response = await forwarding.GetAsync("/after-removal", timeout.Token);
                 Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
             }
 
-            Assert.Equal(1, forwardedRequests);
+            // A brand-new TLS connection on :28080 is rejected at the TLS handshake once RemovalRequested is set.
+            using (HttpClient freshForwarding = factory.CreateHttpForwardingClient())
+            {
+                await Assert.ThrowsAsync<HttpRequestException>(() => freshForwarding.GetAsync("/after-removal", timeout.Token));
+            }
+
+            Assert.Equal(startupMode is not null ? 1 : 0, forwardedRequests);
 
             using HttpResponseMessage repeatedResponse =
                 await PollManagementStateAsync(management, removed, timeout.Token);
@@ -174,11 +180,13 @@ public partial class FunctionRpcRelayTests
             Assert.Equal(StatusCode.Unavailable, await worker.WaitForTerminationAsync(timeout.Token));
         }
 
+        // Runtime-facing :50053 rejects new TLS handshakes immediately once RemovalRequested is set.
         await using RelayClient lateRuntime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
         GrpcRpcException runtimeRejection = await lateRuntime.WriteAndReadRejectionAsync(
             CreateMessage("late-runtime"),
             timeout.Token);
         Assert.Equal(StatusCode.Unavailable, runtimeRejection.StatusCode);
+        Assert.IsType<HttpRequestException>(runtimeRejection.Status.DebugException);
 
         await using RelayClient lateWorker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
         GrpcRpcException workerRejection = await lateWorker.WriteAndReadRejectionAsync(
@@ -187,7 +195,7 @@ public partial class FunctionRpcRelayTests
         Assert.Equal(StatusCode.Unavailable, workerRejection.StatusCode);
 
         await WaitForLogAsync(() => eventGenerator.ProxyRecords.Count(record =>
-            string.Equals(record.EventName, "AttachmentRejected", StringComparison.Ordinal)) == 2, timeout.Token);
+            string.Equals(record.EventName, "AttachmentRejected", StringComparison.Ordinal)) == 1, timeout.Token);
         await WaitForLogAsync(() => eventGenerator.ProxyRecords.Count(record =>
             string.Equals(record.EventName, "NeverLinkedDeadlineExpired", StringComparison.Ordinal)) == 1, timeout.Token);
         Assert.All(eventGenerator.ProxyRecords.Where(record =>
@@ -319,6 +327,7 @@ public partial class FunctionRpcRelayTests
         ControlledTimeProvider.ManualTimer timer = await clock.WaitForTimerAsync(timeout.Token);
         Assert.Equal(TimeSpan.FromMinutes(5), timer.DueTime);
         Assert.Equal(Timeout.InfiniteTimeSpan, timer.Period);
+        factory.Services.GetRequiredService<WorkerPodStateManager>().Assign(CreateWorkerAssignment());
         WorkerOriginState initial = await ReadManagementStateAsync(management, timeout.Token);
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
 
@@ -351,7 +360,8 @@ public partial class FunctionRpcRelayTests
             HttpProxyEndpoint = "127.0.0.1:8080",
             IsAlwaysReady = false,
             Environment = [],
-            FunctionAppDirectory = "/home/site/wwwroot"
+            FunctionAppDirectory = "/home/site/wwwroot",
+            Mtls = WorkerProxyMtlsTestHelper.DefaultWorkerMtls
         };
 
         using HttpResponseMessage assignmentResponse = await management.PutAsJsonAsync(

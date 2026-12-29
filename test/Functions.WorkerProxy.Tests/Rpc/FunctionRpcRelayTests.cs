@@ -188,12 +188,12 @@ public partial class FunctionRpcRelayTests
         await using WorkerProxyWebApplicationFactory factory = new(
             configureServices: services => services.AddSingleton<Microsoft.Extensions.Logging.ILogger<FunctionRpcRelay>>(logger));
         FunctionRpcRelay relay = factory.Services.GetRequiredService<FunctionRpcRelay>();
+        WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
+        Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(CreateWorkerAssignment()));
         using CancellationTokenSource timeout = new(TestTimeout);
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
         await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
         await ExchangeAsync(runtime, worker, "teardown", timeout.Token);
-        WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
-        Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(CreateWorkerAssignment()));
         Task<WorkerStatePollResult> poll = manager.WaitForChangeAsync(manager.State.Revision, timeout.Token);
 
         await runtime.CompleteRequestAsync(timeout.Token);
@@ -857,7 +857,11 @@ public partial class FunctionRpcRelayTests
             normalizedAddress.Host = IPAddress.Loopback.ToString();
         }
 
-        GrpcChannel channel = GrpcChannel.ForAddress(normalizedAddress.Uri);
+        GrpcChannel channel = GrpcChannel.ForAddress(normalizedAddress.Uri, new GrpcChannelOptions
+        {
+            HttpHandler = WorkerProxyMtlsTestHelper.CreateHandler(address),
+            DisposeHttpClient = true
+        });
         AsyncDuplexStreamingCall<StreamingMessage, StreamingMessage> call =
             channel.CreateCallInvoker().AsyncDuplexStreamingCall(EventStreamMethod, host: null,
                 new CallOptions(headers: headers, cancellationToken: cancellationToken));

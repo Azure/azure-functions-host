@@ -12,6 +12,7 @@ using System.Linq;
 using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
+using Azure.Functions.Mtls.Tests;
 using Google.Protobuf;
 using Grpc.Core;
 using Microsoft.AspNetCore.Builder;
@@ -645,6 +646,7 @@ public class RpcClientScriptHostStartupIntegrationTests
                     services.AddSingleton(Configuration);
                     services.AddSingleton(environment.Object);
                     services.AddWebJobsScriptHost(Configuration, composition.Object);
+                    services.AddSingleton(_ => MtlsValidationTests.CreateDefaultRuntimeProvider());
                     services.AddSingleton<IConfigureBuilder<ILoggingBuilder>>(new TestLogging(loggerProvider.Object));
                     configureServices?.Invoke(services);
                 });
@@ -694,7 +696,11 @@ public class RpcClientScriptHostStartupIntegrationTests
             WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
             builder.Logging.ClearProviders();
             builder.WebHost.ConfigureKestrel(options =>
-                options.Listen(IPAddress.Loopback, 0, listener => listener.Protocols = HttpProtocols.Http2));
+                options.Listen(IPAddress.Loopback, 0, listener =>
+                {
+                    listener.Protocols = HttpProtocols.Http2;
+                    listener.UseDefaultWorkerMtls();
+                }));
             TestWorkerService service = new(workerId, language, hostConfiguration, maxHttpConcurrency, functionGroupName);
             builder.Services.AddSingleton(service);
             builder.Services.AddGrpc();

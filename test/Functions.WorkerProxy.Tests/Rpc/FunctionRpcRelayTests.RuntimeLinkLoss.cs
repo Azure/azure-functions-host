@@ -44,7 +44,10 @@ public partial class FunctionRpcRelayTests
         }
 
         FunctionRpcRelaySide side = runtimeSide ? FunctionRpcRelaySide.Runtime : FunctionRpcRelaySide.Worker;
-        await using RelayClient replacement = CreateClient(factory, side, timeout.Token);
+        // After removal is requested, a new Runtime connection fails in the TLS handshake before it reaches the relay.
+        await using RelayClient replacement = runtimeSide && !shutdown
+            ? AttachRuntimeInProcess(factory, timeout.Token)
+            : CreateClient(factory, side, timeout.Token);
         Grpc.Core.RpcException rejected = await replacement.WriteAndReadRejectionAsync(
             runtimeSide ? CreateMessage("replacement") : CreateStartStream("replacement"), timeout.Token);
         Assert.Equal(StatusCode.Unavailable, rejected.StatusCode);
@@ -161,8 +164,6 @@ public partial class FunctionRpcRelayTests
         using HttpClient http = factory.CreateHttpForwardingClient();
         await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
         Metadata runtimeHeaders = CreateRuntimeIdentityHeaders("valid");
-        await using RelayClient runtime = CreateClient(
-            factory.GetFunctionRpcAddress(FunctionRpcRelaySide.Runtime), timeout.Token, runtimeHeaders);
         WorkerAssignRequest assignment = new()
         {
             StartupMode = startupMode,
@@ -171,17 +172,20 @@ public partial class FunctionRpcRelayTests
             HttpProxyEndpoint = "worker-pod.example:48801",
             IsAlwaysReady = false,
             Environment = [],
-            FunctionAppDirectory = "/home/site/wwwroot"
+            FunctionAppDirectory = "/home/site/wwwroot",
+            Mtls = WorkerProxyMtlsTestHelper.DefaultWorkerMtls
         };
         if (maxHttpConcurrency is { } concurrency)
         {
             assignment.MaxHttpConcurrency = concurrency;
         }
 
-        StreamingMessage initialized = await InitializeAndAssignWorkerAsync(
-            worker, runtime, management, assignment,
-            WorkerHttpForwardingTests.GetAddress(destination).AbsoluteUri, timeout.Token);
-        Assert.Equal("http://worker-pod.example:48801/", initialized.WorkerInitResponse.Capabilities["HttpUri"]);
+        await AssignWorkerAsync(management, assignment, timeout.Token);
+        await using RelayClient runtime = CreateClient(
+            factory.GetFunctionRpcAddress(FunctionRpcRelaySide.Runtime), timeout.Token, runtimeHeaders);
+        StreamingMessage initialized = await InitializeAssignedWorkerAsync(
+            worker, runtime, WorkerHttpForwardingTests.GetAddress(destination).AbsoluteUri, timeout.Token);
+        Assert.Equal("https://worker-pod.example:48801/", initialized.WorkerInitResponse.Capabilities["HttpUri"]);
         Assert.Equal(assignment.FunctionGroupName, initialized.WorkerInitResponse.Capabilities[FunctionGroupNameCapability]);
         if (isDiscoveryWorker)
         {
@@ -258,29 +262,34 @@ public partial class FunctionRpcRelayTests
                 side == FunctionRpcRelaySide.Worker ? CreateStartStream("replacement") : CreateMessage("replacement"),
                 timeout.Token);
             Assert.Equal(StatusCode.Unavailable, rejected.StatusCode);
+            if (side == FunctionRpcRelaySide.Runtime)
+            {
+                Assert.IsType<HttpRequestException>(rejected.Status.DebugException); // Rejected in the TLS handshake.
+                continue;
+            }
+
             Assert.Contains("requested removal", rejected.Status.Detail, StringComparison.Ordinal);
         }
 
         Assert.Same(removedState, manager.State);
     }
 
-    private static async Task<StreamingMessage> InitializeAndAssignWorkerAsync(
+    private static async Task AssignWorkerAsync(HttpClient management, WorkerAssignRequest assignment, CancellationToken cancellationToken)
+    {
+        using HttpResponseMessage assigned = await management.PutAsJsonAsync(
+            "/admin/worker/assignment", assignment, WorkerProxyJsonContext.Default.WorkerAssignRequest, cancellationToken);
+        Assert.Equal(HttpStatusCode.Created, assigned.StatusCode);
+    }
+
+    private static async Task<StreamingMessage> InitializeAssignedWorkerAsync(
         RelayClient worker,
         RelayClient runtime,
-        HttpClient management,
-        WorkerAssignRequest assignment,
         string httpUri,
         CancellationToken cancellationToken)
     {
         StreamingMessage start = CreateStartStream();
         await worker.WriteAsync(start, cancellationToken);
         Assert.Equal(start, await runtime.ReadAsync(cancellationToken));
-        using (HttpResponseMessage assigned = await management.PutAsJsonAsync(
-            "/admin/worker/assignment", assignment, WorkerProxyJsonContext.Default.WorkerAssignRequest, cancellationToken))
-        {
-            Assert.Equal(HttpStatusCode.Created, assigned.StatusCode);
-        }
-
         StreamingMessage request = new()
         {
             RequestId = "worker-init",

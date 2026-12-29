@@ -4,6 +4,7 @@
 using System.Collections.Generic;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Azure.Functions.Mtls;
 
 namespace Azure.Functions.WorkerProxy.Management;
 
@@ -68,4 +69,9 @@ internal sealed class WorkerAssignRequest
     /// </summary>
     [JsonNumberHandling(JsonNumberHandling.AllowReadingFromString)]
     public long? ContentLastModifiedTime { get; init; }
+
+    /// <summary>
+    /// Gets the required mutual TLS credentials for Runtime-facing <c>:50053</c> and <c>:28080</c> listeners.
+    /// </summary>
+    public MtlsCredentialData? Mtls { get; init; }
 }

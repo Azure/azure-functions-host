@@ -9,6 +9,7 @@ using System.Net.Http;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Azure.Functions.Mtls.Tests;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -105,7 +106,7 @@ public sealed partial class WorkerChannelRegistryTests
         TaskCompletionSource finishResponse = new(TaskCreationOptions.RunContinuationsAsynchronously);
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.Logging.ClearProviders();
-        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
+        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0, listen => listen.UseDefaultWorkerMtls()));
         await using WebApplication worker = builder.Build();
         worker.Run(async context =>
         {
@@ -119,6 +120,7 @@ public sealed partial class WorkerChannelRegistryTests
         using ServiceProvider proxyServices = new ServiceCollection()
             .AddLogging()
             .AddRpcClientServices()
+            .AddSingleton(_ => MtlsValidationTests.CreateDefaultRuntimeProvider())
             .BuildServiceProvider();
         RegistryHarness harness = new();
         await using WorkerChannelRegistry registry = harness.Registry;

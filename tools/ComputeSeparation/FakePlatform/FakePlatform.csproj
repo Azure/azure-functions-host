@@ -8,4 +8,11 @@
     <IsPackable>false</IsPackable>
   </PropertyGroup>
 
+  <ItemGroup>
+    <Compile Include="..\HostAssignment.cs" Link="HostAssignment.cs" />
+    <Compile Include="..\..\..\src\Functions.Rpc.Client\Mtls\Shared\MtlsCredentialData.cs" Link="MtlsCredentialData.cs" />
+    <Compile Include="..\..\..\test\Functions.Rpc.Client.Tests\Mtls\TestRegionalCa.cs" Link="TestRegionalCa.cs" />
+    <Compile Include="..\..\..\test\Functions.WorkerProxy.Tests\ManagementTokenTestData.cs" Link="ManagementTokenTestData.cs" />
+  </ItemGroup>
+
 </Project>

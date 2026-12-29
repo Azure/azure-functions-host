@@ -3,8 +3,10 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Threading;
 using System.Threading.Tasks;
+using Azure.Functions.Mtls;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -21,7 +23,7 @@ namespace Azure.Functions.WorkerProxy.State;
 /// All state decisions and snapshot replacements share one lock, including assignment racing with termination.
 /// Readers can retain a snapshot after releasing the lock because subsequent transitions replace rather than mutate it.
 /// </remarks>
-internal sealed partial class WorkerPodStateManager
+internal sealed partial class WorkerPodStateManager : IDisposable
 {
     private static readonly TimeSpan PollTimeout = TimeSpan.FromSeconds(60);
     private readonly Lock _stateLock = new();
@@ -34,10 +36,12 @@ internal sealed partial class WorkerPodStateManager
     private readonly TaskCompletionSource _neverLinkedSettled = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private WorkerPodState _state;
     private WorkerAssignment? _assignment;
+    private MtlsCredentials? _mtlsCredentials;
     private NeverLinkedOutcome _neverLinkedOutcome;
     private bool _neverLinkedRemovalLogPending;
     private TimeSpan _neverLinkedRemovalElapsed;
     private bool _applicationStopping;
+    private bool _disposed;
 
     // High-water mark for accepted or terminated sessions, including sessions that never had a worker.
     private long _lastSessionId;
@@ -135,6 +139,19 @@ internal sealed partial class WorkerPodStateManager
                     : null;
 
             return (_state, httpProxyEndpoint);
+        }
+    }
+
+    /// <summary>
+    /// Gets the assigned mTLS credentials for Runtime-facing listeners. They are unavailable before assignment, after
+    /// removal has been requested, and after disposal.
+    /// </summary>
+    public bool TryGetMtlsCredentials([NotNullWhen(true)] out MtlsCredentials? credentials)
+    {
+        lock (_stateLock)
+        {
+            credentials = _disposed || _state.RemovalRequested ? null : _mtlsCredentials;
+            return credentials is not null;
         }
     }
 
@@ -553,16 +570,23 @@ internal sealed partial class WorkerPodStateManager
     /// <summary>
     /// Records or replays assignment atomically with worker readiness and terminal state.
     /// </summary>
-    public WorkerAssignmentResult Assign(WorkerAssignment assignment)
+    /// <remarks>
+    /// This manager owns <paramref name="mtlsCredentials"/> only when it returns <see cref="WorkerAssignmentResult.Created"/>;
+    /// otherwise, the caller must dispose them.
+    /// </remarks>
+    public WorkerAssignmentResult Assign(WorkerAssignment assignment, MtlsCredentials mtlsCredentials)
     {
         ArgumentNullException.ThrowIfNull(assignment);
+        ArgumentNullException.ThrowIfNull(mtlsCredentials);
 
         lock (_stateLock)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
             // Replay/conflict takes precedence over current readiness, including after the assigned stream terminates.
             if (_assignment is not null)
             {
-                if (!_assignment.IsEquivalentTo(assignment))
+                if (!_assignment.IsEquivalentTo(assignment) || !_mtlsCredentials!.IsEquivalentTo(mtlsCredentials))
                 {
                     return WorkerAssignmentResult.AssignmentConflict;
                 }
@@ -622,6 +646,7 @@ internal sealed partial class WorkerPodStateManager
             }
 
             _assignment = assignment;
+            _mtlsCredentials = mtlsCredentials;
             _assigned.TrySetResult(assignment);
             UpdateStateAndNotifyWaitersLocked(assigned);
             return WorkerAssignmentResult.Created;
@@ -759,6 +784,16 @@ internal sealed partial class WorkerPodStateManager
         lock (_stateLock)
         {
             _applicationStopping = true;
+        }
+    }
+
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        lock (_stateLock)
+        {
+            _disposed = true;
+            _mtlsCredentials?.Dispose();
         }
     }
 

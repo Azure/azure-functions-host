@@ -2,6 +2,7 @@
 ### The fake platform sends the platform requests: it assigns the pod on the WorkerProxy, assigns the placeholder Host
 ### to the app, and links the worker to the Host.
 ### Its /simulate routes are harness-only; the WorkerProxy and Host routes they call are the real contracts.
+### WorkerProxy management routes require a site token, so these requests reach the WorkerProxy through the fake platform.
 ###
 ### Run AppHost with the `project-placeholder-manual` launch profile (F5, or the command below). It pins the ports used
 ### here and turns off automatic assign and link so you can send each step yourself, in order.
@@ -15,8 +16,6 @@
 
 @platform = http://localhost:7060
 @host = http://127.0.0.1:7071
-@workerProxy = http://localhost:7081
-@secondWorkerProxy = http://localhost:7091
 
 ### Expected flow, in order.
 
@@ -25,7 +24,7 @@
 POST {{platform}}/simulate/worker/worker-proxy-1/assign
 
 ### Optional: the WorkerProxy pod state is now ReadyForRequest.
-GET {{workerProxy}}/admin/worker/state
+GET {{platform}}/simulate/worker/worker-proxy-1/state
 
 ### 2. The platform assigns the placeholder Host to the app (POST /admin/instance/assign). Expect 202, or 409 if
 ### repeated. Specialization applies configuration without waiting for the worker link.
@@ -55,7 +54,7 @@ GET {{host}}/api/hello
 POST {{platform}}/simulate/worker/worker-proxy-2/assign
 
 ### Optional: inspect the second pod independently.
-GET {{secondWorkerProxy}}/admin/worker/state
+GET {{platform}}/simulate/worker/worker-proxy-2/state
 
 ### 6. Link the second worker to the existing Host. Expect 201, or 200 for a matching retry.
 ### Do not send /simulate/host/assign again: the same Host and indexed functions are reused.

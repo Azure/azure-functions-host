@@ -9,11 +9,14 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Azure.Core;
 using Azure.Functions.Host.Identity;
+using Azure.Functions.Mtls.Tests;
 using Azure.Functions.Rpc.Client;
+using Azure.Functions.WorkerProxy.Tests;
 using Azure.Identity;
 using Google.Protobuf;
 using Grpc.Net.Client;
@@ -557,6 +560,7 @@ public sealed class TokenServiceProxyIntegrationTests
             services.AddSingleton(Mock.Of<IHttpProxyService>());
             services.AddSingleton(Mock.Of<IMetricsLogger>());
             _services = services.BuildServiceProvider();
+            SplitComputeMtlsEndToEndTests.SpecializeRuntime(_services, TestRegionalCa.DefaultPair.Runtime);
             Registry = _services.GetRequiredService<IWorkerChannelRegistry>();
         }
 
@@ -575,6 +579,7 @@ public sealed class TokenServiceProxyIntegrationTests
             WebApplication proxy = ProxyApplication.Build(
             [
                 "--WEBSITE_POD_NAME", "token-proxy-test",
+                "--CONTAINER_ENCRYPTION_KEY", ManagementTokenTestData.Key,
                 "--WorkerProxy:ManagementPort", "0",
                 "--WorkerProxy:RuntimeGrpcPort", "0",
                 "--WorkerProxy:WorkerGrpcPort", "0",
@@ -594,9 +599,11 @@ public sealed class TokenServiceProxyIntegrationTests
                         Host = IPAddress.Loopback.ToString()
                     }.Uri
                 };
+                management.DefaultRequestHeaders.Add(ManagementTokenTestData.HeaderName, ManagementTokenTestData.Create("token-proxy-test"));
                 using StringContent assignment = new($$"""
                     {"startupMode":"Preconfigured","functionAppName":"token-proxy-app","functionGroupName":"http","isAlwaysReady":false,
-                     "environment":{"IDENTITY_HEADER":"{{LocalSecret}}"},"functionAppDirectory":"","maxHttpConcurrency":16}
+                     "environment":{"IDENTITY_HEADER":"{{LocalSecret}}"},"functionAppDirectory":"","maxHttpConcurrency":16,
+                     "mtls":{{JsonSerializer.Serialize(TestRegionalCa.DefaultPair.Worker, JsonSerializerOptions.Web)}}}
                     """, Encoding.UTF8, "application/json");
                 using HttpResponseMessage accepted = await management.PutAsync("/admin/worker/assignment", assignment);
                 Assert.Equal(HttpStatusCode.Created, accepted.StatusCode);

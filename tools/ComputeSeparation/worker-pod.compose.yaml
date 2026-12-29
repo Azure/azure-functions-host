@@ -5,6 +5,7 @@ services:
       dockerfile: tools/ComputeSeparation/WorkerProxy/Dockerfile
     environment:
       WEBSITE_POD_NAME: ${WORKER_POD_NAME:?Aspire must supply the pod name}
+      CONTAINER_ENCRYPTION_KEY: ${WORKER_PROXY_CONTAINER_KEY:?Aspire must supply the WorkerProxy container key}
       Logging__LogLevel__Azure.Functions.WorkerProxy.Http: Debug
     ports:
       - "127.0.0.1:${WORKER_PROXY_MANAGEMENT_PORT:?Aspire must allocate the management port}:80"

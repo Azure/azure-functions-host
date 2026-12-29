@@ -42,6 +42,9 @@ services:
       dockerfile: tools/ComputeSeparation/FunctionsHost/Dockerfile
     environment:
       CONTAINER_NAME: aspire-runtime
+      WEBSITE_PLACEHOLDER_MODE: "1"
+      WEBSITE_SITE_NAME: aspire-sample-app
+      CONTAINER_ENCRYPTION_KEY: ${COMPUTE_ENCRYPTION_KEY:?Aspire must supply the Host encryption key}
       AzureFunctionsWebHost__hostid: aspire-worker
       AzureFunctionsWebHost__IsFileSystemReadOnly: "true"
       AzureFunctionsJobHost__logging__logLevel__default: Information

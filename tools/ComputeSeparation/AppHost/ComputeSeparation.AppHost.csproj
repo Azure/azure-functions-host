@@ -21,6 +21,13 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\HostAssignment.cs" Link="HostAssignment.cs" />
+    <Compile Include="..\..\..\src\Functions.Rpc.Client\Mtls\Shared\MtlsCredentialData.cs" Link="MtlsCredentialData.cs" />
+    <Compile Include="..\..\..\test\Functions.Rpc.Client.Tests\Mtls\TestRegionalCa.cs" Link="TestRegionalCa.cs" />
+    <Compile Include="..\..\..\test\Functions.WorkerProxy.Tests\ManagementTokenTestData.cs" Link="ManagementTokenTestData.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\..\..\src\Functions.Host\Functions.Host.csproj" />
     <ProjectReference Include="..\..\..\src\Functions.WorkerProxy\Functions.WorkerProxy.csproj" />
     <ProjectReference Include="..\FakePlatform\FakePlatform.csproj" />

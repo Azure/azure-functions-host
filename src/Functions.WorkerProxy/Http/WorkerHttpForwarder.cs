@@ -35,6 +35,9 @@ internal sealed class WorkerHttpForwarder(
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(destination);
 
+        // Never disclose the platform's site token to the customer worker.
+        context.Request.Headers.Remove("x-ms-site-token");
+
         return await httpForwarder.SendAsync(
             context, destination.AbsoluteUri, _invoker, RequestConfig, HttpTransformer.Default);
     }

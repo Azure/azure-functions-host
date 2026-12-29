@@ -10,12 +10,14 @@ using Microsoft.Azure.WebJobs.Script.ExtensionBundle;
 using Microsoft.Azure.WebJobs.Script.Grpc.Messages;
 using Microsoft.Azure.WebJobs.Script.Grpc.TokenServiceProxy;
 using Microsoft.Azure.WebJobs.Script.Host;
+using Microsoft.Azure.WebJobs.Script.Http;
 using Microsoft.Azure.WebJobs.Script.Metrics;
 using Microsoft.Azure.WebJobs.Script.Workers;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Yarp.ReverseProxy.Forwarder;
 
 namespace Microsoft.Extensions.DependencyInjection;
 
@@ -34,7 +36,12 @@ public static class RpcClientServiceCollectionExtensions
         ArgumentNullException.ThrowIfNull(services);
         ThrowIfRegistered<IRpcClientFactory>(services, nameof(AddRpcClientServices));
 
-        services.AddDefaultHttpProxyService();
+        services.AddSingleton<RuntimeMtlsCredentialProvider>();
+        services.AddHttpForwarder();
+        services.AddSingleton<IHttpProxyService>(static provider => new DefaultHttpProxyService(
+            provider.GetRequiredService<IHttpForwarder>(),
+            provider.GetRequiredService<ILogger<DefaultHttpProxyService>>(),
+            new MtlsHttpProxyHandler(provider.GetRequiredService<RuntimeMtlsCredentialProvider>())));
         services.AddSingleton<IWorkerHostConfigurationParser, WorkerHostConfigurationParser>();
         services.AddOptions<TokenServiceProxyOptions>().ValidateOnStart();
         services.AddSingleton<IValidateOptions<TokenServiceProxyOptions>, TokenServiceProxyOptionsValidator<TokenServiceProxyOptions>>();

@@ -177,11 +177,11 @@ public partial class FunctionRpcRelayTests
         Assert.Equal("telemetry-worker", preLink.Context!.WorkerId);
         Assert.Equal(attached.Context.ProxySessionId, preLink.Context.ProxySessionId);
 
+        Assert.Equal(WorkerAssignmentResult.Created,
+            factory.Services.GetRequiredService<WorkerPodStateManager>().Assign(CreateWorkerAssignment("telemetry-group")));
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
         StreamingMessage forwardedStart = await runtime.ReadAsync(timeout.Token);
         Assert.Equal("telemetry-worker", forwardedStart.StartStream.WorkerId);
-        Assert.Equal(WorkerAssignmentResult.Created,
-            factory.Services.GetRequiredService<WorkerPodStateManager>().Assign(CreateWorkerAssignment("telemetry-group")));
         StreamingMessage init = new() { WorkerInitRequest = new() };
         await runtime.WriteAsync(init, timeout.Token);
         Assert.Equal(init, await worker.ReadAsync(timeout.Token));

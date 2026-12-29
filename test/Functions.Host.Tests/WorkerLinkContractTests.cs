@@ -89,14 +89,17 @@ public class WorkerLinkContractTests
     }
 
     [Fact]
-    public void WorkerLinkRequest_Serialization_DoesNotIncludeRemovedHttpEndpoint()
+    public void WorkerLinkRequest_Serialization_DoesNotIncludeSecretFieldsOrRemovedHttpEndpoint()
     {
         WorkerLinkRequest request = Assert.IsType<WorkerLinkRequest>(JsonSerializer.Deserialize<WorkerLinkRequest>(
-            """{"workerGrpcEndpoint":"http://worker-pod-abc123:5001","workerHttpEndpoint":"http://unused:28080"}"""));
+            """{"workerGrpcEndpoint":"http://worker-pod-abc123:5001","workerHttpEndpoint":"http://unused:28080","workerContainerEncryptionKey":"secret","runtimeAccessKey":"secret"}"""));
 
         JsonElement body = JsonSerializer.SerializeToElement(request);
 
-        Assert.Equal(new[] { "workerContainerEncryptionKey", "workerGrpcEndpoint" },
+        Assert.Equal(new[] { "workerGrpcEndpoint" },
             body.EnumerateObject().Select(property => property.Name).Order(StringComparer.Ordinal));
+        Assert.Equal(
+            new[] { nameof(WorkerLinkRequest.RuntimeIdentity), nameof(WorkerLinkRequest.WorkerGrpcEndpoint) },
+            typeof(WorkerLinkRequest).GetProperties().Select(property => property.Name).Order(StringComparer.Ordinal));
     }
 }

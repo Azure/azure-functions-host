@@ -10,6 +10,7 @@ using System.Linq;
 using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
+using Azure.Functions.Mtls.Tests;
 using Azure.Functions.Rpc.Client;
 using Google.Protobuf;
 using Grpc.Core;
@@ -64,7 +65,11 @@ public sealed class HostConfigurationLoggingIntegrationTests
         WebApplicationBuilder workerBuilder = WebApplication.CreateSlimBuilder();
         workerBuilder.Logging.ClearProviders();
         workerBuilder.WebHost.ConfigureKestrel(options =>
-            options.Listen(IPAddress.Loopback, 0, listener => listener.Protocols = HttpProtocols.Http2));
+            options.Listen(IPAddress.Loopback, 0, listener =>
+            {
+                listener.Protocols = HttpProtocols.Http2;
+                listener.UseDefaultWorkerMtls();
+            }));
         workerBuilder.Services.AddSingleton(service);
         workerBuilder.Services.AddGrpc();
         await using WebApplication worker = workerBuilder.Build();
@@ -78,6 +83,7 @@ public sealed class HostConfigurationLoggingIntegrationTests
             await using (HostFactory factory = new(scriptPath, directory))
             {
                 IServiceProvider services = factory.Services;
+                SplitComputeMtlsEndToEndTests.SpecializeRuntime(services, TestRegionalCa.DefaultPair.Runtime);
                 Assert.Contains(services.GetServices<ILoggerProvider>(), provider => provider is WebHostSystemLoggerProvider);
                 Assert.Equal("EtwEventGenerator", services.GetRequiredService<IEventGenerator>().GetType().Name);
                 ILoggerFactory loggerFactory = services.GetRequiredService<ILoggerFactory>();

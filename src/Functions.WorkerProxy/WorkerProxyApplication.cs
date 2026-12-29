@@ -6,6 +6,7 @@ using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Threading.Tasks;
+using Azure.Functions.WorkerProxy.Authentication;
 using Azure.Functions.WorkerProxy.Http;
 using Azure.Functions.WorkerProxy.Identity;
 using Azure.Functions.WorkerProxy.Logging;
@@ -114,6 +115,7 @@ internal static partial class WorkerProxyApplication
             WorkerProxyLogExporter.PodStateManagerCategory,
             LogLevel.Information);
         builder.Services.AddSingleton<TimeProvider>(TimeProvider.System);
+        ContainerManagementAuthenticationHandler.AddServices(builder.Services);
         builder.Services.AddSingleton<IValidateOptions<TokenServiceProxyWorkerOptions>, TokenServiceProxyOptionsValidator<TokenServiceProxyWorkerOptions>>();
         builder.Services.AddSingleton<IValidateOptions<TokenServiceProxyWorkerOptions>, TokenServiceProxyWorkerOptionsValidator>();
         builder.Services.AddOptions<TokenServiceProxyWorkerOptions>()
@@ -174,6 +176,8 @@ internal static partial class WorkerProxyApplication
     {
         app.UseRouting();
         app.UseMiddleware<WorkerAssignmentLoggingMiddleware>();
+        app.UseAuthentication();
+        app.UseAuthorization();
         app.UseEndpoints(static endpoints =>
         {
             endpoints.MapGet(ReadyPath, static () => Results.Ok()).AllowAnonymous();

@@ -5,6 +5,7 @@ using System;
 using System.Linq;
 using System.Net;
 using System.Threading.Tasks;
+using Azure.Functions.Mtls.Tests;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -40,6 +41,7 @@ internal sealed class TestFunctionRpcServer : IAsyncDisposable
             options.Listen(IPAddress.Loopback, 0, listenOptions =>
             {
                 listenOptions.Protocols = HttpProtocols.Http2;
+                listenOptions.UseDefaultWorkerMtls();
             });
         });
         builder.Services.AddSingleton<TestFunctionRpcService>();

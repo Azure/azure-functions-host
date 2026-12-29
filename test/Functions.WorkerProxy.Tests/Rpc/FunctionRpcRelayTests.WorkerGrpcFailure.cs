@@ -59,8 +59,6 @@ public partial class FunctionRpcRelayTests
         using HttpClient management = factory.CreateWorkerProxyClient();
         using HttpClient forwarding = factory.CreateHttpForwardingClient();
         using CancellationTokenSource timeout = new(TestTimeout);
-        await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
-        await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
         WorkerAssignRequest assignment = new()
         {
             StartupMode = startupMode,
@@ -69,16 +67,19 @@ public partial class FunctionRpcRelayTests
             HttpProxyEndpoint = forwarding.BaseAddress!.Authority,
             IsAlwaysReady = false,
             Environment = [],
-            FunctionAppDirectory = "/home/site/wwwroot"
+            FunctionAppDirectory = "/home/site/wwwroot",
+            Mtls = WorkerProxyMtlsTestHelper.DefaultWorkerMtls
         };
         if (maxHttpConcurrency is { } concurrency)
         {
             assignment.MaxHttpConcurrency = concurrency;
         }
 
-        StreamingMessage initialized = await InitializeAndAssignWorkerAsync(
-            worker, runtime, management, assignment,
-            WorkerHttpForwardingTests.GetAddress(workerApp).AbsoluteUri, timeout.Token);
+        await AssignWorkerAsync(management, assignment, timeout.Token);
+        await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
+        await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
+        StreamingMessage initialized = await InitializeAssignedWorkerAsync(
+            worker, runtime, WorkerHttpForwardingTests.GetAddress(workerApp).AbsoluteUri, timeout.Token);
         Assert.Equal(forwarding.BaseAddress.AbsoluteUri, initialized.WorkerInitResponse.Capabilities["HttpUri"]);
         Assert.Equal("http", initialized.WorkerInitResponse.Capabilities[FunctionGroupNameCapability]);
         Assert.Equal(
@@ -146,7 +147,7 @@ public partial class FunctionRpcRelayTests
         Assert.Equal(assignedState.SessionId, terminated.Context.ProxySessionId);
         Assert.Equal("test-app", terminated.Context.FunctionAppName);
         await WaitForLogAsync(() => generator.ProxyRecords.Count(record =>
-            string.Equals(record.EventName, "AttachmentRejected", StringComparison.Ordinal)) == 2, timeout.Token);
+            string.Equals(record.EventName, "AttachmentRejected", StringComparison.Ordinal)) == 1, timeout.Token);
         Assert.All(generator.ProxyRecords.Where(record =>
             string.Equals(record.EventName, "AttachmentRejected", StringComparison.Ordinal)),
             record => Assert.Equal("test-app", record.Context!.FunctionAppName));
@@ -160,13 +161,13 @@ public partial class FunctionRpcRelayTests
     {
         await using WorkerProxyWebApplicationFactory factory = CreateFactory();
         WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
+        Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(CreateWorkerAssignment()));
         using HttpClient management = factory.CreateWorkerProxyClient();
         using CancellationTokenSource timeout = new(TestTimeout);
         using CancellationTokenSource workerCancellation = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
         await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, workerCancellation.Token);
         await ExchangeAsync(runtime, worker, "established-cancel", timeout.Token);
-        Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(CreateWorkerAssignment()));
 
         if (drainBeforeDisconnect)
         {
@@ -320,7 +321,7 @@ public partial class FunctionRpcRelayTests
         using HttpClient management = factory.CreateWorkerProxyClient();
         using CancellationTokenSource timeout = new(TestTimeout);
         using CancellationTokenSource workerCancellation = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
-        await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
+        await using RelayClient runtime = AttachRuntimeInProcess(factory, timeout.Token);
         await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, workerCancellation.Token);
         await runtime.WriteAsync(CreateMessage($"{trigger}-runtime"), timeout.Token);
         await WaitForAttachmentAsync(relay, FunctionRpcRelaySide.Runtime, timeout.Token);

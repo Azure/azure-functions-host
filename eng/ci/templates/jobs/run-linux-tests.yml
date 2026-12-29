@@ -31,7 +31,7 @@ jobs:
       # Build the product test graphs without bootstrapping the manual Aspire tool.
       projects: test/Functions.*.Tests/*.csproj
 
-  - script: sudo apt-get update && sudo apt-get install --yes clang zlib1g-dev
+  - script: sudo apt-get update && sudo apt-get install --yes clang zlib1g-dev openssl
     displayName: Install Native AOT prerequisites
 
   - task: DotNetCoreCLI@2
@@ -53,10 +53,12 @@ jobs:
 
   - script: |
       set -euo pipefail
+      containerKey="$(openssl rand -hex 32)"
       echo "Starting WorkerProxy image: $(localImage)"
       containerId="$(docker run --detach \
         --publish 127.0.0.1::80 \
         --env WEBSITE_POD_NAME=ci-worker-pod \
+        --env "CONTAINER_ENCRYPTION_KEY=$containerKey" \
         $(localImage))"
       echo "Started WorkerProxy container: $containerId"
       cleanup() {
@@ -80,6 +82,22 @@ jobs:
         --retry 60 --retry-delay 1 --retry-connrefused --retry-all-errors \
         "http://127.0.0.1:$managementPort/admin/instance/ready")"
       echo "WorkerProxy readiness probe succeeded with HTTP $httpStatus."
+      base64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+      header="$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | base64url)"
+      now="$(date +%s)"
+      payload="$(printf '{"iss":"https://legion.core.azurewebsites.net","aud":"ci-worker-pod","nbf":%s,"exp":%s}' \
+        "$((now - 60))" "$((now + 600))" | base64url)"
+      signature="$(printf '%s' "$header.$payload" | openssl dgst -sha256 -mac HMAC \
+        -macopt "hexkey:$containerKey" -binary | base64url)"
+      stateUrl="http://127.0.0.1:$managementPort/admin/infra/instanceState"
+      authenticatedStatus="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+        --request POST --header "x-ms-site-token: $header.$payload.$signature" "$stateUrl")"
+      echo "Instance-state request with a site token returned HTTP $authenticatedStatus."
+      test "$authenticatedStatus" = 200
+      anonymousStatus="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+        --request POST "$stateUrl")"
+      echo "Instance-state request without a site token returned HTTP $anonymousStatus."
+      test "$anonymousStatus" = 401
       echo "WorkerProxy container logs:"
       docker logs "$containerId"
     displayName: Smoke WorkerProxy container
