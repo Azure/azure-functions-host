@@ -40,7 +40,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Integration.WebHostEndToEnd
             });
         }
 
-        [Fact]
+        [Fact(Skip = "The Cosmos DB resources used by this test were retired from CI.")]
         public async Task NativeDependency_NoRuntimes()
         {
             // Test that we load the correct native assembly when built against a rid, which removed
