@@ -155,7 +155,12 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Management
             }
 
             // we need to sync triggers if config changed, or the files changed
-            await _functionsSyncManager.TrySyncTriggersAsync();
+            var syncResult = await _functionsSyncManager.TrySyncTriggersAsync();
+            if (syncResult.PlatformStoreFailed)
+            {
+                // The platform's store had to succeed and didn't, so fail the write and let the caller retry.
+                return (false, configChanged, null);
+            }
 
             return (success, configChanged, functionMetadataResult);
         }
@@ -211,7 +216,11 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Management
                     FileUtility.DeleteDirectoryContentsSafe(functionPath);
                 }
 
-                await _functionsSyncManager.TrySyncTriggersAsync();
+                var syncResult = await _functionsSyncManager.TrySyncTriggersAsync();
+                if (syncResult.PlatformStoreFailed)
+                {
+                    return (false, syncResult.Error);
+                }
 
                 return (true, string.Empty);
             }

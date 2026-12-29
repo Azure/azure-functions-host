@@ -15,6 +15,13 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Management
         Task<TriggersOperationResult> TrySyncTriggersAsync(bool isBackgroundSync = false);
 
         /// <summary>
+        /// Notifies the platform to store the current triggers payload, without publishing to Antares. Used when a
+        /// retried delete finds nothing to delete, so a store that failed on the first attempt is repeated.
+        /// </summary>
+        /// <returns>The <see cref="TriggersOperationResult"/> for the request; <see cref="TriggersOperationResult.PlatformStoreFailed"/> is set when the platform didn't store it.</returns>
+        Task<TriggersOperationResult> TryNotifyPlatformTriggersStoreAsync();
+
+        /// <summary>
         /// Get function triggers payload.
         /// </summary>
         /// <returns>The <see cref="TriggersResult"/> for the request.</returns>

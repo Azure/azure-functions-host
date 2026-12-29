@@ -201,13 +201,23 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Controllers
                 case OperationResult.Created:
                     {
                         var keyResponse = ApiModelUtility.CreateApiModel(new { name = keyName, value = operationResult.Secret }, Request);
-                        await _functionsSyncManager.TrySyncTriggersAsync();
+                        var syncResult = await _functionsSyncManager.TrySyncTriggersAsync();
+                        if (syncResult.PlatformStoreFailed)
+                        {
+                            return StatusCode(StatusCodes.Status500InternalServerError, syncResult.Error);
+                        }
+
                         return Created(ApiModelUtility.GetBaseUri(Request), keyResponse);
                     }
                 case OperationResult.Updated:
                     {
                         var keyResponse = ApiModelUtility.CreateApiModel(new { name = keyName, value = operationResult.Secret }, Request);
-                        await _functionsSyncManager.TrySyncTriggersAsync();
+                        var syncResult = await _functionsSyncManager.TrySyncTriggersAsync();
+                        if (syncResult.PlatformStoreFailed)
+                        {
+                            return StatusCode(StatusCodes.Status500InternalServerError, syncResult.Error);
+                        }
+
                         return Ok(keyResponse);
                     }
                 case OperationResult.NotFound:
@@ -263,11 +273,22 @@ namespace Microsoft.Azure.WebJobs.Script.WebHost.Controllers
             if ((secretsType == ScriptSecretsType.Function && keyScope != null && !IsFunction(keyScope)) ||
                 !await _secretManagerProvider.Current.DeleteSecretAsync(keyName, keyScope, secretsType))
             {
+                // A retried delete finds nothing to delete, so repeat the platform store in case it failed on the first attempt.
+                var storeResult = await _functionsSyncManager.TryNotifyPlatformTriggersStoreAsync();
+                if (storeResult.PlatformStoreFailed)
+                {
+                    return StatusCode(StatusCodes.Status500InternalServerError, storeResult.Error);
+                }
+
                 // Either the function or the key were not found
                 return NotFound();
             }
 
-            await _functionsSyncManager.TrySyncTriggersAsync();
+            var syncResult = await _functionsSyncManager.TrySyncTriggersAsync();
+            if (syncResult.PlatformStoreFailed)
+            {
+                return StatusCode(StatusCodes.Status500InternalServerError, syncResult.Error);
+            }
 
             _logger.LogDebug(string.Format(Resources.TraceKeysApiSecretChange, keyName, keyScope ?? "host", "Deleted"));
 

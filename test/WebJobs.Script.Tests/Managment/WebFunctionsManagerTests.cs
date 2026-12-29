@@ -58,6 +58,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Managment
         private readonly string _testHostConfigFilePath;
         private readonly ScriptApplicationHostOptions _hostOptions;
         private readonly WebFunctionsManager _webFunctionsManager;
+        private readonly Func<IFunctionsSyncManager, WebFunctionsManager> _createWebFunctionsManager;
         private readonly Mock<IEnvironment> _mockEnvironment;
         private readonly Mock<HttpRequest> _mockHttpRequest;
         private readonly IFileSystem _fileSystem;
@@ -109,7 +110,6 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Managment
             _mockEnvironment.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.CoreToolsEnvironment)).Returns((string)null);
             _mockEnvironment.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.AzureWebsiteHostName)).Returns(TestHostName);
             _mockEnvironment.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.WebSiteAuthEncryptionKey)).Returns((string)null);
-            _mockEnvironment.Setup(p => p.GetEnvironmentVariable(EnvironmentSettingNames.FunctionsNotifyPlatformOnSync)).Returns((string)null);
             var hostNameProvider = new HostNameProvider(_mockEnvironment.Object);
 
             var workerRuntimeResolverMock = new Mock<IWorkerRuntimeResolver>(MockBehavior.Strict);
@@ -129,7 +129,8 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Managment
             var emptyOptions = new JobHostInternalStorageOptions();
             var azureBlobStorageProvider = TestHelpers.GetAzureBlobStorageProvider(configurationMock.Object, storageOptions: emptyOptions);
             var functionsSyncManager = new FunctionsSyncManager(hostIdProviderMock.Object, optionsMonitor, loggerFactory.CreateLogger<FunctionsSyncManager>(), httpClientFactory, secretManagerProviderMock.Object, mockWebHostEnvironment.Object, _mockEnvironment.Object, hostNameProvider, functionMetadataManager, azureBlobStorageProvider, mockScriptHostManager.Object);
-            _webFunctionsManager = new WebFunctionsManager(optionsMonitor, loggerFactory, httpClientFactory, secretManagerProviderMock.Object, functionsSyncManager, hostNameProvider, functionMetadataManager, metadataProvider, new TestOptionsMonitor<LanguageWorkerOptions>(TestHelpers.GetTestLanguageWorkerOptions()));
+            _createWebFunctionsManager = syncManager => new WebFunctionsManager(optionsMonitor, loggerFactory, httpClientFactory, secretManagerProviderMock.Object, syncManager, hostNameProvider, functionMetadataManager, metadataProvider, new TestOptionsMonitor<LanguageWorkerOptions>(TestHelpers.GetTestLanguageWorkerOptions()));
+            _webFunctionsManager = _createWebFunctionsManager(functionsSyncManager);
         }
 
         [Fact]
@@ -168,6 +169,36 @@ namespace Microsoft.Azure.WebJobs.Script.Tests.Managment
 
             fileBaseMock.Verify(f => f.Open(It.Is<string>(p => p.EndsWith(".dat")), It.IsAny<FileMode>(), It.IsAny<FileAccess>(), It.IsAny<FileShare>()), Times.Never());
             fileBaseMock.Verify(f => f.WriteAllText(It.Is<string>(p => p.EndsWith(".dat")), It.IsAny<string>()), Times.Never());
+        }
+
+        [Fact]
+        public async Task CreateOrUpdate_PlatformStoreFailed_ReturnsFailure()
+        {
+            var syncManagerMock = new Mock<IFunctionsSyncManager>();
+            syncManagerMock.Setup(p => p.TrySyncTriggersAsync(false))
+                .ReturnsAsync(new TriggersOperationResult { Success = false, PlatformStoreFailed = true, Error = "Platform triggers store failed." });
+            var manager = _createWebFunctionsManager(syncManagerMock.Object);
+            var functionMetadataResponse = JsonConvert.DeserializeObject<Management.Models.FunctionMetadataResponse>($@"{{ ""config"": {Function1MetadataJson} }}");
+
+            var (success, _, response) = await manager.CreateOrUpdate("function1", functionMetadataResponse, _mockHttpRequest.Object);
+
+            Assert.False(success);
+            Assert.Null(response);
+        }
+
+        [Fact]
+        public async Task TryDeleteFunction_PlatformStoreFailed_ReturnsError()
+        {
+            var syncManagerMock = new Mock<IFunctionsSyncManager>();
+            syncManagerMock.Setup(p => p.TrySyncTriggersAsync(false))
+                .ReturnsAsync(new TriggersOperationResult { Success = false, PlatformStoreFailed = true, Error = "Platform triggers store failed." });
+            var manager = new WebFunctionsManager(new TestOptionsMonitor<ScriptApplicationHostOptions>(_hostOptions), MockNullLoggerFactory.CreateLoggerFactory(),
+                CreateHttpClientFactory(new StringBuilder()), null, syncManagerMock.Object, null, null, null, null);
+
+            var (success, error) = await manager.TryDeleteFunction(new Management.Models.FunctionMetadataResponse());
+
+            Assert.False(success);
+            Assert.Equal("Platform triggers store failed.", error);
         }
 
         [Fact]

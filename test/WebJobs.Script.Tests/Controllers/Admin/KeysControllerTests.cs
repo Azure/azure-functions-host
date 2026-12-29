@@ -9,6 +9,7 @@ using System.IO.Abstractions;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Infrastructure;
 using Microsoft.Azure.WebJobs.Extensions.Http;
 using Microsoft.Azure.WebJobs.Script.Config;
 using Microsoft.Azure.WebJobs.Script.Description;
@@ -63,6 +64,7 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
 
             _functionsSyncManagerMock = new Mock<IFunctionsSyncManager>(MockBehavior.Strict);
             _functionsSyncManagerMock.Setup(p => p.TrySyncTriggersAsync(false)).ReturnsAsync(new TriggersOperationResult { Success = true });
+            _functionsSyncManagerMock.Setup(p => p.TryNotifyPlatformTriggersStoreAsync()).ReturnsAsync(new TriggersOperationResult { Success = true });
 
             var hostManagerMock = new Mock<IScriptHostManager>(MockBehavior.Strict);
             hostManagerMock.SetupGet(p => p.State).Returns(ScriptHostState.Running);
@@ -207,6 +209,56 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
             Assert.Equal(StatusCodes.Status404NotFound, result.StatusCode);
 
             _functionsSyncManagerMock.Verify(p => p.TrySyncTriggersAsync(false), Times.Never);
+        }
+
+        [Theory]
+        [InlineData(OperationResult.Created)]
+        [InlineData(OperationResult.Updated)]
+        public async Task PutKey_PlatformStoreFailed_ReturnsInternalServerError(OperationResult operationResult)
+        {
+            var key = new Key("key2", "secret2");
+            _secretsManagerMock.Setup(p => p.AddOrUpdateFunctionSecretAsync(key.Name, key.Value, "TestFunction1", ScriptSecretsType.Function))
+                .ReturnsAsync(new KeyOperationResult(key.Value, operationResult));
+            SetupPlatformStoreFailed();
+
+            var result = (ObjectResult)await _testController.Put("TestFunction1", key.Name, key);
+
+            Assert.Equal(StatusCodes.Status500InternalServerError, result.StatusCode);
+            Assert.Equal("Platform triggers store failed.", result.Value);
+        }
+
+        [Fact]
+        public async Task DeleteKey_PlatformStoreFailed_ReturnsInternalServerError()
+        {
+            _secretsManagerMock.Setup(p => p.DeleteSecretAsync("key1", "TestFunction1", ScriptSecretsType.Function)).ReturnsAsync(true);
+            SetupPlatformStoreFailed();
+
+            var result = (ObjectResult)await _testController.Delete("TestFunction1", "key1");
+
+            Assert.Equal(StatusCodes.Status500InternalServerError, result.StatusCode);
+        }
+
+        [Theory]
+        [InlineData(false, StatusCodes.Status404NotFound)]
+        [InlineData(true, StatusCodes.Status500InternalServerError)]
+        public async Task DeleteKey_NotFound_RepeatsPlatformStore(bool storeFailed, int expectedStatus)
+        {
+            _secretsManagerMock.Setup(p => p.DeleteSecretAsync("key1", "TestFunction1", ScriptSecretsType.Function)).ReturnsAsync(false);
+            _functionsSyncManagerMock.Setup(p => p.TryNotifyPlatformTriggersStoreAsync())
+                .ReturnsAsync(new TriggersOperationResult { Success = !storeFailed, PlatformStoreFailed = storeFailed, Error = storeFailed ? "Platform didn't store the triggers payload." : null });
+
+            var result = (IStatusCodeActionResult)await _testController.Delete("TestFunction1", "key1");
+
+            // Only the platform store is repeated; nothing is published to Antares.
+            Assert.Equal(expectedStatus, result.StatusCode);
+            _functionsSyncManagerMock.Verify(p => p.TryNotifyPlatformTriggersStoreAsync(), Times.Once);
+            _functionsSyncManagerMock.Verify(p => p.TrySyncTriggersAsync(false), Times.Never);
+        }
+
+        private void SetupPlatformStoreFailed()
+        {
+            _functionsSyncManagerMock.Setup(p => p.TrySyncTriggersAsync(false))
+                .ReturnsAsync(new TriggersOperationResult { Success = false, PlatformStoreFailed = true, Error = "Platform triggers store failed." });
         }
 
         [Theory]
