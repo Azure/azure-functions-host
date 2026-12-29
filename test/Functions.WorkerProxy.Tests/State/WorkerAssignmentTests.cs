@@ -3,7 +3,6 @@
 
 using System;
 using System.Collections.Generic;
-using Azure.Functions.Mtls;
 using Azure.Functions.WorkerProxy.State;
 using Xunit;
 
@@ -56,8 +55,7 @@ public class WorkerAssignmentTests
             string.Equals(changedField, "group", StringComparison.Ordinal) ? "HTTP" : "http",
             string.Equals(changedField, "alwaysReady", StringComparison.Ordinal),
             environment,
-            string.Equals(changedField, "directory", StringComparison.Ordinal) ? "/HOME/site/wwwroot" : "/home/site/wwwroot",
-            WorkerProxyMtlsTestHelper.DefaultWorkerMtlsData);
+            string.Equals(changedField, "directory", StringComparison.Ordinal) ? "/HOME/site/wwwroot" : "/home/site/wwwroot");
 
         Assert.False(original.IsEquivalentTo(changed));
         Assert.False(changed.IsEquivalentTo(original));
@@ -80,10 +78,9 @@ public class WorkerAssignmentTests
     public void Construction_RejectsMissingIdentity(string? value)
     {
         Dictionary<string, string> environment = [];
-        MtlsCredentialData mtls = WorkerProxyMtlsTestHelper.DefaultWorkerMtlsData;
-        Assert.ThrowsAny<ArgumentException>(() => new WorkerAssignment(WorkerStartupMode.Preconfigured, value!, "http", false, environment, "/app", mtls));
-        Assert.ThrowsAny<ArgumentException>(() => new WorkerAssignment(WorkerStartupMode.Preconfigured, "app", value!, false, environment, "/app", mtls));
-        Assert.ThrowsAny<ArgumentException>(() => new WorkerAssignment(WorkerStartupMode.SpecializationRequired, "app", "http", false, environment, value!, mtls));
+        Assert.ThrowsAny<ArgumentException>(() => new WorkerAssignment(WorkerStartupMode.Preconfigured, value!, "http", false, environment, "/app"));
+        Assert.ThrowsAny<ArgumentException>(() => new WorkerAssignment(WorkerStartupMode.Preconfigured, "app", value!, false, environment, "/app"));
+        Assert.ThrowsAny<ArgumentException>(() => new WorkerAssignment(WorkerStartupMode.SpecializationRequired, "app", "http", false, environment, value!));
     }
 
     [Theory]
@@ -92,8 +89,7 @@ public class WorkerAssignmentTests
     [InlineData("/app")]
     public void Construction_PreconfiguredPreservesDirectoryWithoutApplyingValidationForSpecialization(string directory)
     {
-        WorkerAssignment assignment = new(WorkerStartupMode.Preconfigured, "app", "http", false, new Dictionary<string, string>(), directory,
-            WorkerProxyMtlsTestHelper.DefaultWorkerMtlsData);
+        WorkerAssignment assignment = new(WorkerStartupMode.Preconfigured, "app", "http", false, new Dictionary<string, string>(), directory);
 
         Assert.Equal(WorkerStartupMode.Preconfigured, assignment.StartupMode);
         Assert.Equal(directory, assignment.FunctionAppDirectory);
@@ -106,8 +102,7 @@ public class WorkerAssignmentTests
     {
         WorkerStartupMode startupMode = specializationRequired ? WorkerStartupMode.SpecializationRequired : WorkerStartupMode.Preconfigured;
         Assert.Throws<ArgumentNullException>(() =>
-            new WorkerAssignment(startupMode, "app", "http", false, new Dictionary<string, string>(), null!,
-                WorkerProxyMtlsTestHelper.DefaultWorkerMtlsData));
+            new WorkerAssignment(startupMode, "app", "http", false, new Dictionary<string, string>(), null!));
     }
 
     [Theory]
@@ -116,16 +111,14 @@ public class WorkerAssignmentTests
     public void Construction_RejectsUndefinedStartupMode(int startupMode)
     {
         Assert.Throws<ArgumentOutOfRangeException>(() =>
-            new WorkerAssignment((WorkerStartupMode)startupMode, "app", "http", false, new Dictionary<string, string>(), "/app",
-                WorkerProxyMtlsTestHelper.DefaultWorkerMtlsData));
+            new WorkerAssignment((WorkerStartupMode)startupMode, "app", "http", false, new Dictionary<string, string>(), "/app"));
     }
 
     [Fact]
     public void Equality_PreconfiguredEmptyDirectoryStillParticipatesInIdentity()
     {
-        MtlsCredentialData mtls = WorkerProxyMtlsTestHelper.DefaultWorkerMtlsData;
-        WorkerAssignment empty = new(WorkerStartupMode.Preconfigured, "app", "http", false, new Dictionary<string, string>(), string.Empty, mtls);
-        WorkerAssignment whitespace = new(WorkerStartupMode.Preconfigured, "app", "http", false, new Dictionary<string, string>(), " ", mtls);
+        WorkerAssignment empty = new(WorkerStartupMode.Preconfigured, "app", "http", false, new Dictionary<string, string>(), string.Empty);
+        WorkerAssignment whitespace = new(WorkerStartupMode.Preconfigured, "app", "http", false, new Dictionary<string, string>(), " ");
 
         Assert.False(empty.IsEquivalentTo(whitespace));
         Assert.False(whitespace.IsEquivalentTo(empty));
@@ -156,8 +149,7 @@ public class WorkerAssignmentTests
     [InlineData("background", 10, 10)]
     public void Construction_NormalizesOnlyMissingHttpConcurrency(string group, int? supplied, int? effective)
     {
-        WorkerAssignment assignment = new(WorkerStartupMode.Preconfigured, "app", group, false, new Dictionary<string, string>(), "/app",
-            WorkerProxyMtlsTestHelper.DefaultWorkerMtlsData, supplied);
+        WorkerAssignment assignment = new(WorkerStartupMode.Preconfigured, "app", group, false, new Dictionary<string, string>(), "/app", supplied);
 
         Assert.Equal(effective, assignment.MaxHttpConcurrency);
     }
@@ -172,17 +164,15 @@ public class WorkerAssignmentTests
     public void Construction_RejectsInvalidSuppliedConcurrency(string group, int supplied)
     {
         Assert.Throws<ArgumentOutOfRangeException>(() =>
-            new WorkerAssignment(WorkerStartupMode.Preconfigured, "app", group, false, new Dictionary<string, string>(), "/app",
-                WorkerProxyMtlsTestHelper.DefaultWorkerMtlsData, supplied));
+            new WorkerAssignment(WorkerStartupMode.Preconfigured, "app", group, false, new Dictionary<string, string>(), "/app", supplied));
     }
 
     [Fact]
     public void Equality_UsesEffectiveConcurrency()
     {
-        MtlsCredentialData mtls = WorkerProxyMtlsTestHelper.DefaultWorkerMtlsData;
-        WorkerAssignment omitted = new(WorkerStartupMode.Preconfigured, "app", "http", false, new Dictionary<string, string>(), "/app", mtls);
-        WorkerAssignment explicitDefault = new(WorkerStartupMode.Preconfigured, "app", "http", false, new Dictionary<string, string>(), "/app", mtls, 16);
-        WorkerAssignment different = new(WorkerStartupMode.Preconfigured, "app", "http", false, new Dictionary<string, string>(), "/app", mtls, 10);
+        WorkerAssignment omitted = new(WorkerStartupMode.Preconfigured, "app", "http", false, new Dictionary<string, string>(), "/app");
+        WorkerAssignment explicitDefault = new(WorkerStartupMode.Preconfigured, "app", "http", false, new Dictionary<string, string>(), "/app", 16);
+        WorkerAssignment different = new(WorkerStartupMode.Preconfigured, "app", "http", false, new Dictionary<string, string>(), "/app", 10);
 
         Assert.True(omitted.IsEquivalentTo(explicitDefault));
         Assert.True(explicitDefault.IsEquivalentTo(omitted));
@@ -239,5 +229,5 @@ public class WorkerAssignmentTests
 
     private static WorkerAssignment Create(IReadOnlyDictionary<string, string> environment, string? httpProxyEndpoint)
         => new(WorkerStartupMode.Preconfigured, "app", "http", false, environment, "/home/site/wwwroot",
-            WorkerProxyMtlsTestHelper.DefaultWorkerMtlsData, httpProxyEndpoint: httpProxyEndpoint);
+            httpProxyEndpoint: httpProxyEndpoint);
 }

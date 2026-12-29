@@ -56,7 +56,7 @@ public class WorkerHttpForwardingTests
             [$"{WorkerProxyOptions.SectionName}:{nameof(WorkerProxyOptions.WorkerHttpEndpoint)}"] =
                 new Uri(workerAddress, "/worker/").AbsoluteUri
         };
-        await using WorkerProxyWebApplicationFactory factory = new(configuration, assignDefaultMtls: true);
+        await using WorkerProxyWebApplicationFactory factory = new(configuration);
         using HttpClient client = factory.CreateHttpForwardingClient();
         using RequestActivityRecorder activityRecorder = new("/invoke");
         using HttpRequestMessage request = new(HttpMethod.Post, "/invoke?name=worker")
@@ -103,7 +103,7 @@ public class WorkerHttpForwardingTests
             [$"{WorkerProxyOptions.SectionName}:{nameof(WorkerProxyOptions.WorkerHttpEndpoint)}"] =
                 GetAddress(worker).AbsoluteUri
         };
-        await using WorkerProxyWebApplicationFactory factory = new(configuration, assignDefaultMtls: true);
+        await using WorkerProxyWebApplicationFactory factory = new(configuration);
         using HttpClient client = factory.CreateHttpForwardingClient();
         using HttpRequestMessage request = new(HttpMethod.Post, "/large-body")
         {
@@ -140,8 +140,7 @@ public class WorkerHttpForwardingTests
             : null;
         await using WorkerProxyWebApplicationFactory factory = new(
             configuration,
-            services => services.AddSingleton<IStartupFilter>(new RequestBodySizeFeatureStartupFilter(feature)),
-            assignDefaultMtls: true);
+            services => services.AddSingleton<IStartupFilter>(new RequestBodySizeFeatureStartupFilter(feature)));
         using HttpClient client = factory.CreateHttpForwardingClient();
         using HttpRequestMessage request = new(HttpMethod.Post, "/invoke")
         {
@@ -168,7 +167,7 @@ public class WorkerHttpForwardingTests
         {
             [$"{WorkerProxyOptions.SectionName}:{nameof(WorkerProxyOptions.WorkerHttpEndpoint)}"] = GetAddress(worker).AbsoluteUri
         };
-        await using WorkerProxyWebApplicationFactory factory = new(configuration, assignDefaultMtls: true);
+        await using WorkerProxyWebApplicationFactory factory = new(configuration);
         using HttpClient client = factory.CreateHttpForwardingClient();
 
         using HttpResponseMessage response = await client.GetAsync("/redirect");
@@ -191,7 +190,7 @@ public class WorkerHttpForwardingTests
         {
             [$"{WorkerProxyOptions.SectionName}:{nameof(WorkerProxyOptions.WorkerHttpEndpoint)}"] = GetAddress(worker).AbsoluteUri
         };
-        await using WorkerProxyWebApplicationFactory factory = new(configuration, assignDefaultMtls: true);
+        await using WorkerProxyWebApplicationFactory factory = new(configuration);
         using HttpClient client = factory.CreateHttpForwardingClient();
 
         using HttpResponseMessage response = await client.PostAsync("/invoke", new StringContent("payload"));
@@ -224,7 +223,7 @@ public class WorkerHttpForwardingTests
         {
             [$"{WorkerProxyOptions.SectionName}:{nameof(WorkerProxyOptions.WorkerHttpEndpoint)}"] = GetAddress(worker).AbsoluteUri
         };
-        await using WorkerProxyWebApplicationFactory factory = new(configuration, assignDefaultMtls: true);
+        await using WorkerProxyWebApplicationFactory factory = new(configuration);
         using HttpClient client = factory.CreateHttpForwardingClient();
         using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(30));
         using HttpRequestMessage request = new(HttpMethod.Post, "/stream")
@@ -264,7 +263,7 @@ public class WorkerHttpForwardingTests
             [$"{WorkerProxyOptions.SectionName}:{nameof(WorkerProxyOptions.WorkerHttpEndpoint)}"] = endpoint,
             [$"{WorkerEndpointReadinessProbeOptions.SectionName}:{nameof(WorkerEndpointReadinessProbeOptions.TotalTimeout)}"] = "00:00:00.100"
         };
-        await using WorkerProxyWebApplicationFactory factory = new(configuration, assignDefaultMtls: true);
+        await using WorkerProxyWebApplicationFactory factory = new(configuration);
         using HttpClient client = factory.CreateHttpForwardingClient();
         using RequestActivityRecorder activityRecorder = new("/", client.BaseAddress!.Port);
 
@@ -293,7 +292,7 @@ public class WorkerHttpForwardingTests
             [$"{WorkerEndpointReadinessProbeOptions.SectionName}:{nameof(WorkerEndpointReadinessProbeOptions.TotalTimeout)}"] =
                 "00:00:00.100"
         };
-        await using WorkerProxyWebApplicationFactory factory = new(configuration, assignDefaultMtls: true);
+        await using WorkerProxyWebApplicationFactory factory = new(configuration);
         using HttpClient client = factory.CreateHttpForwardingClient();
         using RequestActivityRecorder activityRecorder = new("/not-ready");
 
@@ -335,7 +334,7 @@ public class WorkerHttpForwardingTests
             [$"{WorkerEndpointReadinessProbeOptions.SectionName}:{nameof(WorkerEndpointReadinessProbeOptions.TotalTimeout)}"] =
                 "00:00:00.100"
         };
-        await using WorkerProxyWebApplicationFactory factory = new(configuration, assignDefaultMtls: true);
+        await using WorkerProxyWebApplicationFactory factory = new(configuration);
         using HttpClient client = factory.CreateHttpForwardingClient();
         WorkerEndpointReadinessProbe readinessProbe = factory.Services.GetRequiredService<WorkerEndpointReadinessProbe>();
 
@@ -421,7 +420,7 @@ public class WorkerHttpForwardingTests
             [$"{WorkerProxyOptions.SectionName}:{nameof(WorkerProxyOptions.WorkerHttpEndpoint)}"] =
                 workerAddress.AbsoluteUri
         };
-        await using WorkerProxyWebApplicationFactory factory = new(configuration, assignDefaultMtls: true);
+        await using WorkerProxyWebApplicationFactory factory = new(configuration);
         using HttpClient client = factory.CreateHttpForwardingClient();
         WorkerEndpointReadinessProbe readinessProbe = factory.Services.GetRequiredService<WorkerEndpointReadinessProbe>();
         using RequestActivityRecorder activityRecorder = new("/cancel", client.BaseAddress!.Port);
@@ -459,8 +458,7 @@ public class WorkerHttpForwardingTests
         await using WorkerProxyWebApplicationFactory factory = new(
             configuration,
             services => services.AddSingleton<IHttpForwarder>(
-                new TestForwarder(ForwarderError.ResponseBodyDestination, startResponse: true)),
-            assignDefaultMtls: true);
+                new TestForwarder(ForwarderError.ResponseBodyDestination, startResponse: true)));
         using HttpClient client = factory.CreateHttpForwardingClient();
         WorkerEndpointReadinessProbe readinessProbe = factory.Services.GetRequiredService<WorkerEndpointReadinessProbe>();
         using RequestActivityRecorder activityRecorder = new("/partial-response", client.BaseAddress!.Port);
@@ -493,8 +491,7 @@ public class WorkerHttpForwardingTests
         };
         await using WorkerProxyWebApplicationFactory factory = new(
             configuration,
-            services => services.AddSingleton<IHttpForwarder>(new TestForwarder(error, startResponse: false)),
-            assignDefaultMtls: true);
+            services => services.AddSingleton<IHttpForwarder>(new TestForwarder(error, startResponse: false)));
         using HttpClient client = factory.CreateHttpForwardingClient();
         WorkerEndpointReadinessProbe readinessProbe = factory.Services.GetRequiredService<WorkerEndpointReadinessProbe>();
 
@@ -539,7 +536,7 @@ public class WorkerHttpForwardingTests
             [$"{WorkerProxyOptions.SectionName}:{nameof(WorkerProxyOptions.WorkerHttpEndpoint)}"] =
                 GetAddress(worker).AbsoluteUri
         };
-        await using WorkerProxyWebApplicationFactory factory = new(configuration, assignDefaultMtls: true);
+        await using WorkerProxyWebApplicationFactory factory = new(configuration);
         using HttpClient client = factory.CreateHttpForwardingClient();
 
         using HttpResponseMessage response = await client.GetAsync("/admin/worker/ready");

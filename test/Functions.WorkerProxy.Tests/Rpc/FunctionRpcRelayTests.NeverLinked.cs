@@ -90,7 +90,7 @@ public partial class FunctionRpcRelayTests
             IsAlwaysReady = false,
             Environment = [],
             FunctionAppDirectory = "/home/site/wwwroot",
-            Mtls = WorkerProxyMtlsTestHelper.DefaultWorkerMtlsRequest
+            Mtls = WorkerProxyMtlsTestHelper.DefaultWorkerMtls
         };
         if (maxHttpConcurrency is { } concurrency)
         {
@@ -119,11 +119,6 @@ public partial class FunctionRpcRelayTests
                     manager.GetWorkerCapabilitySnapshot(initialState.SessionId!.Value).HttpProxyEndpoint);
                 using HttpResponseMessage response = await forwarding.GetAsync("/before-removal", timeout.Token);
                 Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
-            }
-            else
-            {
-                // Unassigned WorkerProxy rejects TLS handshakes on :28080.
-                await Assert.ThrowsAsync<HttpRequestException>(() => forwarding.GetAsync("/before-removal", timeout.Token));
             }
 
             clock.Advance(TimeSpan.FromMinutes(5));
@@ -325,13 +320,14 @@ public partial class FunctionRpcRelayTests
     public async Task RuntimeConnectionBeforeDeadline_PreventsNeverLinkedRemoval()
     {
         ControlledTimeProvider clock = new();
-        await using WorkerProxyWebApplicationFactory factory = CreateTimeoutFactory(clock, assignDefaultMtls: true);
+        await using WorkerProxyWebApplicationFactory factory = CreateTimeoutFactory(clock);
         FunctionRpcRelay relay = factory.Services.GetRequiredService<FunctionRpcRelay>();
         using CancellationTokenSource timeout = new(TestTimeout);
         using HttpClient management = factory.CreateWorkerProxyClient();
         ControlledTimeProvider.ManualTimer timer = await clock.WaitForTimerAsync(timeout.Token);
         Assert.Equal(TimeSpan.FromMinutes(5), timer.DueTime);
         Assert.Equal(Timeout.InfiniteTimeSpan, timer.Period);
+        factory.Services.GetRequiredService<WorkerPodStateManager>().Assign(CreateWorkerAssignment());
         WorkerOriginState initial = await ReadManagementStateAsync(management, timeout.Token);
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
 
@@ -365,7 +361,7 @@ public partial class FunctionRpcRelayTests
             IsAlwaysReady = false,
             Environment = [],
             FunctionAppDirectory = "/home/site/wwwroot",
-            Mtls = WorkerProxyMtlsTestHelper.DefaultWorkerMtlsRequest
+            Mtls = WorkerProxyMtlsTestHelper.DefaultWorkerMtls
         };
 
         using HttpResponseMessage assignmentResponse = await management.PutAsJsonAsync(
@@ -410,7 +406,7 @@ public partial class FunctionRpcRelayTests
             return Task.CompletedTask;
         });
         await using WorkerProxyWebApplicationFactory factory =
-            CreateTimeoutFactory(clock, WorkerHttpForwardingTests.GetAddress(workerApp), neverLinkedTimeout: "00:00:00", assignDefaultMtls: true);
+            CreateTimeoutFactory(clock, WorkerHttpForwardingTests.GetAddress(workerApp), neverLinkedTimeout: "00:00:00");
         FunctionRpcRelay relay = factory.Services.GetRequiredService<FunctionRpcRelay>();
         WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
         using HttpClient forwarding = factory.CreateHttpForwardingClient();
@@ -478,8 +474,7 @@ public partial class FunctionRpcRelayTests
         ControlledTimeProvider clock,
         Uri? workerHttpEndpoint = null,
         CapturingEventGenerator? eventGenerator = null,
-        string neverLinkedTimeout = "00:05:00",
-        bool assignDefaultMtls = false)
+        string neverLinkedTimeout = "00:05:00")
     {
         Dictionary<string, string?> configuration = new()
         {
@@ -502,7 +497,7 @@ public partial class FunctionRpcRelayTests
             {
                 services.Replace(ServiceDescriptor.Singleton<IWorkerSystemEventGenerator>(eventGenerator));
             }
-        }, assignDefaultMtls: assignDefaultMtls);
+        });
     }
 
     private static async Task WaitForRemovalAsync(

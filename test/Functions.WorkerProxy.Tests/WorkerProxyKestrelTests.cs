@@ -20,7 +20,7 @@ public class WorkerProxyKestrelTests
     [Fact]
     public async Task HttpListener_RejectsHttp2OnlyRequests()
     {
-        await using WorkerProxyWebApplicationFactory factory = new(assignDefaultMtls: true);
+        await using WorkerProxyWebApplicationFactory factory = new();
         using HttpClient client = factory.CreateHttpForwardingClient();
         using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(30));
         using HttpRequestMessage request = new(HttpMethod.Get, "/invoke")
@@ -40,7 +40,7 @@ public class WorkerProxyKestrelTests
         {
             [$"{WorkerProxyOptions.SectionName}:{nameof(WorkerProxyOptions.ManagementPort)}"] = port.ToString(CultureInfo.InvariantCulture)
         };
-        await using WorkerProxyWebApplicationFactory factory = new(configurationValues, assignDefaultMtls: true);
+        await using WorkerProxyWebApplicationFactory factory = new(configurationValues);
         using HttpClient client = factory.CreateWorkerProxyClient();
         using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(30));
 
@@ -54,7 +54,6 @@ public class WorkerProxyKestrelTests
         Assert.Equal("http", endpoints.GetManagementAddress().Scheme);
         Assert.Equal("http", workerAddress.Scheme);
         Assert.Equal("https", endpoints.GetRelayAddress(FunctionRpcRelaySide.Runtime).Scheme);
-        Assert.Equal(WorkerProxyEndpointConfiguration.RuntimeFacingScheme, endpoints.GetHttpAddress().Scheme);
         Assert.Equal("https", endpoints.GetHttpAddress().Scheme);
         Assert.True(IPAddress.IsLoopback(IPAddress.Parse(workerAddress.Host)));
         Assert.False(endpoints.TryGetRelaySide(endpoints.GetManagementAddress().Port, out _));
@@ -63,9 +62,7 @@ public class WorkerProxyKestrelTests
 
         foreach (FunctionRpcRelaySide side in Enum.GetValues<FunctionRpcRelaySide>())
         {
-            using HttpClient grpcClient = side == FunctionRpcRelaySide.Runtime
-                ? new HttpClient(factory.CreateRuntimeMtlsHandler(), disposeHandler: true) { BaseAddress = factory.GetFunctionRpcAddress(side) }
-                : new HttpClient { BaseAddress = factory.GetFunctionRpcAddress(side) };
+            using HttpClient grpcClient = factory.CreateFunctionRpcHttpClient(side);
             using HttpRequestMessage readyRequest = new(HttpMethod.Get, "/admin/instance/ready")
             {
                 Version = HttpVersion.Version20,
@@ -75,10 +72,7 @@ public class WorkerProxyKestrelTests
             Assert.Equal(HttpStatusCode.NotFound, readyResponse.StatusCode);
         }
 
-        using HttpClient runtimeClient = new(factory.CreateRuntimeMtlsHandler(), disposeHandler: true)
-        {
-            BaseAddress = factory.GetFunctionRpcAddress(FunctionRpcRelaySide.Runtime)
-        };
+        using HttpClient runtimeClient = factory.CreateFunctionRpcHttpClient(FunctionRpcRelaySide.Runtime);
         using HttpRequestMessage runtimeFallbackRequest = new(HttpMethod.Get, "/not-a-function-rpc-route")
         {
             Version = HttpVersion.Version20,

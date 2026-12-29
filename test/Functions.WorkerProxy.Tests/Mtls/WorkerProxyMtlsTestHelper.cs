@@ -1,10 +1,12 @@
 // Copyright (c) .NET Foundation. All rights reserved.
 // Licensed under the MIT License. See License.txt in the project root for license information.
 
-using System.Collections.Generic;
+using System;
 using System.Net.Http;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Threading;
+using System.Threading.Tasks;
 using Azure.Functions.Mtls;
 using Azure.Functions.Mtls.Tests;
 using Azure.Functions.WorkerProxy.Management;
@@ -14,95 +16,56 @@ namespace Azure.Functions.WorkerProxy.Tests;
 
 internal static class WorkerProxyMtlsTestHelper
 {
-    public static MtlsCredentialData DefaultWorkerMtlsData
-    {
-        get
-        {
-            TestMtlsPair pair = TestRegionalCa.DefaultPair;
-            return new MtlsCredentialData(
-                pair.WorkerLeaf.CertificatePem,
-                pair.WorkerLeaf.PrivateKeyPem,
-                [pair.CaCertificatePem],
-                pair.RuntimeSpiffeId);
-        }
-    }
-
-    public static WorkerMtlsRequest DefaultWorkerMtlsRequest
-    {
-        get
-        {
-            TestMtlsPair pair = TestRegionalCa.DefaultPair;
-            return new WorkerMtlsRequest
-            {
-                LeafCertificatePem = pair.WorkerLeaf.CertificatePem,
-                LeafPrivateKeyPem = pair.WorkerLeaf.PrivateKeyPem,
-                CaTrustBundlePem = [pair.CaCertificatePem],
-                ExpectedPeerSpiffeId = pair.RuntimeSpiffeId,
-            };
-        }
-    }
-
-    public static JsonObject CreateDefaultMtlsJsonNode()
-    {
-        string json = JsonSerializer.Serialize(DefaultWorkerMtlsRequest, WorkerProxyJsonContext.Default.WorkerMtlsRequest);
-        return JsonNode.Parse(json)!.AsObject();
-    }
+    public static MtlsCredentialData DefaultWorkerMtls => TestRegionalCa.DefaultPair.Worker;
 
     public static string WithDefaultMtls(string assignmentJson)
     {
         JsonObject root = JsonNode.Parse(assignmentJson)!.AsObject();
-        root["mtls"] = CreateDefaultMtlsJsonNode();
+        root["mtls"] = JsonSerializer.SerializeToNode(DefaultWorkerMtls, WorkerProxyJsonContext.Default.MtlsCredentialData);
         return root.ToJsonString();
     }
 
-    public static WorkerAssignment CreateDefaultWorkerAssignment(
-        string appName = "test-app",
-        string groupName = "http",
-        bool isAlwaysReady = false,
-        int? maxHttpConcurrency = null,
-        string? httpProxyEndpoint = null)
+    /// <summary>
+    /// Assigns the pod with the default WorkerProxy credentials, for tests that do not depend on mTLS.
+    /// </summary>
+    public static WorkerAssignmentResult Assign(this WorkerPodStateManager manager, WorkerAssignment assignment)
     {
-        return new WorkerAssignment(
-            WorkerStartupMode.Preconfigured,
-            appName,
-            groupName,
-            isAlwaysReady,
-            new Dictionary<string, string>(),
-            string.Empty,
-            DefaultWorkerMtlsData,
-            maxHttpConcurrency,
-            httpProxyEndpoint);
-    }
-
-    public static (SocketsHttpHandler Handler, MtlsCredentials Credentials) CreateRuntimeMtlsHandler(
-        MtlsCredentialData? runtimeMtls = null,
-        bool allowAutoRedirect = false)
-    {
-        TestMtlsPair pair = TestRegionalCa.DefaultPair;
-        MtlsCredentialData data = runtimeMtls ?? new MtlsCredentialData(
-            pair.RuntimeLeaf.CertificatePem,
-            pair.RuntimeLeaf.PrivateKeyPem,
-            [pair.CaCertificatePem],
-            pair.WorkerSpiffeId);
-
-        if (!MtlsCredentials.TryLoad(
-            data.LeafCertificatePem,
-            data.LeafPrivateKeyPem,
-            data.CaTrustBundlePem,
-            data.ExpectedPeerSpiffeId,
-            out MtlsCredentials? credentials,
-            out string? invalidField))
+        MtlsCredentials credentials = DefaultWorkerMtls.Load();
+        WorkerAssignmentResult result = manager.Assign(assignment, credentials);
+        if (result is not WorkerAssignmentResult.Created)
         {
-            throw new System.InvalidOperationException($"Failed to load test runtime mTLS credentials ({invalidField}).");
+            credentials.Dispose();
         }
 
-        SocketsHttpHandler handler = new()
-        {
-            AllowAutoRedirect = allowAutoRedirect,
-            UseCookies = false,
-            SslOptions = MtlsCertificateValidator.CreateClientSslOptions(credentials),
-        };
+        return result;
+    }
 
-        return (handler, credentials);
+    /// <summary>
+    /// Creates a handler that presents the default Runtime certificate, or a plaintext handler for the other listeners.
+    /// </summary>
+    public static HttpMessageHandler CreateHandler(Uri address, Action? beforeSend = null)
+    {
+        return string.Equals(address.Scheme, Uri.UriSchemeHttps, StringComparison.Ordinal)
+            ? new RuntimeMtlsHandler(TestRegionalCa.DefaultPair.Runtime.Load(), beforeSend)
+            : new SocketsHttpHandler { AllowAutoRedirect = false };
+    }
+
+    private sealed class RuntimeMtlsHandler(MtlsCredentials credentials, Action? beforeSend) : DelegatingHandler(new SocketsHttpHandler
+    {
+        AllowAutoRedirect = false,
+        SslOptions = MtlsCertificateValidator.CreateClientSslOptions(credentials),
+    })
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            beforeSend?.Invoke();
+            return base.SendAsync(request, cancellationToken);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            base.Dispose(disposing);
+            credentials.Dispose();
+        }
     }
 }

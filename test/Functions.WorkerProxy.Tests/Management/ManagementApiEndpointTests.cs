@@ -637,13 +637,11 @@ public class ManagementApiEndpointTests
     [InlineData(StatePath, "GET")]
     public async Task WorkerManagementRoutesAreUnavailableOnOtherListeners(string path, string method)
     {
-        await using WorkerProxyWebApplicationFactory factory = new(assignDefaultMtls: true);
+        await using WorkerProxyWebApplicationFactory factory = new();
         using CancellationTokenSource timeout = new(TestTimeout);
         foreach (FunctionRpcRelaySide side in new[] { FunctionRpcRelaySide.Runtime, FunctionRpcRelaySide.Worker })
         {
-            using HttpClient rpcClient = side == FunctionRpcRelaySide.Runtime
-                ? new HttpClient(factory.CreateRuntimeMtlsHandler(), disposeHandler: true) { BaseAddress = factory.GetFunctionRpcAddress(side) }
-                : new HttpClient { BaseAddress = factory.GetFunctionRpcAddress(side) };
+            using HttpClient rpcClient = factory.CreateFunctionRpcHttpClient(side);
             using HttpRequestMessage request = new(new HttpMethod(method), path)
             {
                 Version = HttpVersion.Version20,

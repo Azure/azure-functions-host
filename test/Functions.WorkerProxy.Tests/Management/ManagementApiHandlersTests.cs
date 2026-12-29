@@ -131,7 +131,7 @@ public class ManagementApiHandlersTests
                 FunctionGroupName = "group",
                 FunctionAppDirectory = "app-directory",
                 IsAlwaysReady = false,
-                Mtls = WorkerProxyMtlsTestHelper.DefaultWorkerMtlsRequest
+                Mtls = WorkerProxyMtlsTestHelper.DefaultWorkerMtls
             },
             "environmentKey" => CreateRequest(environment: new() { [string.Empty] = "private-value" }),
             "environmentValue" => CreateRequest(environment: new() { ["SETTING"] = value }),
@@ -302,7 +302,7 @@ public class ManagementApiHandlersTests
             FunctionAppName = "app",
             FunctionGroupName = "group",
             IsAlwaysReady = false,
-            Mtls = WorkerProxyMtlsTestHelper.DefaultWorkerMtlsRequest
+            Mtls = WorkerProxyMtlsTestHelper.DefaultWorkerMtls
         };
 
         Assert.Equal<RequestValidationError>(
@@ -681,7 +681,7 @@ public class ManagementApiHandlersTests
             IsAlwaysReady = isAlwaysReady,
             FunctionAppDirectory = functionAppDirectory,
             Environment = environment ?? new() { ["SETTING"] = "private-value" },
-            Mtls = WorkerProxyMtlsTestHelper.DefaultWorkerMtlsRequest
+            Mtls = WorkerProxyMtlsTestHelper.DefaultWorkerMtls
         };
 
     private static WorkerApiError AssertError(IResult result, int statusCode, string code)

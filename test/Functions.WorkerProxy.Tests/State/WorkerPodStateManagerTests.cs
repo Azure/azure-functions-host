@@ -516,7 +516,6 @@ public partial class WorkerPodStateManagerTests
         WorkerStartupMode startupMode = WorkerStartupMode.Preconfigured,
         string? httpProxyEndpoint = null, long? configVersion = null, long? contentVersion = null)
         => new(startupMode, appName, "http", false, new Dictionary<string, string> { ["SETTING"] = "value" }, "/home/site/wwwroot",
-            WorkerProxyMtlsTestHelper.DefaultWorkerMtlsData,
             httpProxyEndpoint: httpProxyEndpoint, configLastModifiedTime: configVersion, contentLastModifiedTime: contentVersion);
 
     private static IOptions<WorkerProxyOptions> CreateOptions(string podName = "pod")

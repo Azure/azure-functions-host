@@ -49,7 +49,7 @@ public partial class FunctionRpcRelayTests
                 IsAlwaysReady = false,
                 Environment = [],
                 FunctionAppDirectory = string.Empty,
-                Mtls = WorkerProxyMtlsTestHelper.DefaultWorkerMtlsRequest,
+                Mtls = WorkerProxyMtlsTestHelper.DefaultWorkerMtls,
             };
             if (supplied is { } concurrency)
             {

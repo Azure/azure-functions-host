@@ -68,25 +68,18 @@ public partial class FunctionRpcRelayTests
             IsAlwaysReady = false,
             Environment = [],
             FunctionAppDirectory = "/home/site/wwwroot",
-            Mtls = WorkerProxyMtlsTestHelper.DefaultWorkerMtlsRequest
+            Mtls = WorkerProxyMtlsTestHelper.DefaultWorkerMtls
         };
         if (maxHttpConcurrency is { } concurrency)
         {
             assignment.MaxHttpConcurrency = concurrency;
         }
 
-        using (HttpResponseMessage assigned = await management.PutAsJsonAsync(
-            "/admin/worker/assignment", assignment, WorkerProxyJsonContext.Default.WorkerAssignRequest, timeout.Token))
-        {
-            Assert.Equal(HttpStatusCode.Created, assigned.StatusCode);
-        }
-
+        await AssignWorkerAsync(management, assignment, timeout.Token);
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
         await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
-
-        StreamingMessage initialized = await InitializeAndAssignWorkerAsync(
-            worker, runtime, management, assignment,
-            WorkerHttpForwardingTests.GetAddress(workerApp).AbsoluteUri, timeout.Token, alreadyAssigned: true);
+        StreamingMessage initialized = await InitializeAssignedWorkerAsync(
+            worker, runtime, WorkerHttpForwardingTests.GetAddress(workerApp).AbsoluteUri, timeout.Token);
         Assert.Equal(forwarding.BaseAddress.AbsoluteUri, initialized.WorkerInitResponse.Capabilities["HttpUri"]);
         Assert.Equal("http", initialized.WorkerInitResponse.Capabilities[FunctionGroupNameCapability]);
         Assert.Equal(
@@ -195,7 +188,7 @@ public partial class FunctionRpcRelayTests
     [Fact]
     public async Task WorkerGrpc_ApplicationShutdownDoesNotPublishRemoval()
     {
-        WorkerProxyWebApplicationFactory factory = CreateFactory(assignDefaultMtls: true);
+        WorkerProxyWebApplicationFactory factory = CreateFactory();
         WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
         using CancellationTokenSource timeout = new(TestTimeout);
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
@@ -226,8 +219,7 @@ public partial class FunctionRpcRelayTests
             });
         // Hosted services stop in reverse registration order, keeping relay shutdown behind this gate.
         await using WorkerProxyWebApplicationFactory factory = new(
-            configureServices: services => services.AddSingleton<IHostedService>(stoppingService.Object),
-            assignDefaultMtls: true);
+            configureServices: services => services.AddSingleton<IHostedService>(stoppingService.Object));
         FunctionRpcRelay relay = factory.Services.GetRequiredService<FunctionRpcRelay>();
         WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
         IHostApplicationLifetime lifetime = factory.Services.GetRequiredService<IHostApplicationLifetime>();
@@ -329,7 +321,10 @@ public partial class FunctionRpcRelayTests
         using HttpClient management = factory.CreateWorkerProxyClient();
         using CancellationTokenSource timeout = new(TestTimeout);
         using CancellationTokenSource workerCancellation = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
+        await using RelayClient runtime = AttachRuntimeInProcess(factory, timeout.Token);
         await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, workerCancellation.Token);
+        await runtime.WriteAsync(CreateMessage($"{trigger}-runtime"), timeout.Token);
+        await WaitForAttachmentAsync(relay, FunctionRpcRelaySide.Runtime, timeout.Token);
         switch (trigger)
         {
             case "invalid-first":
@@ -347,7 +342,10 @@ public partial class FunctionRpcRelayTests
                 throw new ArgumentOutOfRangeException(nameof(trigger));
         }
 
-        Assert.NotEqual(StatusCode.OK, await worker.WaitForTerminationAsync(timeout.Token));
+        StatusCode[] terminalStatuses = await Task.WhenAll(
+            runtime.WaitForTerminationAsync(timeout.Token),
+            worker.WaitForTerminationAsync(timeout.Token));
+        Assert.All(terminalStatuses, status => Assert.NotEqual(StatusCode.OK, status));
         await WaitForReleaseAsync(relay, timeout.Token);
         Assert.False(manager.State.RemovalRequested);
         WorkerOriginState state = await ReadManagementStateAsync(management, timeout.Token);

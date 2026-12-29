@@ -483,7 +483,7 @@ public partial class WorkerSystemLoggingTests
                     IsAlwaysReady = false,
                     Environment = [],
                     FunctionAppDirectory = string.Empty,
-                    Mtls = WorkerProxyMtlsTestHelper.DefaultWorkerMtlsRequest
+                    Mtls = WorkerProxyMtlsTestHelper.DefaultWorkerMtls
                 },
                 WorkerProxyJsonContext.Default.WorkerAssignRequest);
         }

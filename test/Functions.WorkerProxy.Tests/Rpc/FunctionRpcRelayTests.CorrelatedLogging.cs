@@ -34,7 +34,6 @@ public partial class FunctionRpcRelayTests
         const string sentinel = "private-function-content";
         CapturingEventGenerator generator = new();
         await using WorkerProxyWebApplicationFactory factory = CreateSystemLoggingFactory(generator);
-        factory.AssignDefaultMtls();
         using CancellationTokenSource timeout = new(TestTimeout);
         await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
@@ -90,7 +89,6 @@ public partial class FunctionRpcRelayTests
     {
         CapturingEventGenerator generator = new();
         await using WorkerProxyWebApplicationFactory factory = CreateSystemLoggingFactory(generator);
-        factory.AssignDefaultMtls();
         using CancellationTokenSource timeout = new(TestTimeout);
         await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
@@ -127,7 +125,6 @@ public partial class FunctionRpcRelayTests
     {
         CapturingEventGenerator generator = new();
         await using WorkerProxyWebApplicationFactory factory = CreateSystemLoggingFactory(generator);
-        factory.AssignDefaultMtls();
         using CancellationTokenSource timeout = new(TestTimeout);
         await using RelayClient worker = CreateClient(factory, FunctionRpcRelaySide.Worker, timeout.Token);
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);

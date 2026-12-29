@@ -5,8 +5,6 @@ using System;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Http;
-using System.Threading.Tasks;
-using Azure.Functions.Mtls;
 using Azure.Functions.WorkerProxy.Rpc;
 using Azure.Functions.WorkerProxy.State;
 using Microsoft.AspNetCore.Hosting;
@@ -21,13 +19,9 @@ internal sealed class WorkerProxyWebApplicationFactory : WebApplicationFactory<g
 {
     private readonly IReadOnlyDictionary<string, string?> _configurationValues;
     private readonly Action<IServiceCollection>? _configureServices;
-    private readonly bool _assignDefaultMtls;
-    private readonly List<IDisposable> _disposables = [];
 
     public WorkerProxyWebApplicationFactory(
-        IReadOnlyDictionary<string, string?>? configurationValues = null,
-        Action<IServiceCollection>? configureServices = null,
-        bool assignDefaultMtls = false)
+        IReadOnlyDictionary<string, string?>? configurationValues = null, Action<IServiceCollection>? configureServices = null)
     {
         Dictionary<string, string?> values = configurationValues is null ? [] : new Dictionary<string, string?>(configurationValues);
         values.TryAdd("WEBSITE_POD_NAME", "test-worker-pod");
@@ -38,7 +32,6 @@ internal sealed class WorkerProxyWebApplicationFactory : WebApplicationFactory<g
         values.TryAdd($"{WorkerProxyOptions.SectionName}:{nameof(WorkerProxyOptions.HttpPort)}", "0");
         _configurationValues = values;
         _configureServices = configureServices;
-        _assignDefaultMtls = assignDefaultMtls;
         UseKestrel();
     }
 
@@ -56,7 +49,6 @@ internal sealed class WorkerProxyWebApplicationFactory : WebApplicationFactory<g
 
     public HttpClient CreateWorkerProxyClient(bool authenticate = true)
     {
-        EnsureAssignedIfConfigured();
         HttpClient client = new() { BaseAddress = NormalizeAddress(GetEndpoints().GetManagementAddress()) };
         if (authenticate)
         {
@@ -72,64 +64,34 @@ internal sealed class WorkerProxyWebApplicationFactory : WebApplicationFactory<g
 
     public Uri GetFunctionRpcAddress(FunctionRpcRelaySide side)
     {
-        EnsureAssignedIfConfigured();
+        if (side == FunctionRpcRelaySide.Runtime)
+        {
+            AssignIfNeeded();
+        }
+
         return NormalizeAddress(GetEndpoints().GetRelayAddress(side));
     }
 
-    public HttpClient CreateHttpForwardingClient(MtlsCredentialData? runtimeMtls = null)
+    public HttpClient CreateFunctionRpcHttpClient(FunctionRpcRelaySide side)
     {
-        EnsureAssignedIfConfigured();
-        (SocketsHttpHandler handler, MtlsCredentials credentials) =
-            WorkerProxyMtlsTestHelper.CreateRuntimeMtlsHandler(runtimeMtls, allowAutoRedirect: false);
-        _disposables.Add(credentials);
-        return new HttpClient(handler, disposeHandler: true)
-        {
-            BaseAddress = NormalizeAddress(GetEndpoints().GetHttpAddress())
-        };
+        Uri address = GetFunctionRpcAddress(side);
+        return new HttpClient(WorkerProxyMtlsTestHelper.CreateHandler(address)) { BaseAddress = address };
     }
 
-    public SocketsHttpHandler CreateRuntimeMtlsHandler(MtlsCredentialData? runtimeMtls = null)
+    public HttpClient CreateHttpForwardingClient()
     {
-        EnsureAssignedIfConfigured();
-        (SocketsHttpHandler handler, MtlsCredentials credentials) =
-            WorkerProxyMtlsTestHelper.CreateRuntimeMtlsHandler(runtimeMtls, allowAutoRedirect: false);
-        _disposables.Add(credentials);
-        return handler;
+        Uri address = NormalizeAddress(GetEndpoints().GetHttpAddress());
+        return new HttpClient(WorkerProxyMtlsTestHelper.CreateHandler(address, AssignIfNeeded)) { BaseAddress = address };
     }
 
-    public void AssignDefaultMtls(string appName = "test-app", string groupName = "http")
+    // Runtime-facing listeners reject TLS until the pod is assigned, so assign it unless the test already has.
+    private void AssignIfNeeded()
     {
         WorkerPodStateManager manager = Services.GetRequiredService<WorkerPodStateManager>();
-        if (manager.TryGetMtlsCredentials(out _))
+        if (manager.State.AssignmentState == WorkerAssignmentState.Unassigned)
         {
-            return;
-        }
-
-        manager.Assign(WorkerProxyMtlsTestHelper.CreateDefaultWorkerAssignment(appName, groupName));
-    }
-
-    public override async ValueTask DisposeAsync()
-    {
-        try
-        {
-            await base.DisposeAsync();
-        }
-        finally
-        {
-            foreach (IDisposable disposable in _disposables)
-            {
-                disposable.Dispose();
-            }
-
-            _disposables.Clear();
-        }
-    }
-
-    private void EnsureAssignedIfConfigured()
-    {
-        if (_assignDefaultMtls)
-        {
-            AssignDefaultMtls();
+            manager.Assign(new WorkerAssignment(
+                WorkerStartupMode.Preconfigured, "test-app", "http", false, new Dictionary<string, string>(), string.Empty));
         }
     }
 

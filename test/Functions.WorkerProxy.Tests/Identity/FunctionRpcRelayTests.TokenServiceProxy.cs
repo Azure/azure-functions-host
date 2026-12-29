@@ -34,8 +34,7 @@ public partial class FunctionRpcRelayTests
         WorkerPodStateManager manager = factory.Services.GetRequiredService<WorkerPodStateManager>();
         Assert.Equal(WorkerAssignmentResult.Created, manager.Assign(new(
             WorkerStartupMode.Preconfigured, "app", "group", false,
-            new Dictionary<string, string> { ["IDENTITY_HEADER"] = localSecret }, string.Empty,
-            WorkerProxyMtlsTestHelper.DefaultWorkerMtlsData)));
+            new Dictionary<string, string> { ["IDENTITY_HEADER"] = localSecret }, string.Empty)));
         TokenServiceProxyOptions limits = new();
         await using RelayClient runtime = CreateClient(factory, FunctionRpcRelaySide.Runtime, timeout.Token);
         string session = Guid.NewGuid().ToString("N");
