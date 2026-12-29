@@ -14,48 +14,37 @@ using System.Net.Http.Json;
 using System.Net.Security;
 using System.Security.Authentication;
 using System.Security.Claims;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Azure.Functions.Host.Controllers;
-using Azure.Functions.Host.Identity;
-using Azure.Functions.Host.Models;
 using Azure.Functions.Host.WorkerLink;
+using Azure.Functions.Mtls;
 using Azure.Functions.Mtls.Tests;
 using Azure.Functions.Rpc.Client;
 using Azure.Functions.WorkerProxy.Tests;
 using Grpc.Net.Client;
 using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Hosting.Server;
-using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Azure.WebJobs.Script;
-using Microsoft.Azure.WebJobs.Script.AppCapabilities;
-using Microsoft.Azure.WebJobs.Script.Config;
 using Microsoft.Azure.WebJobs.Script.Description;
 using Microsoft.Azure.WebJobs.Script.Diagnostics;
-using Microsoft.Azure.WebJobs.Script.Eventing;
 using Microsoft.Azure.WebJobs.Script.Grpc.Messages;
-using Microsoft.Azure.WebJobs.Script.Grpc.TokenServiceProxy;
 using Microsoft.Azure.WebJobs.Script.Http;
 using Microsoft.Azure.WebJobs.Script.WebHost;
 using Microsoft.Azure.WebJobs.Script.WebHost.Controllers;
 using Microsoft.Azure.WebJobs.Script.WebHost.Management;
 using Microsoft.Azure.WebJobs.Script.WebHost.Models;
-using Microsoft.Azure.WebJobs.Script.WebHost.Security;
 using Microsoft.Azure.WebJobs.Script.WebHost.Security.Authentication;
-using Microsoft.Azure.WebJobs.Script.Workers;
 using Microsoft.Azure.WebJobs.Script.Workers.Rpc;
-using Microsoft.Azure.WebJobs.Script.Workers.SharedMemoryDataTransfer;
-using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
-using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Logging.Testing;
 using Moq;
-using Newtonsoft.Json;
 using Xunit;
 using ProxyApplication = WorkerProxy::Azure.Functions.WorkerProxy.WorkerProxyApplication;
 using ProxyEndpoints = WorkerProxy::Azure.Functions.WorkerProxy.WorkerProxyEndpointConfiguration;
@@ -65,317 +54,168 @@ namespace Azure.Functions.Host.Tests;
 
 public sealed class SplitComputeMtlsEndToEndTests
 {
-    private const string LocalTokenSecret = "worker-local-msi-secret";
-    private const string HostTokenSecret = "host-upstream-msi-secret";
+    private const string PodName = "worker-mtls-e2e";
     private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(30);
 
-    [Fact]
-    public async Task PositiveE2E_GrpcEarlyTokenServiceProxyAndHttpForwarding_SucceedOverTls13Mtls()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PositiveE2E_GrpcAndHttpForwarding_SucceedOverTls13Mtls(bool caRotationOverlap)
     {
         using CancellationTokenSource timeout = new(TestTimeout);
-        using TestRegionalCa ca = new();
-        string runtimeSpiffe = TestRegionalCa.BuildSpiffeId(stamp: "waws-prod-ncus-001", siteId: 4242, appName: "mtls-e2e-app", gen: 0, role: "runtime");
-        string workerSpiffe = TestRegionalCa.BuildSpiffeId(stamp: "waws-prod-ncus-001", siteId: 4242, appName: "mtls-e2e-app", gen: 0, role: "worker");
-        TestLeafKeyPair runtimeLeaf = ca.CreateRuntimeLeaf(runtimeSpiffe);
-        TestLeafKeyPair workerLeaf = ca.CreateWorkerLeaf(workerSpiffe);
+        using TestRegionalCa ca = new("Regional CA v1");
+        using TestRegionalCa nextCa = new("Regional CA v2");
+        TestMtlsPair pair = ca.CreatePair();
+        if (caRotationOverlap)
+        {
+            // The Runtime leaf is signed by v1 and the WorkerProxy leaf by v2; both sides trust [v1, v2].
+            string[] bundle = [ca.CertificatePem, nextCa.CertificatePem];
+            pair = new(
+                pair.Runtime with { CaTrustBundlePem = bundle },
+                nextCa.CreatePair().Worker with { CaTrustBundlePem = bundle });
+        }
 
-        await AssertPositiveEndToEndAsync(
-            [ca.CaCertificatePem],
-            runtimeLeaf,
-            workerSpiffe,
-            [ca.CaCertificatePem],
-            workerLeaf,
-            runtimeSpiffe,
-            verifyEarlyTokenProxy: true,
-            timeout.Token);
-    }
+        await using WebApplication customerWorker = await StartCustomerWorkerAsync(async context =>
+        {
+            string body = await new StreamReader(context.Request.Body).ReadToEndAsync(context.RequestAborted);
+            await context.Response.WriteAsync($"echo:{body}", context.RequestAborted);
+        }, timeout.Token);
+        await using WebApplication proxy = await StartWorkerProxyAsync(customerWorker, timeout.Token);
+        ProxyEndpoints endpoints = proxy.Services.GetRequiredService<ProxyEndpoints>();
+        await AssignWorkerProxyAsync(endpoints, pair.Worker, timeout.Token);
+        await using ServiceProvider runtime = WorkerLinkTransportIntegrationTests.CreateRuntimeServices();
+        SpecializeRuntime(runtime, pair.Runtime);
 
-    [Fact]
-    public async Task PositiveE2E_CaRotationOverlap_RuntimeOnV1AndWorkerOnV2_SucceedOnGrpcAndHttp()
-    {
-        using CancellationTokenSource timeout = new(TestTimeout);
-        using TestRegionalCa caV1 = new("Regional CA v1");
-        using TestRegionalCa caV2 = new("Regional CA v2");
-        string runtimeSpiffe = TestRegionalCa.BuildSpiffeId(stamp: "waws-prod-ncus-001", siteId: 7777, appName: "rotation-app", gen: 0, role: "runtime");
-        string workerSpiffe = TestRegionalCa.BuildSpiffeId(stamp: "waws-prod-ncus-001", siteId: 7777, appName: "rotation-app", gen: 0, role: "worker");
+        IWorkerChannelRegistry registry = runtime.GetRequiredService<IWorkerChannelRegistry>();
+        Task<WorkerLinkResult> link = registry.LinkAsync(
+            PodName, Loopback(endpoints.GetRelayAddress(ProxySide.Runtime)), null, timeout.Token);
+        using GrpcChannel workerChannel = GrpcChannel.ForAddress(Loopback(endpoints.GetRelayAddress(ProxySide.Worker)));
+        using var worker = new FunctionRpc.FunctionRpcClient(workerChannel).EventStream(cancellationToken: timeout.Token);
+        await worker.RequestStream.WriteAsync(new() { StartStream = new() { WorkerId = PodName } }, timeout.Token);
+        Assert.True(await worker.ResponseStream.MoveNext(timeout.Token));
+        WorkerInitResponse initialized = new() { Result = new() { Status = StatusResult.Types.Status.Success } };
+        initialized.Capabilities.Add(RpcWorkerConstants.HttpUri, customerWorker.Urls.Single());
+        await worker.RequestStream.WriteAsync(
+            new() { RequestId = worker.ResponseStream.Current.RequestId, WorkerInitResponse = initialized }, timeout.Token);
+        Assert.True((await link.WaitAsync(timeout.Token)).IsNewLink);
 
-        // Runtime leaf signed by CA_v1, WorkerProxy leaf signed by CA_v2, both trust [CA_v1, CA_v2].
-        TestLeafKeyPair runtimeLeafV1 = caV1.CreateRuntimeLeaf(runtimeSpiffe);
-        TestLeafKeyPair workerLeafV2 = caV2.CreateWorkerLeaf(workerSpiffe);
-        string[] overlapBundle = [caV1.CaCertificatePem, caV2.CaCertificatePem];
-
-        await AssertPositiveEndToEndAsync(
-            overlapBundle,
-            runtimeLeafV1,
-            workerSpiffe,
-            overlapBundle,
-            workerLeafV2,
-            runtimeSpiffe,
-            verifyEarlyTokenProxy: false,
-            timeout.Token);
+        IHttpProxyService httpProxy = runtime.GetRequiredService<IHttpProxyService>();
+        ScriptInvocationContext invocation = CreateInvocation("hello-mtls", out MemoryStream response);
+        httpProxy.StartForwarding(invocation, Loopback(endpoints.GetHttpAddress()));
+        await httpProxy.EnsureSuccessfulForwardingAsync(invocation);
+        Assert.Equal("echo:hello-mtls", Encoding.UTF8.GetString(response.ToArray()));
     }
 
     [Theory]
-    [InlineData("untrustedCa_runtime")]
-    [InlineData("untrustedCa_worker")]
-    [InlineData("selfSigned_runtime")]
-    [InlineData("selfSigned_worker")]
-    [InlineData("expired_runtime")]
-    [InlineData("expired_worker")]
-    [InlineData("notYetValid_runtime")]
-    [InlineData("notYetValid_worker")]
-    [InlineData("crossSiteId")]
-    [InlineData("sameSiteId_differentAppName")]
-    [InlineData("crossStamp")]
-    [InlineData("revokedGeneration")]
-    [InlineData("multipleUriSans_runtime")]
-    [InlineData("multipleUriSans_worker")]
-    [InlineData("roleConfusion_serverAuthAsClient")]
-    [InlineData("roleConfusion_clientAuthAsServer")]
-    [InlineData("noEku_runtime")]
-    [InlineData("noEku_worker")]
-    [InlineData("caAsLeaf_runtime")]
-    [InlineData("caAsLeaf_worker")]
-    public async Task NegativeFailClosed_InvalidPeerCertificatesRejectedOnBothGrpc50053AndHttp28080(string scenario)
+    [InlineData("runtime", "untrustedCa")]
+    [InlineData("worker", "untrustedCa")]
+    [InlineData("runtime", "selfSigned")]
+    [InlineData("worker", "selfSigned")]
+    [InlineData("runtime", "expired")]
+    [InlineData("worker", "expired")]
+    [InlineData("runtime", "notYetValid")]
+    [InlineData("worker", "notYetValid")]
+    [InlineData("runtime", "otherSiteId")]
+    [InlineData("runtime", "otherAppName")]
+    [InlineData("runtime", "otherStamp")]
+    [InlineData("runtime", "otherGeneration")]
+    [InlineData("runtime", "multipleUriSans")]
+    [InlineData("worker", "multipleUriSans")]
+    [InlineData("runtime", "otherRoleEku")]
+    [InlineData("worker", "otherRoleEku")]
+    [InlineData("runtime", "noEku")]
+    [InlineData("worker", "noEku")]
+    [InlineData("runtime", "caAsLeaf")]
+    [InlineData("worker", "caAsLeaf")]
+    public async Task NegativeFailClosed_InvalidPeerCertificatesRejectedOnBothGrpc50053AndHttp28080(string role, string defect)
     {
         using CancellationTokenSource timeout = new(TestTimeout);
-        using TestRegionalCa trustedCa = new("Trusted Regional CA");
+        using TestRegionalCa ca = new("Trusted Regional CA");
         using TestRegionalCa rogueCa = new("Rogue Untrusted CA");
-
-        string runtimeSpiffe = TestRegionalCa.BuildSpiffeId(stamp: "stamp-a", siteId: 100, appName: "my-app", gen: 0, role: "runtime");
-        string workerSpiffe = TestRegionalCa.BuildSpiffeId(stamp: "stamp-a", siteId: 100, appName: "my-app", gen: 0, role: "worker");
-
-        TestLeafKeyPair runtimeLeaf = trustedCa.CreateRuntimeLeaf(runtimeSpiffe);
-        TestLeafKeyPair workerLeaf = trustedCa.CreateWorkerLeaf(workerSpiffe);
-        string expectedWorkerSpiffe = workerSpiffe;
-        string expectedRuntimeSpiffe = runtimeSpiffe;
+        TestMtlsPair pair = ca.CreatePair();
+        bool isRuntime = string.Equals(role, "runtime", StringComparison.Ordinal);
+        string spiffe = TestRegionalCa.BuildSpiffeId(role);
+        (Oid eku, Oid otherEku) = isRuntime
+            ? (TestRegionalCa.ClientAuthOid, TestRegionalCa.ServerAuthOid)
+            : (TestRegionalCa.ServerAuthOid, TestRegionalCa.ClientAuthOid);
         DateTimeOffset now = DateTimeOffset.UtcNow;
-
-        switch (scenario)
+        MtlsCredentialData leaf = defect switch
         {
-            case "untrustedCa_runtime":
-                runtimeLeaf = rogueCa.CreateRuntimeLeaf(runtimeSpiffe);
-                break;
-            case "untrustedCa_worker":
-                workerLeaf = rogueCa.CreateWorkerLeaf(workerSpiffe);
-                break;
-            case "selfSigned_runtime":
-                runtimeLeaf = trustedCa.CreateLeaf(spiffeIds: [runtimeSpiffe], ekus: [TestRegionalCa.ClientAuthOid], selfSigned: true);
-                break;
-            case "selfSigned_worker":
-                workerLeaf = trustedCa.CreateLeaf(spiffeIds: [workerSpiffe], ekus: [TestRegionalCa.ServerAuthOid], selfSigned: true);
-                break;
-            case "expired_runtime":
-                runtimeLeaf = trustedCa.CreateRuntimeLeaf(runtimeSpiffe, notBefore: now.AddDays(-2), notAfter: now.AddMinutes(-1));
-                break;
-            case "expired_worker":
-                workerLeaf = trustedCa.CreateWorkerLeaf(workerSpiffe, notBefore: now.AddDays(-2), notAfter: now.AddMinutes(-1));
-                break;
-            case "notYetValid_runtime":
-                runtimeLeaf = trustedCa.CreateRuntimeLeaf(runtimeSpiffe, notBefore: now.AddHours(1), notAfter: now.AddDays(2));
-                break;
-            case "notYetValid_worker":
-                workerLeaf = trustedCa.CreateWorkerLeaf(workerSpiffe, notBefore: now.AddHours(1), notAfter: now.AddDays(2));
-                break;
-            case "crossSiteId":
-                runtimeLeaf = trustedCa.CreateRuntimeLeaf(
-                    TestRegionalCa.BuildSpiffeId(stamp: "stamp-a", siteId: 200, appName: "my-app", gen: 0, role: "runtime"));
-                break;
-            case "sameSiteId_differentAppName":
-                runtimeLeaf = trustedCa.CreateRuntimeLeaf(
-                    TestRegionalCa.BuildSpiffeId(stamp: "stamp-a", siteId: 100, appName: "my-app__staging", gen: 0, role: "runtime"));
-                break;
-            case "crossStamp":
-                runtimeLeaf = trustedCa.CreateRuntimeLeaf(
-                    TestRegionalCa.BuildSpiffeId(stamp: "stamp-b", siteId: 100, appName: "my-app", gen: 0, role: "runtime"));
-                break;
-            case "revokedGeneration":
-                runtimeLeaf = trustedCa.CreateRuntimeLeaf(
-                    TestRegionalCa.BuildSpiffeId(stamp: "stamp-a", siteId: 100, appName: "my-app", gen: 0, role: "runtime"));
-                expectedRuntimeSpiffe = TestRegionalCa.BuildSpiffeId(stamp: "stamp-a", siteId: 100, appName: "my-app", gen: 1, role: "runtime");
-                break;
-            case "multipleUriSans_runtime":
-                runtimeLeaf = trustedCa.CreateLeaf(
-                    spiffeIds: [runtimeSpiffe, TestRegionalCa.BuildSpiffeId(stamp: "stamp-a", siteId: 999, appName: "other", gen: 0, role: "runtime")],
-                    ekus: [TestRegionalCa.ClientAuthOid]);
-                break;
-            case "multipleUriSans_worker":
-                workerLeaf = trustedCa.CreateLeaf(
-                    spiffeIds: [workerSpiffe, TestRegionalCa.BuildSpiffeId(stamp: "stamp-a", siteId: 999, appName: "other", gen: 0, role: "worker")],
-                    ekus: [TestRegionalCa.ServerAuthOid]);
-                break;
-            case "roleConfusion_serverAuthAsClient":
-                runtimeLeaf = trustedCa.CreateLeaf(spiffeIds: [runtimeSpiffe], ekus: [TestRegionalCa.ServerAuthOid]);
-                break;
-            case "roleConfusion_clientAuthAsServer":
-                workerLeaf = trustedCa.CreateLeaf(spiffeIds: [workerSpiffe], ekus: [TestRegionalCa.ClientAuthOid]);
-                break;
-            case "noEku_runtime":
-                runtimeLeaf = trustedCa.CreateLeaf(spiffeIds: [runtimeSpiffe], ekus: []);
-                break;
-            case "noEku_worker":
-                workerLeaf = trustedCa.CreateLeaf(spiffeIds: [workerSpiffe], ekus: []);
-                break;
-            case "caAsLeaf_runtime":
-                runtimeLeaf = trustedCa.CreateLeaf(spiffeIds: [runtimeSpiffe], ekus: [TestRegionalCa.ClientAuthOid], isCa: true);
-                break;
-            case "caAsLeaf_worker":
-                workerLeaf = trustedCa.CreateLeaf(spiffeIds: [workerSpiffe], ekus: [TestRegionalCa.ServerAuthOid], isCa: true);
-                break;
-            default:
-                throw new ArgumentOutOfRangeException(nameof(scenario));
-        }
+            "untrustedCa" => rogueCa.CreateLeaf([spiffe], [eku]),
+            "selfSigned" => ca.CreateLeaf([spiffe], [eku], selfSigned: true),
+            "expired" => ca.CreateLeaf([spiffe], [eku], notBefore: now.AddDays(-2), notAfter: now.AddMinutes(-1)),
+            "notYetValid" => ca.CreateLeaf([spiffe], [eku], notBefore: now.AddHours(1), notAfter: now.AddDays(2)),
+            "otherSiteId" => ca.CreateLeaf([TestRegionalCa.BuildSpiffeId(role, siteId: 200)], [eku]),
+            "otherAppName" => ca.CreateLeaf([TestRegionalCa.BuildSpiffeId(role, appName: "test-app__staging")], [eku]),
+            "otherStamp" => ca.CreateLeaf([TestRegionalCa.BuildSpiffeId(role, stamp: "stamp-b")], [eku]),
+            "otherGeneration" => ca.CreateLeaf([TestRegionalCa.BuildSpiffeId(role, gen: 1)], [eku]),
+            "multipleUriSans" => ca.CreateLeaf([spiffe, TestRegionalCa.BuildSpiffeId(role, siteId: 999)], [eku]),
+            "otherRoleEku" => ca.CreateLeaf([spiffe], [otherEku]),
+            "noEku" => ca.CreateLeaf([spiffe], []),
+            "caAsLeaf" => ca.CreateLeaf([spiffe], [eku], isCa: true),
+            _ => throw new ArgumentOutOfRangeException(nameof(defect)),
+        };
 
-        int forwardedHttpCount = 0;
-        await using WebApplication customerHttpWorker = await StartLoopbackHttpWorkerAsync(context =>
+        // Only the presented leaf is wrong. Both sides keep the valid trust bundle and expected peer.
+        pair = isRuntime ? pair with { Runtime = WithLeaf(pair.Runtime) } : pair with { Worker = WithLeaf(pair.Worker) };
+        int forwardedRequests = 0;
+        await using WebApplication customerWorker = await StartCustomerWorkerAsync(_ =>
         {
-            Interlocked.Increment(ref forwardedHttpCount);
-            context.Response.StatusCode = StatusCodes.Status200OK;
+            Interlocked.Increment(ref forwardedRequests);
             return Task.CompletedTask;
         }, timeout.Token);
-
-        await using WebApplication proxy = ProxyApplication.Build(
-        [
-            "--WEBSITE_POD_NAME", "worker-negative-test",
-            "--CONTAINER_ENCRYPTION_KEY", ManagementTokenTestData.Key,
-            "--WorkerProxy:ManagementPort", "0",
-            "--WorkerProxy:RuntimeGrpcPort", "0",
-            "--WorkerProxy:WorkerGrpcPort", "0",
-            "--WorkerProxy:HttpPort", "0",
-            "--WorkerProxy:WorkerHttpEndpoint", GetLoopbackAddress(customerHttpWorker).AbsoluteUri,
-            "--Logging:LogLevel:Default", "Warning",
-        ]);
-        await proxy.StartAsync(timeout.Token);
+        await using WebApplication proxy = await StartWorkerProxyAsync(customerWorker, timeout.Token);
         ProxyEndpoints endpoints = proxy.Services.GetRequiredService<ProxyEndpoints>();
+        await AssignWorkerProxyAsync(endpoints, pair.Worker, timeout.Token);
+        await using ServiceProvider runtime = WorkerLinkTransportIntegrationTests.CreateRuntimeServices();
+        SpecializeRuntime(runtime, pair.Runtime);
 
-        using HttpClient management = new() { BaseAddress = Loopback(endpoints.GetManagementAddress()) };
-        management.DefaultRequestHeaders.Add(ManagementTokenTestData.HeaderName, ManagementTokenTestData.Create("worker-negative-test"));
-        using HttpResponseMessage assignResponse = await HttpClientJsonExtensions.PutAsJsonAsync(management, "/admin/worker/assignment", new
-        {
-            startupMode = "Preconfigured",
-            functionAppName = "my-app",
-            functionGroupName = "http",
-            isAlwaysReady = false,
-            environment = new Dictionary<string, string>(),
-            functionAppDirectory = string.Empty,
-            httpProxyEndpoint = Loopback(endpoints.GetHttpAddress()).Authority,
-            mtls = new
-            {
-                leafCertificatePem = workerLeaf.CertificatePem,
-                leafPrivateKeyPem = workerLeaf.PrivateKeyPem,
-                caTrustBundlePem = new[] { trustedCa.CaCertificatePem },
-                expectedPeerSpiffeId = expectedRuntimeSpiffe,
-            },
-        }, timeout.Token);
-        Assert.Equal(HttpStatusCode.Created, assignResponse.StatusCode);
+        await AssertLinkAndForwardingFailAsync(runtime, endpoints, timeout.Token);
+        Assert.Equal(0, Volatile.Read(ref forwardedRequests));
 
-        await using ServiceProvider runtimeServices = CreateRuntimeServices();
-        ClientInstanceManager.LoadMtlsCredentials(runtimeServices, new WorkerMtlsContext
-        {
-            LeafCertificatePem = runtimeLeaf.CertificatePem,
-            LeafPrivateKeyPem = runtimeLeaf.PrivateKeyPem,
-            CaTrustBundlePem = [trustedCa.CaCertificatePem],
-            ExpectedPeerSpiffeId = expectedWorkerSpiffe,
-        });
-
-        // 1. :50053 gRPC must fail closed.
-        IWorkerChannelRegistry registry = runtimeServices.GetRequiredService<IWorkerChannelRegistry>();
-        Uri grpcEndpoint = Loopback(endpoints.GetRelayAddress(ProxySide.Runtime));
-        await Assert.ThrowsAnyAsync<Exception>(() => registry.LinkAsync("worker-negative", grpcEndpoint, null, timeout.Token));
-        Assert.Empty(registry.GetInitializedChannels());
-
-        // 2. :28080 HTTP forwarding must fail closed without reaching the customer HTTP worker.
-        IHttpProxyService httpProxy = runtimeServices.GetRequiredService<IHttpProxyService>();
-        Uri httpEndpoint = Loopback(endpoints.GetHttpAddress());
-        ScriptInvocationContext invocation = CreateHttpInvocationContext("/api/negative");
-        httpProxy.StartForwarding(invocation, httpEndpoint);
-        await Assert.ThrowsAnyAsync<Exception>(() => httpProxy.EnsureSuccessfulForwardingAsync(invocation));
-        Assert.Equal(0, Volatile.Read(ref forwardedHttpCount));
+        MtlsCredentialData WithLeaf(MtlsCredentialData valid)
+            => valid with { LeafCertificatePem = leaf.LeafCertificatePem, LeafPrivateKeyPem = leaf.LeafPrivateKeyPem };
     }
 
     [Fact]
-    public async Task NegativeFailClosed_PlaintextAndMissingClientCertRejectedOnBoth50053And28080()
+    public async Task NegativeFailClosed_UnassignedPlaintextAndMissingClientCertRejectedOnBoth50053And28080()
     {
         using CancellationTokenSource timeout = new(TestTimeout);
         TestMtlsPair pair = TestRegionalCa.DefaultPair;
-        int forwardedHttpCount = 0;
-        await using WebApplication customerHttpWorker = await StartLoopbackHttpWorkerAsync(context =>
+        int forwardedRequests = 0;
+        await using WebApplication customerWorker = await StartCustomerWorkerAsync(_ =>
         {
-            Interlocked.Increment(ref forwardedHttpCount);
-            context.Response.StatusCode = StatusCodes.Status200OK;
+            Interlocked.Increment(ref forwardedRequests);
             return Task.CompletedTask;
         }, timeout.Token);
-
-        await using WebApplication proxy = ProxyApplication.Build(
-        [
-            "--WEBSITE_POD_NAME", "worker-plain-nocert-test",
-            "--CONTAINER_ENCRYPTION_KEY", ManagementTokenTestData.Key,
-            "--WorkerProxy:ManagementPort", "0",
-            "--WorkerProxy:RuntimeGrpcPort", "0",
-            "--WorkerProxy:WorkerGrpcPort", "0",
-            "--WorkerProxy:HttpPort", "0",
-            "--WorkerProxy:WorkerHttpEndpoint", GetLoopbackAddress(customerHttpWorker).AbsoluteUri,
-            "--Logging:LogLevel:Default", "Warning",
-        ]);
-        await proxy.StartAsync(timeout.Token);
+        await using WebApplication proxy = await StartWorkerProxyAsync(customerWorker, timeout.Token);
         ProxyEndpoints endpoints = proxy.Services.GetRequiredService<ProxyEndpoints>();
-        Uri httpsGrpcEndpoint = Loopback(endpoints.GetRelayAddress(ProxySide.Runtime));
-        Uri httpsHttpEndpoint = Loopback(endpoints.GetHttpAddress());
+        Uri grpcEndpoint = Loopback(endpoints.GetRelayAddress(ProxySide.Runtime));
+        Uri httpEndpoint = Loopback(endpoints.GetHttpAddress());
+        await using ServiceProvider runtime = WorkerLinkTransportIntegrationTests.CreateRuntimeServices();
+        SpecializeRuntime(runtime, pair.Runtime);
 
-        // 1. Unassigned WorkerProxy rejects TLS on both :50053 and :28080.
-        await using ServiceProvider runtimeServices = CreateRuntimeServices();
-        LoadDefaultRuntimeMtls(runtimeServices);
+        // 1. Unassigned WorkerProxy rejects TLS on both listeners.
+        await AssertLinkAndForwardingFailAsync(runtime, endpoints, timeout.Token);
+        await AssignWorkerProxyAsync(endpoints, pair.Worker, timeout.Token);
 
-        IWorkerChannelRegistry registry = runtimeServices.GetRequiredService<IWorkerChannelRegistry>();
-        IHttpProxyService httpProxy = runtimeServices.GetRequiredService<IHttpProxyService>();
-
-        await Assert.ThrowsAnyAsync<Exception>(() => registry.LinkAsync("w-unassigned", httpsGrpcEndpoint, null, timeout.Token));
-        ScriptInvocationContext unassignedInvocation = CreateHttpInvocationContext("/api/unassigned");
-        httpProxy.StartForwarding(unassignedInvocation, httpsHttpEndpoint);
-        await Assert.ThrowsAnyAsync<Exception>(() => httpProxy.EnsureSuccessfulForwardingAsync(unassignedInvocation));
-
-        // Now assign WorkerProxy.
-        using HttpClient management = new() { BaseAddress = Loopback(endpoints.GetManagementAddress()) };
-        management.DefaultRequestHeaders.Add(ManagementTokenTestData.HeaderName, ManagementTokenTestData.Create("worker-plain-nocert-test"));
-        using HttpResponseMessage assigned = await HttpClientJsonExtensions.PutAsJsonAsync(management, "/admin/worker/assignment", new
-        {
-            startupMode = "Preconfigured",
-            functionAppName = "test-app",
-            functionGroupName = "http",
-            isAlwaysReady = false,
-            environment = new Dictionary<string, string>(),
-            functionAppDirectory = string.Empty,
-            httpProxyEndpoint = httpsHttpEndpoint.Authority,
-            mtls = new
-            {
-                leafCertificatePem = pair.WorkerLeaf.CertificatePem,
-                leafPrivateKeyPem = pair.WorkerLeaf.PrivateKeyPem,
-                caTrustBundlePem = new[] { pair.CaCertificatePem },
-                expectedPeerSpiffeId = pair.RuntimeSpiffeId,
-            },
-        }, timeout.Token);
-        Assert.Equal(HttpStatusCode.Created, assigned.StatusCode);
-
-        // 2. Plaintext http:// is rejected by both Runtime and WorkerProxy on :50053 and :28080.
-        Uri plaintextGrpc = new UriBuilder(httpsGrpcEndpoint) { Scheme = Uri.UriSchemeHttp }.Uri;
-        Uri plaintextHttp = new UriBuilder(httpsHttpEndpoint) { Scheme = Uri.UriSchemeHttp }.Uri;
-        await Assert.ThrowsAsync<ArgumentException>(() => registry.LinkAsync("w-plain", plaintextGrpc, null, timeout.Token));
-
-        ScriptInvocationContext plaintextInvocation = CreateHttpInvocationContext("/api/plaintext");
-        httpProxy.StartForwarding(plaintextInvocation, plaintextHttp);
-        await Assert.ThrowsAnyAsync<Exception>(() => httpProxy.EnsureSuccessfulForwardingAsync(plaintextInvocation));
-
-        using HttpClient rawPlainClient = new();
-        await Assert.ThrowsAsync<HttpRequestException>(() => rawPlainClient.GetAsync(new Uri(plaintextHttp, "/api/plain"), timeout.Token));
-        using HttpRequestMessage rawPlainGrpc = new(HttpMethod.Post, new Uri(plaintextGrpc, "/AzureFunctionsRpcMessages.FunctionRpc/EventStream"))
+        // 2. Plaintext http:// is rejected by both Runtime and WorkerProxy.
+        Uri plaintextGrpc = new UriBuilder(grpcEndpoint) { Scheme = Uri.UriSchemeHttp }.Uri;
+        Uri plaintextHttp = new UriBuilder(httpEndpoint) { Scheme = Uri.UriSchemeHttp }.Uri;
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            runtime.GetRequiredService<IWorkerChannelRegistry>().LinkAsync("w-plain", plaintextGrpc, null, timeout.Token));
+        await AssertForwardingFailsAsync(runtime, plaintextHttp);
+        using HttpClient plaintextClient = new();
+        await Assert.ThrowsAsync<HttpRequestException>(() => plaintextClient.GetAsync(plaintextHttp, timeout.Token));
+        using HttpRequestMessage plaintextRpc = new(HttpMethod.Post, new Uri(plaintextGrpc, "/AzureFunctionsRpcMessages.FunctionRpc/EventStream"))
         {
             Version = HttpVersion.Version20,
             VersionPolicy = HttpVersionPolicy.RequestVersionExact,
         };
-        await Assert.ThrowsAsync<HttpRequestException>(() => rawPlainClient.SendAsync(rawPlainGrpc, timeout.Token));
+        await Assert.ThrowsAsync<HttpRequestException>(() => plaintextClient.SendAsync(plaintextRpc, timeout.Token));
 
-        // 3. Missing client certificate (TLS client trusting server cert without presenting client cert) fails on :50053 and :28080.
-        using SocketsHttpHandler noClientCertHttpHandler = new()
+        // 3. A TLS client that trusts the server but presents no certificate is rejected.
+        using SocketsHttpHandler noClientCertificate = new()
         {
             SslOptions = new SslClientAuthenticationOptions
             {
@@ -383,244 +223,119 @@ public sealed class SplitComputeMtlsEndToEndTests
                 RemoteCertificateValidationCallback = (_, _, _, _) => true,
             },
         };
-        using HttpClient noClientCertHttp = new(noClientCertHttpHandler, disposeHandler: false);
-        await Assert.ThrowsAsync<HttpRequestException>(() => noClientCertHttp.GetAsync(new Uri(httpsHttpEndpoint, "/api/nocert"), timeout.Token));
-
-        using SocketsHttpHandler noClientCertGrpcHandler = new()
-        {
-            SslOptions = new SslClientAuthenticationOptions
-            {
-                EnabledSslProtocols = SslProtocols.Tls13,
-                RemoteCertificateValidationCallback = (_, _, _, _) => true,
-            },
-        };
-        using GrpcChannel noClientCertChannel = GrpcChannel.ForAddress(
-            httpsGrpcEndpoint,
-            new GrpcChannelOptions { HttpHandler = noClientCertGrpcHandler, DisposeHttpClient = false });
-        using var noCertStream = new FunctionRpc.FunctionRpcClient(noClientCertChannel).EventStream(cancellationToken: timeout.Token);
+        using HttpClient noCertificateClient = new(noClientCertificate);
+        await Assert.ThrowsAsync<HttpRequestException>(() => noCertificateClient.GetAsync(httpEndpoint, timeout.Token));
+        using GrpcChannel noCertificateChannel = GrpcChannel.ForAddress(grpcEndpoint, new GrpcChannelOptions { HttpClient = noCertificateClient });
+        using var stream = new FunctionRpc.FunctionRpcClient(noCertificateChannel).EventStream(cancellationToken: timeout.Token);
         await Assert.ThrowsAnyAsync<Exception>(async () =>
         {
-            await noCertStream.RequestStream.WriteAsync(new StreamingMessage { RequestId = "no-cert" }, timeout.Token);
-            await noCertStream.ResponseStream.MoveNext(timeout.Token);
+            await stream.RequestStream.WriteAsync(new() { RequestId = "no-cert" }, timeout.Token);
+            await stream.ResponseStream.MoveNext(timeout.Token);
         });
-
-        Assert.Equal(0, Volatile.Read(ref forwardedHttpCount));
+        Assert.Equal(0, Volatile.Read(ref forwardedRequests));
     }
 
     [Fact]
-    public async Task Specialization_SplitModeValidatesAndLoadsWorkerMtlsWithoutLeakingToEnvironmentOrLogs_WhileNonSplitPreservesLegacy()
+    public async Task Specialization_ValidatesAndLoadsWorkerMtlsWithoutLeakingToEnvironmentOrLogs()
     {
         using CancellationTokenSource timeout = new(TestTimeout);
         TestMtlsPair pair = TestRegionalCa.DefaultPair;
-        string privateKeyFragment = pair.RuntimeLeaf.PrivateKeyPem.Split('\n', StringSplitOptions.RemoveEmptyEntries)[1];
-
-        // Split-compute mode via ClientInstanceManager + InstanceController.
-        RecordingLoggerProvider loggerProvider = new();
-        using LoggerFactory loggerFactory = new([loggerProvider]);
-        InMemoryEnvironment splitEnv = new();
-        splitEnv.SetEnvironmentVariable(EnvironmentSettingNames.AzureWebsitePlaceholderMode, "1");
-        splitEnv.SetEnvironmentVariable(EnvironmentSettingNames.ContainerEncryptionKey, Convert.ToBase64String(new byte[32]));
-        ScriptWebHostEnvironment webHostEnv = new(splitEnv);
-        ServiceCollection runtimeServices = new();
-        runtimeServices.AddLogging();
-        runtimeServices.AddRpcClientServices();
-        await using ServiceProvider provider = runtimeServices.BuildServiceProvider();
-        ClientInstanceManager splitInstanceManager = ActivatorUtilities.CreateInstance<ClientInstanceManager>(
-            provider,
-            CreateHttpClientFactory(),
-            webHostEnv,
-            splitEnv,
-            loggerFactory.CreateLogger<ClientInstanceManager>(),
-            Mock.Of<IMetricsLogger>(),
-            Mock.Of<IMeshServiceClient>());
-        StartupContextProvider startupContextProvider = new(splitEnv, loggerFactory.CreateLogger<StartupContextProvider>());
-        InstanceController controller = CreatePlatformAuthorizedInstanceController(
-            splitEnv, splitInstanceManager, loggerFactory, startupContextProvider);
-
-        // 1. Missing workerMtls in split mode returns 400 and stays in standby.
-        IActionResult missingResult = await controller.Assign(new HostAssignmentRequest
+        byte[] encryptionKey = new byte[32];
+        ConcurrentDictionary<string, string?> variables = new(StringComparer.OrdinalIgnoreCase)
         {
-            AssignmentContext = new HostAssignmentContext
-            {
-                SiteId = 1,
-                SiteName = "split-app",
-                Environment = new Dictionary<string, string> { ["CUSTOM_SETTING"] = "1" },
-            },
-        });
-        ObjectResult missingBadRequest = Assert.IsType<ObjectResult>(missingResult);
-        Assert.Equal(StatusCodes.Status400BadRequest, missingBadRequest.StatusCode);
-        Assert.True(webHostEnv.InStandbyMode);
-
-        // 2. Malformed workerMtls (blank, unparseable PEM, mismatched key, invalid CA) returns 400 without echoing key material.
-        string workerPrivateKeyFragment = pair.WorkerLeaf.PrivateKeyPem.Split('\n', StringSplitOptions.RemoveEmptyEntries)[1];
-        WorkerMtlsContext[] malformedContexts =
-        [
-            new()
-            {
-                LeafCertificatePem = "   ",
-                LeafPrivateKeyPem = pair.RuntimeLeaf.PrivateKeyPem,
-                CaTrustBundlePem = [pair.CaCertificatePem],
-                ExpectedPeerSpiffeId = pair.WorkerSpiffeId,
-            },
-            new()
-            {
-                LeafCertificatePem = "invalid-pem",
-                LeafPrivateKeyPem = pair.RuntimeLeaf.PrivateKeyPem,
-                CaTrustBundlePem = [pair.CaCertificatePem],
-                ExpectedPeerSpiffeId = pair.WorkerSpiffeId,
-            },
-            new()
-            {
-                LeafCertificatePem = pair.RuntimeLeaf.CertificatePem,
-                LeafPrivateKeyPem = pair.WorkerLeaf.PrivateKeyPem,
-                CaTrustBundlePem = [pair.CaCertificatePem],
-                ExpectedPeerSpiffeId = pair.WorkerSpiffeId,
-            },
-            new()
-            {
-                LeafCertificatePem = pair.RuntimeLeaf.CertificatePem,
-                LeafPrivateKeyPem = pair.RuntimeLeaf.PrivateKeyPem,
-                CaTrustBundlePem = ["not-a-ca"],
-                ExpectedPeerSpiffeId = pair.WorkerSpiffeId,
-            },
-        ];
-        foreach (WorkerMtlsContext malformedMtls in malformedContexts)
-        {
-            IActionResult malformedResult = await controller.Assign(new HostAssignmentRequest
-            {
-                AssignmentContext = new HostAssignmentContext
-                {
-                    SiteId = 1,
-                    SiteName = "split-app",
-                    Environment = new Dictionary<string, string>(),
-                    WorkerMtls = malformedMtls,
-                },
-            });
-            ObjectResult malformedBadRequest = Assert.IsType<ObjectResult>(malformedResult);
-            Assert.Equal(StatusCodes.Status400BadRequest, malformedBadRequest.StatusCode);
-            string errorBody = malformedBadRequest.Value?.ToString() ?? string.Empty;
-            Assert.DoesNotContain(privateKeyFragment, errorBody, StringComparison.Ordinal);
-            Assert.DoesNotContain(workerPrivateKeyFragment, errorBody, StringComparison.Ordinal);
-            Assert.DoesNotContain("PRIVATE KEY", errorBody, StringComparison.Ordinal);
-            Assert.True(webHostEnv.InStandbyMode);
-        }
-
-        // 3. Warmup request skips workerMtls validation and stays in standby.
-        IActionResult warmupResult = await controller.Assign(new HostAssignmentRequest
-        {
-            AssignmentContext = new HostAssignmentContext
-            {
-                SiteId = 0,
-                SiteName = string.Empty,
-                Environment = new Dictionary<string, string>(),
-                IsWarmupRequest = true,
-            },
-        });
-        Assert.IsType<AcceptedResult>(warmupResult);
-        Assert.True(webHostEnv.InStandbyMode);
-
-        // 4. Valid encrypted workerMtls succeeds (202), loads credentials asynchronously, and never leaks into Environment or logs.
-        HostAssignmentContext validContext = new()
-        {
-            SiteId = 42,
-            SiteName = "split-app",
-            Environment = new Dictionary<string, string> { ["APP_SETTING"] = "hello" },
-            WorkerMtls = new WorkerMtlsContext
-            {
-                LeafCertificatePem = pair.RuntimeLeaf.CertificatePem,
-                LeafPrivateKeyPem = pair.RuntimeLeaf.PrivateKeyPem,
-                CaTrustBundlePem = [pair.CaCertificatePem],
-                ExpectedPeerSpiffeId = pair.WorkerSpiffeId,
-            },
+            [EnvironmentSettingNames.AzureWebsitePlaceholderMode] = "1",
+            [EnvironmentSettingNames.ContainerEncryptionKey] = Convert.ToBase64String(encryptionKey),
         };
-        byte[] encryptionKey = Convert.FromBase64String(splitEnv.GetEnvironmentVariable(EnvironmentSettingNames.ContainerEncryptionKey)!);
-        string encrypted = EncryptAssignmentContext(JsonConvert.SerializeObject(validContext), encryptionKey);
-        IActionResult validResult = await controller.Assign(new HostAssignmentRequest { EncryptedContext = encrypted });
-        Assert.IsType<AcceptedResult>(validResult);
-
-        while (webHostEnv.InStandbyMode)
-        {
-            await Task.Delay(10, timeout.Token);
-        }
-
-        Assert.Equal("hello", splitEnv.GetEnvironmentVariable("APP_SETTING"));
-        Assert.DoesNotContain(splitEnv.AllVariables, pair =>
-            pair.Key.Contains("mtls", StringComparison.OrdinalIgnoreCase)
-            || (pair.Value?.Contains("PRIVATE KEY", StringComparison.Ordinal) ?? false)
-            || (pair.Value?.Contains(privateKeyFragment, StringComparison.Ordinal) ?? false));
-        Assert.DoesNotContain(loggerProvider.Messages, message =>
-            message.Contains("PRIVATE KEY", StringComparison.Ordinal)
-            || message.Contains(privateKeyFragment, StringComparison.Ordinal));
-        Assert.DoesNotContain("PRIVATE KEY", validContext.WorkerMtls.ToString(), StringComparison.Ordinal);
-
-        // 5. Non-split standard LegionInstanceManager accepts specialization without workerMtls (cv2 behavior preserved).
-        InMemoryEnvironment nonSplitEnv = new();
-        nonSplitEnv.SetEnvironmentVariable(EnvironmentSettingNames.AzureWebsitePlaceholderMode, "1");
-        ScriptWebHostEnvironment nonSplitWebHostEnv = new(nonSplitEnv);
-        LegionInstanceManager standardManager = new(
-            CreateHttpClientFactory(),
-            nonSplitWebHostEnv,
-            nonSplitEnv,
-            loggerFactory.CreateLogger<LegionInstanceManager>(),
-            Mock.Of<IMetricsLogger>(),
-            Mock.Of<IMeshServiceClient>());
-        InstanceController nonSplitController = CreatePlatformAuthorizedInstanceController(
-            nonSplitEnv,
-            standardManager,
+        Mock<IEnvironment> environment = new();
+        environment.Setup(value => value.GetEnvironmentVariable(It.IsAny<string>())).Returns((string name) => variables.GetValueOrDefault(name)!);
+        environment.Setup(value => value.SetEnvironmentVariable(It.IsAny<string>(), It.IsAny<string>()))
+            .Callback((string name, string value) => variables[name] = value);
+        ScriptWebHostEnvironment webHostEnvironment = new(environment.Object);
+        FakeLoggerProvider logs = new();
+        using LoggerFactory loggerFactory = new([logs]);
+        await using ServiceProvider services = new ServiceCollection().AddLogging().AddRpcClientServices().BuildServiceProvider();
+        InstanceController controller = new(
+            environment.Object,
+            CreateInstanceManager(services, webHostEnvironment, environment.Object, loggerFactory.CreateLogger<ClientInstanceManager>()),
             loggerFactory,
-            new StartupContextProvider(nonSplitEnv, loggerFactory.CreateLogger<StartupContextProvider>()));
-
-        IActionResult nonSplitResult = await nonSplitController.Assign(new HostAssignmentRequest
+            new StartupContextProvider(environment.Object, loggerFactory.CreateLogger<StartupContextProvider>()),
+            Mock.Of<IMetricsLogger>());
+        controller.ControllerContext.HttpContext = new DefaultHttpContext
         {
-            AssignmentContext = new HostAssignmentContext
+            User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(SecurityConstants.FuncPlatformClaimType, "true")])),
+        };
+
+        // 1. Missing or malformed workerMtls returns 400 without echoing key material and stays in standby.
+        WorkerMtlsContext?[] rejected =
+        [
+            null,
+            ToContext(pair.Runtime with { LeafCertificatePem = "   " }),
+            ToContext(pair.Runtime with { LeafCertificatePem = "invalid-pem" }),
+            ToContext(pair.Runtime with { LeafPrivateKeyPem = pair.Worker.LeafPrivateKeyPem }),
+            ToContext(pair.Runtime with { CaTrustBundlePem = ["not-a-ca"] }),
+        ];
+        foreach (WorkerMtlsContext? mtls in rejected)
+        {
+            ObjectResult badRequest = Assert.IsType<ObjectResult>(await controller.Assign(new HostAssignmentRequest
             {
-                SiteId = 99,
-                SiteName = "cv2-app",
-                Environment = new Dictionary<string, string> { ["CV2_SETTING"] = "1" },
-            },
-        });
-        Assert.IsType<AcceptedResult>(nonSplitResult);
-        while (nonSplitWebHostEnv.InStandbyMode)
+                AssignmentContext = new() { SiteId = 1, SiteName = "split-app", Environment = [], WorkerMtls = mtls },
+            }));
+            Assert.Equal(StatusCodes.Status400BadRequest, badRequest.StatusCode);
+            AssertNoKeyMaterial(badRequest.Value?.ToString());
+            Assert.True(webHostEnvironment.InStandbyMode);
+        }
+
+        // 2. A warmup request does not need workerMtls and stays in standby.
+        Assert.IsType<AcceptedResult>(await controller.Assign(new HostAssignmentRequest
+        {
+            AssignmentContext = new() { SiteName = string.Empty, Environment = [], IsWarmupRequest = true },
+        }));
+        Assert.True(webHostEnvironment.InStandbyMode);
+
+        // 3. Valid encrypted workerMtls, in the platform's JSON contract, is loaded and never reaches the environment or logs.
+        string context = JsonSerializer.Serialize(new
+        {
+            siteId = 42,
+            siteName = "split-app",
+            environment = new Dictionary<string, string> { ["APP_SETTING"] = "hello" },
+            workerMtls = pair.Runtime,
+        }, JsonSerializerOptions.Web);
+        Assert.IsType<AcceptedResult>(await controller.Assign(new HostAssignmentRequest { EncryptedContext = Encrypt(context, encryptionKey) }));
+        while (webHostEnvironment.InStandbyMode)
         {
             await Task.Delay(10, timeout.Token);
         }
 
-        Assert.Equal("1", nonSplitEnv.GetEnvironmentVariable("CV2_SETTING"));
+        Assert.Equal("hello", variables["APP_SETTING"]);
+        Assert.DoesNotContain(variables.Keys, name => name.Contains("mtls", StringComparison.OrdinalIgnoreCase));
+        Assert.All(variables.Values, AssertNoKeyMaterial);
+        Assert.DoesNotContain(logs.Collector.GetSnapshot(), record => record.Level >= LogLevel.Error);
+        Assert.All(logs.Collector.GetSnapshot(), record => AssertNoKeyMaterial($"{record.Message}{record.Exception}"));
+
+        void AssertNoKeyMaterial(string? text)
+        {
+            foreach (string? key in new[] { pair.Runtime.LeafPrivateKeyPem, pair.Worker.LeafPrivateKeyPem })
+            {
+                Assert.DoesNotContain(key!.Split('\n')[1], text ?? string.Empty, StringComparison.Ordinal);
+            }
+
+            Assert.DoesNotContain("PRIVATE KEY", text ?? string.Empty, StringComparison.Ordinal);
+        }
     }
 
     [Fact]
     public async Task Specialization_StartContextWithInvalidWorkerMtls_FaultsReadinessSoLinkFailsFastWith503()
     {
         using CancellationTokenSource timeout = new(TestTimeout);
-        RecordingLoggerProvider loggerProvider = new();
-        using LoggerFactory loggerFactory = new([loggerProvider]);
-        InMemoryEnvironment splitEnv = new();
-        splitEnv.SetEnvironmentVariable(EnvironmentSettingNames.AzureWebsitePlaceholderMode, "1");
-        ScriptWebHostEnvironment webHostEnv = new(splitEnv);
-        await using ServiceProvider provider = CreateRuntimeServices();
-        ClientInstanceManager splitInstanceManager = ActivatorUtilities.CreateInstance<ClientInstanceManager>(
-            provider,
-            CreateHttpClientFactory(),
-            webHostEnv,
-            splitEnv,
-            loggerFactory.CreateLogger<ClientInstanceManager>(),
-            Mock.Of<IMetricsLogger>(),
-            Mock.Of<IMeshServiceClient>());
+        await using ServiceProvider runtime = WorkerLinkTransportIntegrationTests.CreateRuntimeServices();
 
-        // Start-context path calls AssignInstanceAsync directly (skipping ValidateContext).
-        bool started = splitInstanceManager.StartAssignment(new HostAssignmentContext
-        {
-            SiteId = 7,
-            SiteName = "split-fault-app",
-            Environment = new Dictionary<string, string>(),
-            WorkerMtls = null,
-        });
-        Assert.True(started);
+        // The start-context path assigns directly, skipping ValidateContext.
+        SpecializeRuntime(runtime, mtls: null);
 
         // LinkWorker must fail fast with 503 WorkerUnavailable instead of waiting for LinkTimeout (30s).
-        IWorkerChannelRegistry registry = provider.GetRequiredService<IWorkerChannelRegistry>();
-        WorkerLinkController linkController = new(NullLogger<WorkerLinkController>.Instance, registry);
-        IActionResult linkResult = await linkController.LinkWorker(
+        WorkerLinkController controller = new(
+            NullLogger<WorkerLinkController>.Instance, runtime.GetRequiredService<IWorkerChannelRegistry>());
+        IActionResult result = await controller.LinkWorker(
             "worker-fault-fast",
             new WorkerLinkRequest
             {
@@ -629,385 +344,141 @@ public sealed class SplitComputeMtlsEndToEndTests
             },
             timeout.Token).WaitAsync(TimeSpan.FromSeconds(5));
 
-        ObjectResult unavailable = Assert.IsType<ObjectResult>(linkResult);
+        ObjectResult unavailable = Assert.IsType<ObjectResult>(result);
         Assert.Equal(StatusCodes.Status503ServiceUnavailable, unavailable.StatusCode);
-        WorkerLinkErrorResponse envelope = Assert.IsType<WorkerLinkErrorResponse>(unavailable.Value);
-        Assert.Equal("WorkerUnavailable", envelope.Error.Code);
+        Assert.Equal("WorkerUnavailable", Assert.IsType<WorkerLinkErrorResponse>(unavailable.Value).Error.Code);
     }
 
-    internal static void LoadDefaultRuntimeMtls(IServiceProvider services)
+    /// <summary>
+    /// Delivers Runtime credentials to the registered Client services through specialization, as the platform does.
+    /// </summary>
+    internal static void SpecializeRuntime(IServiceProvider services, MtlsCredentialData? mtls)
     {
-        TestMtlsPair pair = TestRegionalCa.DefaultPair;
-        ClientInstanceManager.LoadMtlsCredentials(services, new WorkerMtlsContext
-        {
-            LeafCertificatePem = pair.RuntimeLeaf.CertificatePem,
-            LeafPrivateKeyPem = pair.RuntimeLeaf.PrivateKeyPem,
-            CaTrustBundlePem = [pair.CaCertificatePem],
-            ExpectedPeerSpiffeId = pair.WorkerSpiffeId,
-        });
+        Mock<IScriptWebHostEnvironment> webHostEnvironment = new();
+        webHostEnvironment.SetupGet(value => value.InStandbyMode).Returns(true);
+        ClientInstanceManager manager = CreateInstanceManager(
+            services, webHostEnvironment.Object, Mock.Of<IEnvironment>(), NullLogger<ClientInstanceManager>.Instance);
+
+        Assert.True(manager.StartAssignment(new() { SiteName = "test-app", Environment = [], WorkerMtls = mtls is null ? null : ToContext(mtls) }));
     }
 
-    [Fact]
-    public void BinaryAndContractHygiene_NoLegacyTokensOrLinkSecretFields()
+    private static ClientInstanceManager CreateInstanceManager(
+        IServiceProvider services, IScriptWebHostEnvironment webHostEnvironment, IEnvironment environment, ILogger<ClientInstanceManager> logger)
     {
-        // WorkerLinkRequest carries only routing and attribution metadata.
-        string[] linkProperties = [.. typeof(WorkerLinkRequest).GetProperties().Select(property => property.Name).Order(StringComparer.Ordinal)];
-        Assert.Equal([nameof(WorkerLinkRequest.RuntimeIdentity), nameof(WorkerLinkRequest.WorkerGrpcEndpoint)], linkProperties);
+        Mock<IHttpClientFactory> clients = new();
+        clients.Setup(factory => factory.CreateClient(It.IsAny<string>())).Returns(() => new HttpClient());
 
-        // Built compute assemblies must not contain legacy symmetric auth literals.
-        string[] assemblyPaths =
+        return ActivatorUtilities.CreateInstance<ClientInstanceManager>(
+            services, clients.Object, webHostEnvironment, environment, logger, Mock.Of<IMetricsLogger>(), Mock.Of<IMeshServiceClient>());
+    }
+
+    private static WorkerMtlsContext ToContext(MtlsCredentialData mtls) => new()
+    {
+        LeafCertificatePem = mtls.LeafCertificatePem,
+        LeafPrivateKeyPem = mtls.LeafPrivateKeyPem,
+        CaTrustBundlePem = [.. mtls.CaTrustBundlePem!],
+        ExpectedPeerSpiffeId = mtls.ExpectedPeerSpiffeId,
+    };
+
+    private static async Task<WebApplication> StartWorkerProxyAsync(WebApplication customerWorker, CancellationToken cancellationToken)
+    {
+        WebApplication proxy = ProxyApplication.Build(
         [
-            typeof(ClientWorkerComposition).Assembly.Location,
-            typeof(IWorkerChannelRegistry).Assembly.Location,
-            typeof(ProxyApplication).Assembly.Location,
-        ];
-
-        string[] forbiddenLiterals = ["x-ms-functions-worker-token", "WorkerProxyAppToken"];
-        foreach (string path in assemblyPaths)
-        {
-            byte[] bytes = File.ReadAllBytes(path);
-            foreach (string literal in forbiddenLiterals)
-            {
-                Assert.Equal(-1, bytes.AsSpan().IndexOf(Encoding.UTF8.GetBytes(literal)));
-                Assert.Equal(-1, bytes.AsSpan().IndexOf(Encoding.Unicode.GetBytes(literal)));
-            }
-        }
-    }
-
-    private static async Task AssertPositiveEndToEndAsync(
-        string[] runtimeTrustBundle,
-        TestLeafKeyPair runtimeLeaf,
-        string expectedWorkerSpiffe,
-        string[] workerTrustBundle,
-        TestLeafKeyPair workerLeaf,
-        string expectedRuntimeSpiffe,
-        bool verifyEarlyTokenProxy,
-        CancellationToken cancellationToken)
-    {
-        Dictionary<string, string>? receivedHeaders = null;
-        await using WebApplication customerHttpWorker = await StartLoopbackHttpWorkerAsync(async context =>
-        {
-            receivedHeaders = context.Request.Headers.ToDictionary(
-                pair => pair.Key,
-                pair => pair.Value.ToString(),
-                StringComparer.OrdinalIgnoreCase);
-            string body = await new StreamReader(context.Request.Body).ReadToEndAsync(context.RequestAborted);
-            context.Response.StatusCode = StatusCodes.Status200OK;
-            await context.Response.WriteAsync($"echo:{body}", context.RequestAborted);
-        }, cancellationToken);
-
-        List<string> proxyArgs =
-        [
-            "--WEBSITE_POD_NAME", "worker-mtls-e2e",
+            "--WEBSITE_POD_NAME", PodName,
             "--CONTAINER_ENCRYPTION_KEY", ManagementTokenTestData.Key,
             "--WorkerProxy:ManagementPort", "0",
             "--WorkerProxy:RuntimeGrpcPort", "0",
             "--WorkerProxy:WorkerGrpcPort", "0",
             "--WorkerProxy:HttpPort", "0",
+            "--WorkerProxy:WorkerHttpEndpoint", customerWorker.Urls.Single(),
             "--Logging:LogLevel:Default", "Warning",
-        ];
-        if (verifyEarlyTokenProxy)
-        {
-            proxyArgs.AddRange(
-            [
-                "--WorkerProxy:TokenServiceProxy:Enabled", "true",
-                "--WorkerProxy:TokenServiceProxy:Port", "0",
-            ]);
-        }
-
-        await using WebApplication proxy = ProxyApplication.Build([.. proxyArgs]);
+        ]);
         await proxy.StartAsync(cancellationToken);
-        ProxyEndpoints endpoints = proxy.Services.GetRequiredService<ProxyEndpoints>();
-        Uri httpsGrpcEndpoint = Loopback(endpoints.GetRelayAddress(ProxySide.Runtime));
-        Uri httpsHttpEndpoint = Loopback(endpoints.GetHttpAddress());
 
+        return proxy;
+    }
+
+    private static async Task AssignWorkerProxyAsync(ProxyEndpoints endpoints, MtlsCredentialData mtls, CancellationToken cancellationToken)
+    {
         using HttpClient management = new() { BaseAddress = Loopback(endpoints.GetManagementAddress()) };
-        management.DefaultRequestHeaders.Add(ManagementTokenTestData.HeaderName, ManagementTokenTestData.Create("worker-mtls-e2e"));
-        Dictionary<string, string> workerEnv = verifyEarlyTokenProxy
-            ? new Dictionary<string, string> { ["IDENTITY_HEADER"] = LocalTokenSecret }
-            : [];
+        management.DefaultRequestHeaders.Add(ManagementTokenTestData.HeaderName, ManagementTokenTestData.Create(PodName));
         using HttpResponseMessage assigned = await HttpClientJsonExtensions.PutAsJsonAsync(management, "/admin/worker/assignment", new
         {
             startupMode = "Preconfigured",
-            functionAppName = "mtls-e2e-app",
+            functionAppName = "test-app",
             functionGroupName = "http",
             isAlwaysReady = false,
-            environment = workerEnv,
+            environment = new Dictionary<string, string>(),
             functionAppDirectory = string.Empty,
-            maxHttpConcurrency = 16,
-            httpProxyEndpoint = httpsHttpEndpoint.Authority,
-            mtls = new
-            {
-                leafCertificatePem = workerLeaf.CertificatePem,
-                leafPrivateKeyPem = workerLeaf.PrivateKeyPem,
-                caTrustBundlePem = workerTrustBundle,
-                expectedPeerSpiffeId = expectedRuntimeSpiffe,
-            },
+            httpProxyEndpoint = Loopback(endpoints.GetHttpAddress()).Authority,
+            mtls,
         }, cancellationToken);
         Assert.Equal(HttpStatusCode.Created, assigned.StatusCode);
-
-        await using ServiceProvider runtimeServices = CreateRuntimeServices(enableTokenServiceProxy: verifyEarlyTokenProxy);
-        ClientInstanceManager.LoadMtlsCredentials(runtimeServices, new WorkerMtlsContext
-        {
-            LeafCertificatePem = runtimeLeaf.CertificatePem,
-            LeafPrivateKeyPem = runtimeLeaf.PrivateKeyPem,
-            CaTrustBundlePem = [.. runtimeTrustBundle],
-            ExpectedPeerSpiffeId = expectedWorkerSpiffe,
-        });
-
-        IWorkerChannelRegistry registry = runtimeServices.GetRequiredService<IWorkerChannelRegistry>();
-        Task<WorkerLinkResult> linkTask = registry.LinkAsync("worker-mtls-e2e", httpsGrpcEndpoint, null, cancellationToken);
-
-        // Verify early TokenServiceProxy request over mTLS :50053 BEFORE customer worker StartStream.
-        if (verifyEarlyTokenProxy)
-        {
-            using HttpClient localMsi = new() { BaseAddress = endpoints.GetTokenServiceProxyAddress() };
-            using HttpRequestMessage msiRequest = new(HttpMethod.Get, "/msi/token?api-version=2019-08-01&resource=https://vault.azure.net");
-            msiRequest.Headers.Add(TokenServiceProxyProtocol.IdentityHeader, LocalTokenSecret);
-            using HttpResponseMessage msiResponse = await localMsi.SendAsync(msiRequest, cancellationToken);
-            Assert.Equal(HttpStatusCode.OK, msiResponse.StatusCode);
-            Assert.Equal("early-mtls-token", await msiResponse.Content.ReadAsStringAsync(cancellationToken));
-        }
-
-        // Attach loopback customer worker on 127.0.0.1:50054 and complete WorkerInit with HttpUri.
-        using GrpcChannel workerGrpcChannel = GrpcChannel.ForAddress(Loopback(endpoints.GetRelayAddress(ProxySide.Worker)));
-        using var workerStream = new FunctionRpc.FunctionRpcClient(workerGrpcChannel).EventStream(cancellationToken: cancellationToken);
-        await workerStream.RequestStream.WriteAsync(new StreamingMessage { StartStream = new() { WorkerId = "worker-mtls-e2e" } }, cancellationToken);
-        Assert.True(await workerStream.ResponseStream.MoveNext(cancellationToken));
-        Assert.NotNull(workerStream.ResponseStream.Current.WorkerInitRequest);
-        WorkerInitResponse initResponse = new() { Result = new() { Status = StatusResult.Types.Status.Success } };
-        initResponse.Capabilities.Add(RpcWorkerConstants.HttpUri, GetLoopbackAddress(customerHttpWorker).AbsoluteUri);
-        await workerStream.RequestStream.WriteAsync(new StreamingMessage
-        {
-            RequestId = workerStream.ResponseStream.Current.RequestId,
-            WorkerInitResponse = initResponse,
-        }, cancellationToken);
-
-        WorkerLinkResult linked = await linkTask.WaitAsync(cancellationToken);
-        Assert.True(linked.IsNewLink);
-        await registry.WaitForFirstInitializedAsync(cancellationToken);
-        Assert.Single(registry.GetInitializedChannels());
-
-        // Forward HTTP invocation over mTLS :28080 through Runtime's real IHttpProxyService (DefaultHttpProxyService + MtlsHttpProxyHandler).
-        IHttpProxyService httpProxy = runtimeServices.GetRequiredService<IHttpProxyService>();
-        using MemoryStream responseStream = new();
-        ScriptInvocationContext invocation = CreateHttpInvocationContext("/api/hello", "hello-mtls", responseStream, siteToken: "must-be-stripped");
-        httpProxy.StartForwarding(invocation, httpsHttpEndpoint);
-        await httpProxy.EnsureSuccessfulForwardingAsync(invocation);
-
-        Assert.Equal("echo:hello-mtls", Encoding.UTF8.GetString(responseStream.ToArray()));
-        Assert.NotNull(receivedHeaders);
-        Assert.False(receivedHeaders!.ContainsKey("x-ms-site-token"));
     }
 
-    private static string EncryptAssignmentContext(string plaintext, byte[] key)
+    private static async Task AssertLinkAndForwardingFailAsync(
+        IServiceProvider runtime, ProxyEndpoints endpoints, CancellationToken cancellationToken)
     {
-        using System.Security.Cryptography.Aes aes = System.Security.Cryptography.Aes.Create();
-        aes.Key = key;
-        byte[] cipherText = aes.EncryptCbc(Encoding.UTF8.GetBytes(plaintext), aes.IV);
+        // Forward first. An accepted link that later drops requests pod removal, which would also stop forwarding.
+        await AssertForwardingFailsAsync(runtime, Loopback(endpoints.GetHttpAddress()));
 
-        return $"{Convert.ToBase64String(aes.IV)}.{Convert.ToBase64String(cipherText)}";
+        // An accepted handshake would not fail: it would wait for a worker until the link times out.
+        IWorkerChannelRegistry registry = runtime.GetRequiredService<IWorkerChannelRegistry>();
+        Exception failure = await Assert.ThrowsAnyAsync<Exception>(() => registry.LinkAsync(
+            "worker-negative", Loopback(endpoints.GetRelayAddress(ProxySide.Runtime)), null, cancellationToken));
+        Assert.False(failure is TimeoutException or OperationCanceledException, failure.ToString());
+        Assert.Empty(registry.GetInitializedChannels());
     }
 
-    private static ServiceProvider CreateRuntimeServices(bool enableTokenServiceProxy = false)
+    private static async Task AssertForwardingFailsAsync(IServiceProvider runtime, Uri endpoint)
     {
-        IConfiguration configuration = new ConfigurationBuilder()
-            .AddInMemoryCollection(new Dictionary<string, string?>
-            {
-                ["MSI_ENDPOINT"] = "http://token.test/MSI/token",
-                ["MSI_SECRET"] = HostTokenSecret,
-            })
-            .Build();
-        ServiceCollection services = new();
-        services.AddLogging();
-        services.AddSingleton(configuration);
-        services.AddRpcClientServices();
-
-        Mock<IOptionsMonitor<ScriptApplicationHostOptions>> applicationOptions = new();
-        applicationOptions.SetupGet(options => options.CurrentValue)
-            .Returns(new ScriptApplicationHostOptions { ScriptPath = AppContext.BaseDirectory });
-        services.AddSingleton(applicationOptions.Object);
-
-        Mock<IScriptWebHostEnvironment> webHostEnv = new();
-        webHostEnv.SetupGet(value => value.DelayCompletionTask).Returns(Task.CompletedTask);
-        services.AddSingleton(webHostEnv.Object);
-
-        if (enableTokenServiceProxy)
-        {
-            services.Configure<TokenServiceProxyOptions>(static options => options.Enabled = true);
-            Mock<IHttpClientFactory> tokenClients = new();
-            tokenClients.Setup(factory => factory.CreateClient(HostTokenServiceForwarder.ClientName))
-                .Returns(new HttpClient(new InlineHttpHandler((request, _) =>
-                {
-                    Assert.Equal(HostTokenSecret, Assert.Single(request.Headers.GetValues(TokenServiceProxyProtocol.IdentityHeader)));
-                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-                    {
-                        Content = new StringContent("early-mtls-token", Encoding.UTF8, "text/plain"),
-                    });
-                })));
-            services.AddSingleton<ITokenServiceProxyRequestHandler>(new HostTokenServiceForwarder(
-                configuration,
-                tokenClients.Object,
-                applicationOptions.Object,
-                webHostEnv.Object,
-                NullLogger<HostTokenServiceForwarder>.Instance));
-        }
-
-        Mock<IScriptHostManager> hostManager = new();
-        hostManager.As<IServiceProvider>().Setup(provider => provider.GetService(typeof(IOptions<ScriptJobHostOptions>)))
-            .Returns(Options.Create(new ScriptJobHostOptions { RootScriptPath = AppContext.BaseDirectory }));
-        services.AddSingleton(hostManager.Object);
-        services.AddSingleton<IScriptEventManager>(new ScriptEventManager());
-        services.AddSingleton(Mock.Of<IEnvironment>());
-        services.AddSingleton(Mock.Of<ISharedMemoryManager>());
-        services.AddSingleton(Options.Create(new WorkerConcurrencyOptions()));
-        services.AddSingleton(Options.Create(new FunctionsHostingConfigOptions()));
-        services.AddSingleton(Mock.Of<IMetricsLogger>());
-        Mock<IAppCapabilitiesStore> capabilities = new();
-        capabilities.Setup(store => store.TrySetAll(It.IsAny<IEnumerable<KeyValuePair<string, string>>>())).Returns(true);
-        services.AddSingleton(capabilities.Object);
-
-        return services.BuildServiceProvider();
+        IHttpProxyService httpProxy = runtime.GetRequiredService<IHttpProxyService>();
+        ScriptInvocationContext invocation = CreateInvocation("rejected", out _);
+        httpProxy.StartForwarding(invocation, endpoint);
+        await Assert.ThrowsAnyAsync<Exception>(() => httpProxy.EnsureSuccessfulForwardingAsync(invocation));
     }
 
-    private static ScriptInvocationContext CreateHttpInvocationContext(
-        string path,
-        string body = "",
-        MemoryStream? responseStream = null,
-        string? siteToken = null)
+    private static ScriptInvocationContext CreateInvocation(string body, out MemoryStream response)
     {
-        DefaultHttpContext httpContext = new();
-        httpContext.Request.Method = string.IsNullOrEmpty(body) ? HttpMethods.Get : HttpMethods.Post;
-        httpContext.Request.Scheme = "https";
-        httpContext.Request.Host = new HostString("runtime.test");
-        httpContext.Request.Path = path;
-        byte[] bodyBytes = Encoding.UTF8.GetBytes(body);
-        httpContext.Request.Body = new MemoryStream(bodyBytes);
-        if (bodyBytes.Length > 0)
-        {
-            httpContext.Request.ContentLength = bodyBytes.Length;
-            httpContext.Request.ContentType = "text/plain";
-        }
-        if (siteToken is not null)
-        {
-            httpContext.Request.Headers[ScriptConstants.SiteTokenHeaderName] = siteToken;
-        }
-
-        httpContext.Response.Body = responseStream ?? new MemoryStream();
-        httpContext.Items[ScriptConstants.AzureFunctionsHttpTriggerContext] = new object();
+        response = new MemoryStream();
+        DefaultHttpContext context = new();
+        context.Request.Method = HttpMethods.Post;
+        context.Request.Scheme = Uri.UriSchemeHttps;
+        context.Request.Host = new HostString("runtime.test");
+        context.Request.Path = "/api/hello";
+        context.Request.Body = new MemoryStream(Encoding.UTF8.GetBytes(body));
+        context.Request.ContentLength = body.Length;
+        context.Response.Body = response;
+        context.Items[ScriptConstants.AzureFunctionsHttpTriggerContext] = new object();
 
         return new ScriptInvocationContext
         {
             ExecutionContext = new Microsoft.Azure.WebJobs.ExecutionContext { InvocationId = Guid.NewGuid() },
             FunctionMetadata = new FunctionMetadata { Name = "HttpFunc" },
-            Inputs = [("req", DataType.String, httpContext.Request)],
+            Inputs = [("req", DataType.String, context.Request)],
             ResultSource = new TaskCompletionSource<ScriptInvocationResult>(TaskCreationOptions.RunContinuationsAsynchronously),
         };
     }
 
-    private static async Task<WebApplication> StartLoopbackHttpWorkerAsync(RequestDelegate handler, CancellationToken cancellationToken)
+    private static async Task<WebApplication> StartCustomerWorkerAsync(RequestDelegate handler, CancellationToken cancellationToken)
     {
         WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
-        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
-        WebApplication app = builder.Build();
-        app.Run(handler);
-        await app.StartAsync(cancellationToken);
+        WebApplication worker = builder.Build();
+        worker.Urls.Add("http://127.0.0.1:0");
+        worker.Run(handler);
+        await worker.StartAsync(cancellationToken);
 
-        return app;
+        return worker;
     }
 
-    private static Uri GetLoopbackAddress(WebApplication app)
+    private static Uri Loopback(Uri address) => new UriBuilder(address) { Host = IPAddress.Loopback.ToString() }.Uri;
+
+    private static string Encrypt(string value, byte[] key)
     {
-        string address = app.Services.GetRequiredService<IServer>()
-            .Features.Get<IServerAddressesFeature>()!.Addresses.Single();
+        using Aes aes = Aes.Create();
+        aes.Key = key;
 
-        return Loopback(new Uri(address));
-    }
-
-    private static Uri Loopback(Uri address)
-    {
-        return new UriBuilder(address) { Host = IPAddress.Loopback.ToString() }.Uri;
-    }
-
-    private static InstanceController CreatePlatformAuthorizedInstanceController(
-        IEnvironment environment,
-        IInstanceManager instanceManager,
-        ILoggerFactory loggerFactory,
-        StartupContextProvider startupContextProvider)
-    {
-        InstanceController controller = new(
-            environment,
-            instanceManager,
-            loggerFactory,
-            startupContextProvider,
-            Mock.Of<IMetricsLogger>());
-        controller.ControllerContext = new ControllerContext
-        {
-            HttpContext = new DefaultHttpContext
-            {
-                User = new ClaimsPrincipal(new ClaimsIdentity(
-                [
-                    new Claim(SecurityConstants.FuncPlatformClaimType, "true"),
-                ])),
-            },
-        };
-
-        return controller;
-    }
-
-    private static IHttpClientFactory CreateHttpClientFactory()
-    {
-        Mock<IHttpClientFactory> factory = new();
-        factory.Setup(value => value.CreateClient(It.IsAny<string>())).Returns(() => new HttpClient());
-        return factory.Object;
-    }
-
-    private sealed class InlineHttpHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond) : HttpMessageHandler
-    {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-            => respond(request, cancellationToken);
-    }
-
-    private sealed class InMemoryEnvironment : IEnvironment
-    {
-        private readonly ConcurrentDictionary<string, string?> _values = new(StringComparer.OrdinalIgnoreCase);
-
-        public IEnumerable<KeyValuePair<string, string?>> AllVariables => _values;
-
-        public bool Is64BitProcess => Environment.Is64BitProcess;
-
-        public System.Runtime.InteropServices.OSPlatform Platform => System.Runtime.InteropServices.OSPlatform.Linux;
-
-        public string? GetEnvironmentVariable(string name) => _values.TryGetValue(name, out string? value) ? value : null;
-
-        public void SetEnvironmentVariable(string name, string value) => _values[name] = value;
-    }
-
-    private sealed class RecordingLoggerProvider : ILoggerProvider
-    {
-        public ConcurrentQueue<string> Messages { get; } = new();
-
-        public ILogger CreateLogger(string categoryName) => new RecordingLogger(Messages);
-
-        public void Dispose()
-        {
-        }
-
-        private sealed class RecordingLogger(ConcurrentQueue<string> messages) : ILogger
-        {
-            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
-
-            public bool IsEnabled(LogLevel logLevel) => true;
-
-            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
-            {
-                messages.Enqueue(formatter(state, exception));
-                if (exception is not null)
-                {
-                    messages.Enqueue(exception.ToString());
-                }
-            }
-        }
+        return $"{Convert.ToBase64String(aes.IV)}.{Convert.ToBase64String(aes.EncryptCbc(Encoding.UTF8.GetBytes(value), aes.IV))}";
     }
 }

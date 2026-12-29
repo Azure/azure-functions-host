@@ -22,7 +22,6 @@ using Microsoft.Azure.WebJobs.Script.Config;
 using Microsoft.Azure.WebJobs.Script.Diagnostics;
 using Microsoft.Azure.WebJobs.Script.Eventing;
 using Microsoft.Azure.WebJobs.Script.Grpc.Messages;
-using Microsoft.Azure.WebJobs.Script.Http;
 using Microsoft.Azure.WebJobs.Script.WebHost;
 using Microsoft.Azure.WebJobs.Script.Workers;
 using Microsoft.Azure.WebJobs.Script.Workers.SharedMemoryDataTransfer;
@@ -58,7 +57,6 @@ public sealed class WorkerLinkTransportIntegrationTests
         ]);
         await proxy.StartAsync(token);
         ProxyEndpoints endpoints = proxy.Services.GetRequiredService<ProxyEndpoints>();
-        TestMtlsPair pair = TestRegionalCa.DefaultPair;
         using HttpClient management = new() { BaseAddress = Loopback(endpoints.GetManagementAddress()) };
         management.DefaultRequestHeaders.Add(ManagementTokenTestData.HeaderName, ManagementTokenTestData.Create("worker-proxy-test"));
         using HttpResponseMessage assignment = await HttpClientJsonExtensions.PutAsJsonAsync(management, "/admin/worker/assignment", new
@@ -69,18 +67,12 @@ public sealed class WorkerLinkTransportIntegrationTests
             isAlwaysReady = false,
             environment = new Dictionary<string, string>(),
             functionAppDirectory = string.Empty,
-            mtls = new
-            {
-                leafCertificatePem = pair.WorkerLeaf.CertificatePem,
-                leafPrivateKeyPem = pair.WorkerLeaf.PrivateKeyPem,
-                caTrustBundlePem = new[] { pair.CaCertificatePem },
-                expectedPeerSpiffeId = pair.RuntimeSpiffeId
-            }
+            mtls = TestRegionalCa.DefaultPair.Worker
         }, token);
         Assert.Equal(HttpStatusCode.Created, assignment.StatusCode);
 
         await using ServiceProvider services = CreateRuntimeServices();
-        SplitComputeMtlsEndToEndTests.LoadDefaultRuntimeMtls(services);
+        SplitComputeMtlsEndToEndTests.SpecializeRuntime(services, TestRegionalCa.DefaultPair.Runtime);
         IWorkerChannelRegistry registry = services.GetRequiredService<IWorkerChannelRegistry>();
         await using WorkerLinkTestHost host = await WorkerLinkTestHost.StartAsync(token, registry, useKestrel: true);
         using GrpcChannel workerChannel = GrpcChannel.ForAddress(Loopback(endpoints.GetRelayAddress(ProxySide.Worker)));
@@ -114,8 +106,9 @@ public sealed class WorkerLinkTransportIntegrationTests
         {
             workerNamespace = "worker-ns",
             workerPodName = "worker-proxy-test",
-            workerGrpcEndpoint = grpcEndpoint.AbsoluteUri,
-            runtimeIdentity = identity
+            workerGrpcEndpoint = grpcEndpoint.Authority,
+            runtimeIdentity = identity,
+            runtimeAccessKey = "test-only-key"
         });
         Task<HttpResponseMessage> link = host.PutAsync(json, token, "worker-proxy-test");
         Assert.True(await worker.ResponseStream.MoveNext(token));
@@ -146,109 +139,19 @@ public sealed class WorkerLinkTransportIntegrationTests
         Assert.Equal(42, app.GetProperty("functionAppSiteId").GetInt32());
         Assert.Equal("test-stamp", app.GetProperty("antaresStampName").GetString());
 
-        using HttpResponseMessage retry = await host.PutAsync(json, token, "worker-proxy-test");
-        Assert.Equal(HttpStatusCode.OK, retry.StatusCode);
-        Assert.Single(registry.GetInitializedChannels());
-
-        string schemelessRetryJson = JsonSerializer.Serialize(new
+        // host:port and https://host:port, with or without a trailing slash, identify the same link.
+        foreach (string equivalent in new[] { grpcEndpoint.Authority, $"https://{grpcEndpoint.Authority}", grpcEndpoint.AbsoluteUri })
         {
-            workerNamespace = "worker-ns",
-            workerPodName = "worker-proxy-test",
-            workerGrpcEndpoint = grpcEndpoint.Authority,
-            runtimeIdentity = identity
-        });
-        using HttpResponseMessage schemelessRetry = await host.PutAsync(schemelessRetryJson, token, "worker-proxy-test");
-        Assert.Equal(HttpStatusCode.OK, schemelessRetry.StatusCode);
-        Assert.Single(registry.GetInitializedChannels());
-    }
-
-    [Fact]
-    public async Task Put_SchemelessHostPort_LinksOverMtlsAndMatchesExplicitHttpsRetry()
-    {
-        using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(30));
-        CancellationToken token = timeout.Token;
-        await using WebApplication proxy = ProxyApplication.Build(
-        [
-            "--WEBSITE_POD_NAME", "worker-schemeless-test",
-            "--CONTAINER_ENCRYPTION_KEY", ManagementTokenTestData.Key,
-            "--WorkerProxy:ManagementPort", "0",
-            "--WorkerProxy:RuntimeGrpcPort", "0",
-            "--WorkerProxy:WorkerGrpcPort", "0",
-            "--WorkerProxy:HttpPort", "0",
-            "--Logging:LogLevel:Default", "Warning"
-        ]);
-        await proxy.StartAsync(token);
-        ProxyEndpoints endpoints = proxy.Services.GetRequiredService<ProxyEndpoints>();
-        TestMtlsPair pair = TestRegionalCa.DefaultPair;
-        using HttpClient management = new() { BaseAddress = Loopback(endpoints.GetManagementAddress()) };
-        management.DefaultRequestHeaders.Add(ManagementTokenTestData.HeaderName, ManagementTokenTestData.Create("worker-schemeless-test"));
-        using HttpResponseMessage assignment = await HttpClientJsonExtensions.PutAsJsonAsync(management, "/admin/worker/assignment", new
-        {
-            startupMode = "Preconfigured",
-            functionAppName = "test-app",
-            functionGroupName = "test-group",
-            isAlwaysReady = false,
-            environment = new Dictionary<string, string>(),
-            functionAppDirectory = string.Empty,
-            mtls = new
-            {
-                leafCertificatePem = pair.WorkerLeaf.CertificatePem,
-                leafPrivateKeyPem = pair.WorkerLeaf.PrivateKeyPem,
-                caTrustBundlePem = new[] { pair.CaCertificatePem },
-                expectedPeerSpiffeId = pair.RuntimeSpiffeId
-            }
-        }, token);
-        Assert.Equal(HttpStatusCode.Created, assignment.StatusCode);
-
-        await using ServiceProvider services = CreateRuntimeServices();
-        SplitComputeMtlsEndToEndTests.LoadDefaultRuntimeMtls(services);
-        IWorkerChannelRegistry registry = services.GetRequiredService<IWorkerChannelRegistry>();
-        await using WorkerLinkTestHost host = await WorkerLinkTestHost.StartAsync(token, registry, useKestrel: true);
-        using GrpcChannel workerChannel = GrpcChannel.ForAddress(Loopback(endpoints.GetRelayAddress(ProxySide.Worker)));
-        using var worker = new FunctionRpc.FunctionRpcClient(workerChannel).EventStream(cancellationToken: token);
-        await worker.RequestStream.WriteAsync(new() { StartStream = new() { WorkerId = "worker-schemeless-test" } }, token);
-
-        var identity = new
-        {
-            resourceNamespace = "runtime-ns",
-            podName = "runtime-pod",
-            app = new
-            {
-                functionAppName = "test-app",
-                functionAppSiteId = 42,
-                antaresStampName = "test-stamp"
-            }
-        };
-        Uri grpcEndpoint = Loopback(endpoints.GetRelayAddress(ProxySide.Runtime));
-        string schemelessJson = JsonSerializer.Serialize(new { workerGrpcEndpoint = grpcEndpoint.Authority, runtimeIdentity = identity });
-        Task<HttpResponseMessage> link = host.PutAsync(schemelessJson, token, "worker-schemeless-test");
-        Assert.True(await worker.ResponseStream.MoveNext(token));
-        Assert.NotNull(worker.ResponseStream.Current.WorkerInitRequest);
-        await worker.RequestStream.WriteAsync(new()
-        {
-            RequestId = worker.ResponseStream.Current.RequestId,
-            WorkerInitResponse = new() { Result = new() { Status = StatusResult.Types.Status.Success } }
-        }, token);
-
-        using HttpResponseMessage created = await link;
-        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
-        await registry.WaitForFirstInitializedAsync(token);
-        Assert.Single(registry.GetInitializedChannels());
-
-        // Retrying with explicit https://host:port (with or without trailing slash) is equivalent to host:port.
-        string explicitHttpsJson = JsonSerializer.Serialize(new { workerGrpcEndpoint = $"https://{grpcEndpoint.Authority}", runtimeIdentity = identity });
-        using HttpResponseMessage retryWithoutSlash = await host.PutAsync(explicitHttpsJson, token, "worker-schemeless-test");
-        Assert.Equal(HttpStatusCode.OK, retryWithoutSlash.StatusCode);
-
-        string explicitWithSlashJson = JsonSerializer.Serialize(new { workerGrpcEndpoint = grpcEndpoint.AbsoluteUri, runtimeIdentity = identity });
-        using HttpResponseMessage retryWithSlash = await host.PutAsync(explicitWithSlashJson, token, "worker-schemeless-test");
-        Assert.Equal(HttpStatusCode.OK, retryWithSlash.StatusCode);
-        Assert.Single(registry.GetInitializedChannels());
+            string retryJson = json.Replace(grpcEndpoint.Authority, equivalent, StringComparison.Ordinal);
+            using HttpResponseMessage retry = await host.PutAsync(retryJson, token, "worker-proxy-test");
+            Assert.Equal(HttpStatusCode.OK, retry.StatusCode);
+            Assert.Single(registry.GetInitializedChannels());
+        }
     }
 
     private static Uri Loopback(Uri address) => new UriBuilder(address) { Host = IPAddress.Loopback.ToString() }.Uri;
 
-    private static ServiceProvider CreateRuntimeServices()
+    internal static ServiceProvider CreateRuntimeServices()
     {
         ServiceCollection services = new();
         services.AddLogging();
@@ -263,7 +166,6 @@ public sealed class WorkerLinkTransportIntegrationTests
         services.AddSingleton(Mock.Of<ISharedMemoryManager>());
         services.AddSingleton(Options.Create(new WorkerConcurrencyOptions()));
         services.AddSingleton(Options.Create(new FunctionsHostingConfigOptions()));
-        services.AddSingleton(Mock.Of<IHttpProxyService>());
         services.AddSingleton(Mock.Of<IMetricsLogger>());
         Mock<IOptionsMonitor<ScriptApplicationHostOptions>> applicationOptions = new();
         applicationOptions.SetupGet(options => options.CurrentValue)

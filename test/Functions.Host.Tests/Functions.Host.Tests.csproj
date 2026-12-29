@@ -13,6 +13,7 @@
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" />
     <PackageReference Include="Microsoft.AspNetCore.TestHost" VersionOverride="10.0.0" />
+    <PackageReference Include="Microsoft.Extensions.Diagnostics.Testing" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" PrivateAssets="all" />
     <PackageReference Include="Moq" />
     <PackageReference Include="xunit" />
@@ -33,10 +34,16 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Rpc.Client keeps its mTLS types internal, so the test helpers compile their own copy. -->
+    <Compile Include="..\..\src\Functions.Rpc.Client\Mtls\Shared\*.cs" Link="Mtls\%(Filename)%(Extension)" />
     <Compile Include="..\Functions.Rpc.Client.Tests\Mtls\TestRegionalCa.cs" Link="Mtls\TestRegionalCa.cs" />
+    <Compile Include="..\Functions.Rpc.Client.Tests\Mtls\MtlsTestExtensions.cs" Link="Mtls\MtlsTestExtensions.cs" />
+    <Compile Include="..\Functions.WorkerProxy.Tests\ManagementTokenTestData.cs" Link="ManagementTokenTestData.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\..\src\Functions.Host\Functions.Host.csproj" />
     <ProjectReference Include="..\..\src\Functions.WorkerProxy\Functions.WorkerProxy.csproj" Aliases="WorkerProxy" />
-    <Compile Include="..\Functions.WorkerProxy.Tests\ManagementTokenTestData.cs" Link="ManagementTokenTestData.cs" />
   </ItemGroup>
 
 </Project>

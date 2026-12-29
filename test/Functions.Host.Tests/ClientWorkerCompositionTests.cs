@@ -80,8 +80,6 @@ public class ClientWorkerCompositionTests
         ServiceDescriptor httpProxy = Assert.Single(services.Where(service => service.ServiceType == typeof(Microsoft.Azure.WebJobs.Script.Http.IHttpProxyService)));
         Assert.Equal(ServiceLifetime.Singleton, httpProxy.Lifetime);
         Assert.NotNull(httpProxy.ImplementationFactory);
-        AssertSingleton(services, "Azure.Functions.Rpc.Client.RuntimeMtlsCredentialProvider",
-            "Azure.Functions.Rpc.Client.RuntimeMtlsCredentialProvider");
         AssertSingleton(services, "Microsoft.Azure.WebJobs.Script.WebHost.Management.IInstanceManager",
             "Azure.Functions.Host.ClientInstanceManager");
         AssertSingleton(services, "Azure.Functions.Rpc.Client.IRpcClientFactory",

@@ -80,11 +80,11 @@ public class WorkerLinkContractTests
     public void WorkerLinkRequest_Serialization_DoesNotIncludeBodyIdentity(string propertyName)
     {
         WorkerLinkRequest request = Assert.IsType<WorkerLinkRequest>(JsonSerializer.Deserialize<WorkerLinkRequest>(
-            $$"""{"workerGrpcEndpoint":"https://worker-pod-abc123:5001","{{propertyName}}":null}"""));
+            $$"""{"workerGrpcEndpoint":"http://worker-pod-abc123:5001","{{propertyName}}":null}"""));
 
         JsonElement body = JsonSerializer.SerializeToElement(request);
 
-        Assert.Equal("https://worker-pod-abc123:5001", request.WorkerGrpcEndpoint);
+        Assert.Equal("http://worker-pod-abc123:5001", request.WorkerGrpcEndpoint);
         Assert.False(body.TryGetProperty(propertyName, out _));
     }
 
@@ -92,7 +92,7 @@ public class WorkerLinkContractTests
     public void WorkerLinkRequest_Serialization_DoesNotIncludeSecretFieldsOrRemovedHttpEndpoint()
     {
         WorkerLinkRequest request = Assert.IsType<WorkerLinkRequest>(JsonSerializer.Deserialize<WorkerLinkRequest>(
-            """{"workerGrpcEndpoint":"https://worker-pod-abc123:5001","workerHttpEndpoint":"https://unused:28080","workerContainerEncryptionKey":"secret","runtimeAccessKey":"secret"}"""));
+            """{"workerGrpcEndpoint":"http://worker-pod-abc123:5001","workerHttpEndpoint":"http://unused:28080","workerContainerEncryptionKey":"secret","runtimeAccessKey":"secret"}"""));
 
         JsonElement body = JsonSerializer.SerializeToElement(request);
 
