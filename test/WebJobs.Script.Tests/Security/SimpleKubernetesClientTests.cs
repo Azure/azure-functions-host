@@ -12,9 +12,11 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Azure.WebJobs.Script.WebHost;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.WebJobs.Script.Tests;
 using Moq;
 using Moq.Protected;
+using WebJobs.Script.Tests;
 using Xunit;
 
 namespace Microsoft.Azure.WebJobs.Script.Tests
@@ -80,6 +82,75 @@ namespace Microsoft.Azure.WebJobs.Script.Tests
 
             Assert.NotNull(secrets);
             Assert.Equal(secrets.Count, length);
+        }
+
+        [Fact]
+        public async Task SecretsDirectory_Exists_CreatesSingleWatcher()
+        {
+            using var secretsDirectory = new TempDirectory();
+            int existsCalls = 0;
+            int callbacks = 0;
+            SetupSecretsDirectory(secretsDirectory.Path, () =>
+            {
+                Interlocked.Increment(ref existsCalls);
+                return true;
+            });
+
+            using var client = CreateFileClient(secretsDirectory.Path);
+            client.OnSecretChange(() => Interlocked.Increment(ref callbacks));
+
+            await WriteUntilCallback(secretsDirectory.Path, () => Volatile.Read(ref callbacks) > 0);
+            await Task.Delay(250);
+
+            Assert.Equal(1, Volatile.Read(ref existsCalls));
+        }
+
+        [Fact]
+        public async Task SecretsDirectory_Missing_WaitsBetweenChecks()
+        {
+            using var secretsDirectory = new TempDirectory();
+            int existsCalls = 0;
+            int callbacks = 0;
+            bool exists = false;
+            SetupSecretsDirectory(secretsDirectory.Path, () =>
+            {
+                Interlocked.Increment(ref existsCalls);
+                return Volatile.Read(ref exists);
+            });
+
+            using var client = CreateFileClient(secretsDirectory.Path);
+            client.OnSecretChange(() => Interlocked.Increment(ref callbacks));
+
+            await TestHelpers.Await(() => Volatile.Read(ref existsCalls) > 0);
+            await Task.Delay(500);
+            Assert.InRange(Volatile.Read(ref existsCalls), 1, 3);
+
+            Volatile.Write(ref exists, true);
+            await WriteUntilCallback(secretsDirectory.Path, () => Volatile.Read(ref callbacks) > 0);
+        }
+
+        private static SimpleKubernetesClient CreateFileClient(string secretsDirectory)
+        {
+            return new SimpleKubernetesClient(new TestEnvironment(), new HttpClient(), NullLogger.Instance, secretsDirectory);
+        }
+
+        private static void SetupSecretsDirectory(string path, Func<bool> exists)
+        {
+            var fileSystem = new Mock<IFileSystem>();
+            var directoryBase = new Mock<DirectoryBase>();
+            directoryBase.Setup(d => d.Exists(path)).Returns(exists);
+            fileSystem.SetupGet(f => f.Directory).Returns(directoryBase.Object);
+            FileUtility.Instance = fileSystem.Object;
+        }
+
+        private static Task WriteUntilCallback(string directory, Func<bool> callbackInvoked)
+        {
+            int revision = 0;
+            return TestHelpers.Await(() =>
+            {
+                File.WriteAllText(Path.Combine(directory, "host.master"), (++revision).ToString());
+                return callbackInvoked();
+            });
         }
 
         public void Dispose()
