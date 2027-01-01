@@ -10,3 +10,4 @@
 - Install extension bundles atomically with a completion marker and repair incomplete downloaded bundles (#11326)
 - Update `Microsoft.AspNetCore.Mvc.NewtonsoftJson` and `Microsoft.AspNetCore.JsonPatch` from `10.0.0` to `10.0.16` (#12270)
 - Update Python Worker Version to [4.47.5](https://github.com/Azure/azure-functions-python-worker/releases/tag/4.47.5)
+- Update PS 7.6 worker to [v4.0.5774](https://github.com/Azure/azure-functions-powershell-worker/releases/tag/v4.0.5774)
